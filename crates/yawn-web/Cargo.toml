@@ -55,5 +55,5 @@ wasm-bindgen = { version = "=0.2.129", features = ["enable-interning"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio", "ws"] }
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
