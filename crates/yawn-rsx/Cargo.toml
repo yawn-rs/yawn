@@ -10,7 +10,7 @@ categories.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-toml = "0.8"
+toml = "1.2"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "3", default-features = false, features = ["full", "parsing", "printing", "clone-impls", "visit"] }
 quote = "1"
