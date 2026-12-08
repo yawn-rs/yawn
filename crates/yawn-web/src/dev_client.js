@@ -157,7 +157,7 @@
       previous.__yawn_dispose();
       literals = [];
       window.__yawnLiterals = loaded[2];
-      window.__yawnBoot = Object.fromEntries(loaded[3]);
+      window.__yawnBoot = Object.assign(Object.fromEntries(loaded[3]), Object.fromEntries(Array.from(page.querySelectorAll('meta[data-yawn-boot-text]'), function (m) { return [m.dataset.yawnBootText, m.content]; })));
       window.__yawnReplaced = 1;
       await module.default({module_or_path: loaded[1]});
       window.__yawnModule = module;

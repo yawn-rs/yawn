@@ -14,7 +14,7 @@ name = "yawn"
 
 [features]
 default = ["server"]
-json = ["dep:serde", "dep:serde_json"]
+json = ["dep:serde", "dep:serde_json", "yawn-bits/json"]
 config = ["dep:serde", "dep:toml"]
 http = ["dep:serde", "dep:serde_json", "dep:form_urlencoded", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:hyper-rustls", "dep:rustls", "dep:webpki-roots", "dep:tokio"]
 ws = ["server", "axum/ws"]
@@ -26,6 +26,7 @@ server = ["config", "dep:serde", "dep:axum", "dep:hyper", "dep:hyper-util", "dep
 [dependencies]
 yawn-reactivity.workspace = true
 yawn-bits.workspace = true
+huss-runtime.workspace = true
 postcard = { version = "1", default-features = false, features = ["alloc"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 

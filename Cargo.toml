@@ -18,6 +18,9 @@ categories = ["web-programming", "wasm", "gui"]
 yawn-reactivity = { path = "crates/yawn-reactivity", version = "0.1.0" }
 yawn-rsx = { path = "crates/yawn-rsx", version = "0.1.0" }
 yawn-bits = { path = "crates/yawn-bits", version = "0.1.0" }
+huss-core = "0.1.1"
+huss-runtime = "0.1.1"
+huss-transform = "0.1.1"
 yawn-web = { path = "crates/yawn-web", version = "0.1.0", default-features = false }
 
 [profile.release]

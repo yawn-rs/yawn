@@ -42,6 +42,8 @@ pub struct Global {
 pub enum Command {
     /// Develop the project in the current directory: build, serve, rebuild on change
     Dev(DevArgs),
+    /// Run a cargo workspace and swap edited function bodies into the running program
+    Hot(crate::hot::HotArgs),
     /// Compile the project's `.rsx` files to Rust and report errors
     Rsx,
     /// Build the project for production into `dist/`
@@ -118,6 +120,7 @@ pub fn execute(cli: Cli, caps: &Caps) -> Result<ExitCode, CliError> {
         Some(Command::Upgrade(args)) => crate::upgrade::run(args.check)?,
         Some(Command::Clean) => commands::clean()?,
         Some(Command::Rsx) => return commands::rsx(cli.global.json),
+        Some(Command::Hot(args)) => return crate::hot::run(&args),
         Some(Command::Build(args)) => return crate::build::run(&args),
         Some(Command::Dev(args)) => {
             let session = commands::dev_session(&args, cli.global.level)?;

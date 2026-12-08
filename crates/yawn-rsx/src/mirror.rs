@@ -14,6 +14,8 @@ pub const DIR: &str = "_src";
 
 struct State {
     root: PathBuf,
+    /// Names a library's code apart from the application's (see `hotfn::set_tag`)
+    tag: String,
     on: bool,
     trees: BTreeMap<PathBuf, Option<Vec<(PathBuf, String)>>>,
 }
@@ -53,6 +55,7 @@ pub fn generated(root: &Path, text: String, unit: &str) -> String {
         .and_then(Path::parent)
         .map(|d| root.join("src").join(d))
         .unwrap_or_else(|| root.join("src"));
+    crate::hotfn::set_tag(&tag_for(root));
     let out = crate::hotfn::transform(&text, &dir, unit)
         .or_else(|| crate::hotfn::statics_only(&text, unit))
         .unwrap_or(text);
@@ -70,35 +73,44 @@ pub fn enabled(root: &Path) -> bool {
         .unwrap_or(true)
 }
 
-/// Starts a compile of the project: which modules get mirrored is decided again
-pub fn begin(root: &Path, on: bool) {
-    let all = fs::read_to_string(root.join("Yawn.toml"))
+/// Starts a compile of the project `root`: which modules get mirrored is decided again. The settings
+/// are those of the application (`config`), also when `root` is one of its libraries
+pub fn begin(root: &Path, on: bool, config: &Path) {
+    let all = fs::read_to_string(config.join("Yawn.toml"))
         .ok()
         .and_then(|t| t.parse::<toml::Table>().ok())
         .and_then(|t| t.get("dev")?.get("hot_async")?.as_bool())
         .unwrap_or(true);
     crate::hotfn::ASYNC_ALL.store(all, std::sync::atomic::Ordering::Relaxed);
-    let hot_pub = fs::read_to_string(root.join("Yawn.toml"))
+    let hot_pub = fs::read_to_string(config.join("Yawn.toml"))
         .ok()
         .and_then(|t| t.parse::<toml::Table>().ok())
         .and_then(|t| t.get("dev")?.get("hot_pub")?.as_bool())
         .unwrap_or(true);
     crate::hotfn::HOT_PUB.store(hot_pub, std::sync::atomic::Ordering::Relaxed);
-    let lines = fs::read_to_string(root.join("Yawn.toml"))
+    let lines = fs::read_to_string(config.join("Yawn.toml"))
         .ok()
         .and_then(|t| t.parse::<toml::Table>().ok())
         .and_then(|t| t.get("dev")?.get("split_lines")?.as_integer())
         .map_or(2000, |n| n.max(0) as usize);
     crate::split_nodes::MAX_LINES.store(lines, std::sync::atomic::Ordering::Relaxed);
-    if on {
-        crate::hotfn::index_words(&root.join("src"));
-    }
     if let Ok(mut s) = state().lock() {
         s.insert(
             root.to_path_buf(),
-            State { root: root.to_path_buf(), on, trees: BTreeMap::new() },
+            State { root: root.to_path_buf(), tag: tag_of(root, config), on, trees: BTreeMap::new() },
         );
     }
+}
+
+fn tag_of(root: &Path, config: &Path) -> String {
+    if root == config {
+        return String::new();
+    }
+    format!("lib_{}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+fn tag_for(root: &Path) -> String {
+    state().lock().ok().and_then(|s| s.get(root).map(|s| s.tag.clone())).unwrap_or_default()
 }
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -125,7 +137,7 @@ fn hash(text: &str) -> u64 {
     std::hash::Hasher::finish(&h)
 }
 
-fn transformed(root: &Path, file: &Path) -> Option<String> {
+fn transformed(root: &Path, file: &Path, tag: &str) -> Option<String> {
     let text = fs::read_to_string(file).ok()?;
     let key = hash(&text);
     if let Ok(c) = cache().lock()
@@ -135,6 +147,7 @@ fn transformed(root: &Path, file: &Path) -> Option<String> {
         return out.clone();
     }
     let unit = file.strip_prefix(root.join("src")).ok()?.to_string_lossy().into_owned();
+    crate::hotfn::set_tag(tag);
     let out = crate::hotfn::transform(&text, file.parent()?, &unit);
     if let Ok(mut c) = cache().lock() {
         c.insert(file.to_path_buf(), (key, out.clone()));
@@ -149,6 +162,7 @@ pub fn redirect(file: &Path) -> PathBuf {
         return file.to_path_buf();
     };
     let root = st.root.clone();
+    let tag = st.tag.clone();
     if file.strip_prefix(root.join("src")).is_err() {
         return file.to_path_buf();
     }
@@ -168,7 +182,7 @@ pub fn redirect(file: &Path) -> PathBuf {
         let mut done = Vec::new();
         let mut ok = true;
         for f in files {
-            match transformed(&root, &f) {
+            match transformed(&root, &f, &tag) {
                 Some(text) => done.push((f, text)),
                 None => {
                     ok = false;

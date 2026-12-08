@@ -66,7 +66,7 @@ pub struct Cache {
 }
 
 impl Snapshot {
-    pub fn read(root: &Path, cache: &mut Cache) -> Option<Self> {
+    pub fn read(root: &Path, libs: &[PathBuf], cache: &mut Cache) -> Option<Self> {
         fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> Option<()> {
             for entry in std::fs::read_dir(dir).ok()? {
                 let path = entry.ok()?.path();
@@ -81,6 +81,10 @@ impl Snapshot {
         let mut files = Vec::new();
         walk(&root.join(".yawn/rsx"), &mut files)?;
         walk(&root.join("src"), &mut files)?;
+        for lib in libs {
+            let _ = walk(&lib.join(".yawn/rsx"), &mut files);
+            let _ = walk(&lib.join("src"), &mut files);
+        }
         if root.join(".yawn/client.rs").is_file() {
             files.push(root.join(".yawn/client.rs"));
         }

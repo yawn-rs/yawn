@@ -130,14 +130,18 @@ impl Dev {
     fn new(src: DevSource, sink: EventSink) -> Dev {
         let (tx, rx) = mpsc::channel();
         let lane = |name: &str| {
-            replay::Lane::new(&src.project.root, src.project.dev_dir.join(name))
+            replay::Lane::new(
+                &src.project.root,
+                &src.project.watched_crates(),
+                src.project.dev_dir.join(name),
+            )
                 .map(|l| Arc::new(Mutex::new(l)))
         };
         let wanted = yawn_rsx::project::split_enabled(&src.project.root)
             && yawn_rsx::project::dynamic_enabled(&src.project.root);
         let dynamic = if wanted {
             match dynamic::available() {
-                Ok(()) => Some(dynamic::Dynamic::new(&src.project.root, &src.project.dev_dir)),
+                Ok(()) => Some(dynamic::Dynamic::new(&src.project.root, &src.project.dev_dir, &src.project.libs)),
                 Err(why) => {
                     sink.log(Level::Info, "client", format!("route hot-swap off: {why}"));
                     None
@@ -628,7 +632,7 @@ impl Dev {
             }
         }
         let snapshot = (cs.client && rsx_ok)
-            .then(|| literals::Snapshot::read(&self.project.root, &mut self.snapshot_cache))
+            .then(|| literals::Snapshot::read(&self.project.root, &self.project.libs, &mut self.snapshot_cache))
             .flatten();
         let patch = if !cs.initial
             && !cs.server
@@ -687,7 +691,9 @@ impl Dev {
             && let Some(mut d) = self.dynamic.take()
         {
             match d.plan() {
-                dynamic::Plan::Nothing => {}
+                dynamic::Plan::Nothing => {
+                    self.log(Level::Debug, "client", "hot swap: no generated code changed");
+                }
                 dynamic::Plan::Full(why) => {
                     self.log(Level::Debug, "client", format!("full build: {why}"));
                     d.reset_exports();
@@ -706,9 +712,7 @@ impl Dev {
                         d.overlay.add(signed.clone());
                         d.native_overlay.add(signed);
                     }
-                    let app = yawn_rsx::manifest::package_name(&self.project.root)
-                        .unwrap_or_else(|| "app".into());
-                    let prefix = overlay::prefix(&app);
+                    let own = d.scope();
                     let names: Vec<String> =
                         leaves.iter().map(|l| overlay::crate_name(&l.package)).collect();
                     let overlay_wasm = d.overlay.active();
@@ -716,7 +720,7 @@ impl Dev {
                     let lane_map = |lane: usize| {
                         self.lanes[lane].as_ref().map(|l| {
                             let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
-                            overlay::collect(&prefix, &names, &mut |n| l.recorded(n))
+                            overlay::collect(&own, &names, &mut |n| l.recorded(n))
                         })
                     };
                     let mut missing: Vec<String> = Vec::new();
@@ -738,12 +742,15 @@ impl Dev {
                     if !missing.is_empty() {
                         for leaf in d.crates() {
                             if missing.contains(&overlay::crate_name(&leaf.package)) {
-                                let root = self
-                                    .project
-                                    .root
-                                    .join(yawn_rsx::split::CRATES_DIR)
-                                    .join(&leaf.dir)
-                                    .join("lib.rs");
+                                let root = match &leaf.lib {
+                                    Some(lib) => lib.join("src").join("lib.rs"),
+                                    None => self
+                                        .project
+                                        .root
+                                        .join(yawn_rsx::split::CRATES_DIR)
+                                        .join(&leaf.dir)
+                                        .join("lib.rs"),
+                                };
                                 if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&root) {
                                     let _ = f.set_modified(std::time::SystemTime::now());
                                 }
@@ -751,7 +758,7 @@ impl Dev {
                         }
                     }
                     if let Some(map) = wasm_map.as_ref().or(native_map.as_ref()) {
-                        let order = overlay::sorted(&prefix, map, &names);
+                        let order = overlay::sorted(&own, map, &names);
                         leaves.sort_by_key(|l| {
                             order.iter().position(|n| *n == overlay::crate_name(&l.package))
                         });
@@ -858,7 +865,7 @@ impl Dev {
                                         Some(map) => dynamic::Dynamic::native_overlay_chain(
                                             &dev_dir,
                                             &nov,
-                                            &prefix,
+                                            &own,
                                             map,
                                             &leaves,
                                             &kill,
@@ -1067,10 +1074,23 @@ impl Dev {
         if client || server {
             self.progress(0, 0, "cargo", true);
             let mark = errors.len();
+            let counts_before = counts;
             let mut done = match early.take() {
                 Some(done) if !client => done,
                 _ => self.run_cargo(client, server, errors, &mut counts),
             };
+            if !done.ok
+                && !self.superseded()
+                && errors.len() > mark
+                && errors[mark..].iter().any(|e| {
+                    e.contains("error writing dependencies")
+                        || (e.contains("couldn't find file") && e.contains("crates/"))
+                })
+            {
+                errors.truncate(mark);
+                counts = counts_before;
+                done = self.run_cargo(client, server, errors, &mut counts);
+            }
             if self.dropped_dynamic {
                 self.dropped_dynamic = false;
                 errors.truncate(mark);
@@ -1709,6 +1729,9 @@ impl Dev {
             .stderr(Stdio::piped());
         if let Some(p) = self.port {
             cmd.env("YAWN_PORT", p.to_string());
+        }
+        if std::env::var_os("RUST_BACKTRACE").is_none() {
+            cmd.env("RUST_BACKTRACE", "1");
         }
         cargo::own_group(&mut cmd);
         let mut child = match cmd.spawn() {

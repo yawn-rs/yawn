@@ -207,6 +207,15 @@ fn finish_root(t: &mut Table, name: &str) {
     t.insert("workspace".into(), Value::Table(Table::new()));
 }
 
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_file_name(format!(
+        ".{}.yawn-tmp",
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    ));
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)
+}
+
 /// Writes `.yawn/Cargo.toml` when it changed; returns whether it did
 pub fn write(root: &Path, router: bool, members: &[Member]) -> Result<bool, String> {
     let user = fs::read_to_string(root.join("Cargo.toml"))
@@ -216,14 +225,14 @@ pub fn write(root: &Path, router: bool, members: &[Member]) -> Result<bool, Stri
     fs::create_dir_all(root.join(".yawn")).map_err(|e| e.to_string())?;
     let mut changed = fs::read_to_string(&path).map_or(true, |old| old != text);
     if changed {
-        fs::write(&path, text).map_err(|e| format!("cannot write {MANIFEST}: {e}"))?;
+        write_atomic(&path, &text).map_err(|e| format!("cannot write {MANIFEST}: {e}"))?;
     }
     for m in members {
         let text = generate_member(&user, router, m)?;
         let path = root.join(".yawn/crates").join(&m.dir).join("Cargo.toml");
         if fs::read_to_string(&path).map_or(true, |old| old != text) {
             fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            write_atomic(&path, &text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             changed = true;
         }
     }

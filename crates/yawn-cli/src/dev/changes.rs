@@ -44,10 +44,28 @@ pub fn classify(
         let name = path.file_name()?.to_str()?;
         return (!is_noise(name)).then_some(Change::Data);
     }
-    // A component library
-    if libs.iter().any(|l| path.starts_with(l.join("src"))) {
+    // A component library: its sources are classified like the project's own, and a change of
+    // a body that a dev build can replace is the client's
+    if let Some(lib) = libs.iter().find(|l| path.starts_with(l.join("src"))) {
         let name = path.file_name()?.to_str()?;
-        return (!is_noise(name)).then_some(Change::Both);
+        if is_noise(name) {
+            return None;
+        }
+        let under_src = path.strip_prefix(lib.join("src")).ok()?;
+        let ext = path.extension().and_then(|e| e.to_str());
+        if ext == Some("rsx") {
+            return Some(Change::Client);
+        }
+        if ext == Some("rs")
+            && lib
+                .join(yawn_rsx::project::OUT_DIR)
+                .join(yawn_rsx::mirror::DIR)
+                .join(under_src)
+                .is_file()
+        {
+            return Some(Change::Client);
+        }
+        return Some(Change::Both);
     }
     let rel = path.strip_prefix(root).ok()?;
     let name = rel.file_name()?.to_str()?;
@@ -267,7 +285,7 @@ mod tests {
         assert_eq!(c("/p/src/server.rs"), Some(Change::Server));
         assert_eq!(c("/p/src/api/users/[id].rs"), Some(Change::Server));
         assert_eq!(c("/p/Cargo.toml"), Some(Change::Both));
-        assert_eq!(c("/lib/src/ui/card.rsx"), Some(Change::Both));
+        assert_eq!(c("/lib/src/ui/card.rsx"), Some(Change::Client));
         assert_eq!(c("/lib/src/.hidden"), None);
         assert_eq!(c("/lib/target/x"), None);
         assert_eq!(c("/p/.env"), Some(Change::Config));

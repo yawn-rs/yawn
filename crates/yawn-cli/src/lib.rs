@@ -19,6 +19,7 @@ pub mod env;
 pub mod error;
 pub mod event;
 pub mod finalize;
+pub mod hot;
 pub mod new;
 pub mod optimize;
 pub mod output;

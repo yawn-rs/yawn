@@ -47,24 +47,44 @@ pub fn crate_name(package: &str) -> String {
     package.replace('-', "_")
 }
 
-pub fn prefix(app: &str) -> String {
-    yawn_rsx::manifest::member_package(app, "").replace('-', "_")
+/// Which crates are the application's own: the crates its split is cut into and its libraries
+pub struct Scope {
+    prefix: String,
+    libs: Vec<String>,
 }
 
-fn externs<'a>(argv: &'a [String], prefix: &'a str) -> impl Iterator<Item = String> + 'a {
+impl Scope {
+    pub fn new(app: &str, libs: &[String]) -> Scope {
+        Scope {
+            prefix: yawn_rsx::manifest::member_package(app, "").replace('-', "_"),
+            libs: libs.iter().map(|l| crate_name(l)).collect(),
+        }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        name.starts_with(&self.prefix) || self.libs.iter().any(|l| l == name)
+    }
+
+    /// A crate's name without what all the crates of the split share
+    pub fn short<'a>(&self, name: &'a str) -> &'a str {
+        name.strip_prefix(&self.prefix).unwrap_or(name)
+    }
+}
+
+fn externs<'a>(argv: &'a [String], scope: &'a Scope) -> impl Iterator<Item = String> + 'a {
     argv.iter().enumerate().filter_map(move |(i, a)| {
         if i == 0 || argv[i - 1] != "--extern" {
             return None;
         }
         let name = a.split('=').next()?;
-        name.starts_with(prefix).then(|| name.to_string())
+        scope.has(name).then(|| name.to_string())
     })
 }
 
 /// The recorded commands of `roots` and of every crate of the project they depend on, or the names
 /// of the crates nothing was recorded of (cargo never ran rustc for them: they were fresh)
 pub fn collect(
-    prefix: &str,
+    scope: &Scope,
     roots: &[String],
     rec: &mut dyn FnMut(&str) -> Option<Recorded>,
 ) -> Result<BTreeMap<String, Recorded>, Vec<String>> {
@@ -79,16 +99,16 @@ pub fn collect(
             missing.insert(name);
             continue;
         };
-        queue.extend(externs(&r.argv, prefix));
+        queue.extend(externs(&r.argv, scope));
         out.insert(name, r);
     }
     if missing.is_empty() { Ok(out) } else { Err(missing.into_iter().collect()) }
 }
 
-fn deps_of(recs: &BTreeMap<String, Recorded>, prefix: &str) -> BTreeMap<String, BTreeSet<String>> {
+fn deps_of(recs: &BTreeMap<String, Recorded>, scope: &Scope) -> BTreeMap<String, BTreeSet<String>> {
     recs.iter()
         .map(|(n, r)| {
-            (n.clone(), externs(&r.argv, prefix).filter(|d| recs.contains_key(d)).collect())
+            (n.clone(), externs(&r.argv, scope).filter(|d| recs.contains_key(d)).collect())
         })
         .collect()
 }
@@ -108,8 +128,8 @@ fn level(
 }
 
 /// `names` with the crates they depend on first
-pub fn sorted(prefix: &str, recs: &BTreeMap<String, Recorded>, names: &[String]) -> Vec<String> {
-    let deps = deps_of(recs, prefix);
+pub fn sorted(scope: &Scope, recs: &BTreeMap<String, Recorded>, names: &[String]) -> Vec<String> {
+    let deps = deps_of(recs, scope);
     let mut memo = BTreeMap::new();
     let mut out = names.to_vec();
     out.sort_by_key(|n| (level(&deps, n, &mut memo), n.clone()));
@@ -173,7 +193,7 @@ fn overlaid(
 }
 
 pub struct Build<'a> {
-    pub prefix: &'a str,
+    pub scope: &'a Scope,
     pub overlay: &'a Overlay,
     pub recs: &'a BTreeMap<String, Recorded>,
     /// How a crate is compiled as `(recorded command, output directory, incremental directory, emit)`
@@ -190,7 +210,7 @@ pub fn run(
     on: &mut dyn FnMut(&Parsed),
 ) -> Result<Vec<(String, PathBuf, bool)>, SideError> {
     let fallback = |why: &str| SideError::Fallback(why.to_string());
-    let deps = deps_of(b.recs, b.prefix);
+    let deps = deps_of(b.recs, b.scope);
     let sigs = b.overlay.sigs();
     let sigs = &sigs;
     let needed: BTreeSet<String> = full.iter().cloned().collect();
@@ -245,7 +265,7 @@ pub fn run(
     }
     let mut out = Vec::new();
     let all: Vec<String> = needed.iter().cloned().collect();
-    for name in sorted(b.prefix, b.recs, &all) {
+    for name in sorted(b.scope, b.recs, &all) {
         let wanted = format!("lib{name}-");
         let rlib = std::fs::read_dir(b.overlay.dir())
             .ok()

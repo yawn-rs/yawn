@@ -3,6 +3,9 @@
 //! `yawn::dynamic`) instead of rebuilding and re-linking the app. The app itself is built as usual.
 
 use super::cargo::{self, KillGroup, Parsed};
+use huss_core::elf::{Scan, writable_segment, ar_objects, elf_names, elf_scan, elf_symbols, elf_unshare, fast_linker};
+pub use huss_core::native::SideError;
+use huss_core::native::{NATIVE, Native, native_argv};
 use super::overlay::{self, Overlay};
 use super::replay::{self, Recorded};
 use std::collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher};
@@ -53,7 +56,7 @@ pub fn patch_glue(pkg: &Path) -> bool {
 
 /// Whether this machine can link side modules: `rust-lld` ships with rustup's `rustc` component
 pub fn available() -> Result<(), String> {
-    if Dynamic::new(Path::new("."), Path::new(".")).linker().is_none() {
+    if Dynamic::new(Path::new("."), Path::new("."), &[]).linker().is_none() {
         return Err("rust-lld not found".into());
     }
     Ok(())
@@ -69,6 +72,9 @@ pub struct Leaf {
     pub server_only: bool,
     /// A public function of it has a new signature
     pub sig: bool,
+    /// The directory of the library, when the crate is one of the project's libraries and not a
+    /// crate of the split
+    pub lib: Option<PathBuf>,
 }
 
 pub enum Plan {
@@ -80,17 +86,13 @@ pub enum Plan {
     Full(String),
 }
 
-pub enum SideError {
-    /// This edit can't be a side module (it needs the app rebuilt)
-    Fallback(String),
-    /// The build failed; the diagnostics went to the caller
-    Failed,
-}
 
 type Snapshot = BTreeMap<PathBuf, (u64, u64)>;
 
 pub struct Dynamic {
     root: PathBuf,
+    /// The component libraries of the project (path dependencies that are Yawn projects)
+    libs: Vec<PathBuf>,
     dev_dir: PathBuf,
     exports: BTreeSet<String>,
     server_exports: BTreeSet<String>,
@@ -99,7 +101,7 @@ pub struct Dynamic {
     snapshot: Option<Snapshot>,
     version: u64,
     lld: Option<PathBuf>,
-    native: Vec<(String, PathBuf)>,
+    native: Native,
     learned: BTreeSet<String>,
     runtime_off: bool,
     runtime_seen:
@@ -110,15 +112,12 @@ pub struct Dynamic {
     pub overlay: Arc<Overlay>,
     pub native_overlay: Arc<Overlay>,
     side_exports: BTreeSet<String>,
-    app_exe: Option<PathBuf>,
-    app_statics: Option<((std::time::SystemTime, u64), Option<BTreeSet<String>>)>,
 }
 
 type Sigs = BTreeMap<PathBuf, BTreeMap<String, String>>;
 type Items = BTreeMap<PathBuf, Vec<String>>;
 
 static SIDE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static NATIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The command that builds a crate as a side module: as cargo ran it, but position independent,
 /// without optimization, linking into `work` and keeping its incremental state in `incr`
@@ -263,35 +262,6 @@ fn only_added(before: Option<&Vec<String>>, after: Option<&Vec<String>>) -> bool
     true
 }
 
-fn native_argv(rec: &Recorded, out: &Path, incr: &Path, emit: &str) -> Vec<String> {
-    let mut argv = Vec::new();
-    let mut i = 0;
-    while i < rec.argv.len() {
-        let a = rec.argv[i].as_str();
-        let next = rec.argv.get(i + 1).map(String::as_str).unwrap_or("");
-        if a == "--emit" || a == "--out-dir" || (a == "-C" && next.starts_with("incremental=")) {
-            i += 2;
-            continue;
-        }
-        if a.starts_with("--emit=") || a.starts_with("-Cincremental=") {
-            i += 1;
-            continue;
-        }
-        if a == "-C" && next.starts_with("opt-level=") {
-            argv.extend(["-C".into(), "opt-level=0".into()]);
-            i += 2;
-            continue;
-        }
-        argv.push(rec.argv[i].clone());
-        i += 1;
-    }
-    argv.extend([emit.into(), "--out-dir".into(), out.to_string_lossy().into_owned()]);
-    argv.extend(["-C".into(), format!("incremental={}", incr.display())]);
-    if emit == "--emit=metadata" {
-        argv.extend(["-Z".into(), "always-encode-mir=yes".into()]);
-    }
-    argv
-}
 
 fn hash<T: Hash + ?Sized>(v: &T) -> u64 {
     let mut h = DefaultHasher::new();
@@ -334,9 +304,10 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 impl Dynamic {
-    pub fn new(root: &Path, dev_dir: &Path) -> Dynamic {
+    pub fn new(root: &Path, dev_dir: &Path, libs: &[PathBuf]) -> Dynamic {
         let mut d = Dynamic {
             root: root.to_path_buf(),
+            libs: libs.to_vec(),
             dev_dir: dev_dir.to_path_buf(),
             exports: BTreeSet::new(),
             server_exports: BTreeSet::new(),
@@ -347,7 +318,7 @@ impl Dynamic {
             snapshot: None,
             version: 0,
             lld: None,
-            native: Vec::new(),
+            native: Native::new(),
             learned: BTreeSet::new(),
             failures: None,
             sigs: Sigs::new(),
@@ -355,8 +326,6 @@ impl Dynamic {
             overlay: Overlay::new(dev_dir.join("overlay-wasm")),
             native_overlay: Overlay::new(dev_dir.join("overlay-native")),
             side_exports: BTreeSet::new(),
-            app_exe: None,
-            app_statics: None,
         };
         d.overlay.clear();
         d.native_overlay.clear();
@@ -387,6 +356,9 @@ impl Dynamic {
     fn scan(&self) -> (Snapshot, Sigs, Items) {
         let mut files = Vec::new();
         walk(&self.root.join(yawn_rsx::project::OUT_DIR), &mut files);
+        for lib in &self.libs {
+            walk(&lib.join(yawn_rsx::project::OUT_DIR), &mut files);
+        }
         let mut snapshot = Snapshot::new();
         let mut sigs = Sigs::new();
         let mut items = Items::new();
@@ -420,6 +392,22 @@ impl Dynamic {
     fn owners(&self) -> Vec<(PathBuf, bool, Leaf)> {
         let pkg = yawn_rsx::manifest::package_name(&self.root).unwrap_or_else(|| "app".into());
         let mut out = Vec::new();
+        // a library is one crate, everything generated for it belongs to it
+        for lib in &self.libs {
+            let Some(package) = yawn_rsx::manifest::package_name(lib) else { continue };
+            let name = lib.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            out.push((
+                lib.join(yawn_rsx::project::OUT_DIR),
+                true,
+                Leaf {
+                    dir: format!("lib-{name}"),
+                    package,
+                    server_only: false,
+                    sig: false,
+                    lib: Some(lib.clone()),
+                },
+            ));
+        }
         let Ok(rd) = std::fs::read_dir(self.root.join(yawn_rsx::split::CRATES_DIR)) else {
             return out;
         };
@@ -438,6 +426,7 @@ impl Dynamic {
                 package: yawn_rsx::manifest::member_package(&pkg, &dir),
                 server_only: false,
                 sig: false,
+                lib: None,
             };
             let generated = self.root.join(yawn_rsx::project::OUT_DIR);
             let mut queue: Vec<String> = vec![text];
@@ -468,6 +457,19 @@ impl Dynamic {
             }
         }
         out
+    }
+
+    /// Which crates of a build are the project's own
+    /// The executable the libraries of a swap resolve against
+    pub fn set_app_exe(&mut self, exe: &Path) {
+        self.native.set_app_exe(exe);
+    }
+
+    pub fn scope(&self) -> overlay::Scope {
+        let app = yawn_rsx::manifest::package_name(&self.root).unwrap_or_else(|| "app".into());
+        let libs: Vec<String> =
+            self.libs.iter().filter_map(|l| yawn_rsx::manifest::package_name(l)).collect();
+        overlay::Scope::new(&app, &libs)
     }
 
     pub fn crates(&self) -> Vec<Leaf> {
@@ -642,10 +644,7 @@ impl Dynamic {
     /// The server was rebuilt: the route libraries loaded into the old one are gone with it
     pub fn reset_native(&mut self, dev_dir: &Path) {
         self.native_overlay.clear();
-        let _ = std::fs::remove_dir_all(dev_dir.join("native"));
-        let _ = std::fs::create_dir_all(dev_dir);
-        let _ = std::fs::write(dev_dir.join("native.json"), "[]");
-        self.native.clear();
+        self.native.reset(dev_dir);
     }
 
     /// Builds one route for the running server as a shared library it loads on its next request
@@ -705,32 +704,9 @@ impl Dynamic {
         kill: &KillGroup,
         on: &mut dyn FnMut(&Parsed),
     ) -> Result<PathBuf, SideError> {
-        let fallback = |why: &str| SideError::Fallback(why.to_string());
-        if !cfg!(unix) {
-            return Err(fallback("route libraries need a unix server"));
-        }
-        let _turn = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let work = dev_dir.join(tmp).join(&leaf.dir);
-        let incr = dev_dir.join("native-incr").join(&leaf.dir);
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).map_err(|e| fallback(&e.to_string()))?;
-        let argv = native_argv(rec, &work, &incr, "--emit=link");
-        let t = std::time::Instant::now();
-        let ok = replay::run_recorded(&argv, &rec.env, &rec.cwd, kill, on)
-            .map_err(|e| fallback(&e.to_string()))?;
-        if std::env::var_os("YAWN_PROFILE").is_some() {
-            eprintln!("SIDE-PROF {} native-rustc {:?}", leaf.dir, t.elapsed());
-        }
-        if !ok {
-            return Err(SideError::Failed);
-        }
-        std::fs::read_dir(&work)
-            .ok()
-            .and_then(|rd| {
-                rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "rlib"))
-            })
-            .ok_or_else(|| fallback("rustc produced no library"))
+        huss_core::native::rustc_emit(dev_dir, tmp, &leaf.dir, rec, kill, on, "--emit=link")
     }
+
 
     /// [`build_side`](Self::build_side) for leaves one of which changed a public signature, or after
     /// one did: the crates between are rebuilt as metadata and the leaves link as modules, the ones
@@ -746,8 +722,7 @@ impl Dynamic {
         let fallback = |why: &str| SideError::Fallback(why.to_string());
         let lld = self.linker().ok_or_else(|| fallback("rust-lld not found"))?;
         let _turn = SIDE.lock().unwrap_or_else(|e| e.into_inner());
-        let app = yawn_rsx::manifest::package_name(&self.root).unwrap_or_else(|| "app".into());
-        let prefix = overlay::prefix(&app);
+        let scope = self.scope();
         let names: Vec<String> = leaves
             .iter()
             .filter(|l| !l.server_only)
@@ -763,12 +738,12 @@ impl Dynamic {
         let t0 = std::time::Instant::now();
         let built = overlay::run(
             &overlay::Build {
-                prefix: &prefix,
+                scope: &scope,
                 overlay: &self.overlay,
                 recs,
                 argv: &argv,
                 incr: &|n: &str| {
-                    dev_dir.join("dyn-incr").join(n.strip_prefix(&prefix).unwrap_or(n))
+                    dev_dir.join("dyn-incr").join(scope.short(n))
                 },
             },
             &names,
@@ -801,7 +776,7 @@ impl Dynamic {
     pub fn native_overlay_chain(
         dev_dir: &Path,
         overlay: &Overlay,
-        prefix: &str,
+        scope: &overlay::Scope,
         recs: &BTreeMap<String, Recorded>,
         leaves: &[Leaf],
         kill: &KillGroup,
@@ -814,12 +789,12 @@ impl Dynamic {
         let t0 = std::time::Instant::now();
         let built = overlay::run(
             &overlay::Build {
-                prefix,
+                scope,
                 overlay,
                 recs,
                 argv: &argv,
                 incr: &|n: &str| {
-                    dev_dir.join("native-incr").join(n.strip_prefix(prefix).unwrap_or(n))
+                    dev_dir.join("native-incr").join(scope.short(n))
                 },
             },
             &names,
@@ -832,6 +807,15 @@ impl Dynamic {
         Ok(built)
     }
 
+    pub fn link_native_parts(
+        &mut self,
+        key: &str,
+        parts: &[(PathBuf, bool)],
+        dev_dir: &Path,
+    ) -> Result<(), SideError> {
+        self.native.link_parts(key, parts, dev_dir)
+    }
+
     /// The linking half of [`build_native`](Self::build_native)
     pub fn link_native(
         &mut self,
@@ -839,89 +823,9 @@ impl Dynamic {
         rlib: &Path,
         dev_dir: &Path,
     ) -> Result<(), SideError> {
-        self.link_native_parts(&leaf.dir, &[(rlib.to_path_buf(), false)], dev_dir)
+        self.native.link_parts(&leaf.dir, &[(rlib.to_path_buf(), false)], dev_dir)
     }
 
-    /// The library of one or more libraries: the objects of those flagged `false` go in whole, those
-    /// of the others only as far as something needs them
-    pub fn link_native_parts(
-        &mut self,
-        key: &str,
-        parts: &[(PathBuf, bool)],
-        dev_dir: &Path,
-    ) -> Result<(), SideError> {
-        let fallback = |why: &str| SideError::Fallback(why.to_string());
-        let work = dev_dir.join("native");
-        let tmp = work.join(format!("{key}.objects"));
-        let known = self.app_statics();
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).map_err(|e| fallback(&e.to_string()))?;
-        let mut objects = Vec::new();
-        let mut lazy = Vec::new();
-        for (n, (rlib, lazily)) in parts.iter().enumerate() {
-            let data = std::fs::read(rlib).map_err(|e| fallback(&e.to_string()))?;
-            for (i, (name, body)) in ar_objects(&data).into_iter().enumerate() {
-                let path = tmp.join(format!("{n}-{i}-{}", name.replace('/', "_")));
-                let body = elf_unshare(body, known.as_ref()).map_err(|e| fallback(&e))?;
-                std::fs::write(&path, body).map_err(|e| fallback(&e.to_string()))?;
-                if *lazily { lazy.push(path) } else { objects.push(path) }
-            }
-        }
-        if objects.is_empty() {
-            return Err(fallback("the route library has no object code"));
-        }
-        self.version += 1;
-        let out = work.join(format!("{}.{}.so", key, self.version));
-        let t = std::time::Instant::now();
-        let link = |fast: Option<&str>| {
-            let mut cc = Command::new("cc");
-            if cfg!(target_os = "macos") {
-                cc.args(["-dynamiclib", "-undefined", "dynamic_lookup", "-o"]);
-            } else {
-                cc.args(["-shared", "-Wl,-Bsymbolic"]);
-                if let Some(ld) = fast {
-                    cc.arg(format!("-fuse-ld={ld}"));
-                }
-                cc.arg("-o");
-            }
-            cc.arg(&out).args(&objects);
-            match fast {
-                Some(_) if !lazy.is_empty() => {
-                    cc.arg("-Wl,--start-lib").args(&lazy).arg("-Wl,--end-lib");
-                }
-                _ => {
-                    cc.args(&lazy);
-                }
-            }
-            cc.output()
-        };
-        let fast = if cfg!(target_os = "macos") { None } else { fast_linker() };
-        let mut linked = link(fast).map_err(|e| fallback(&e.to_string()))?;
-        if fast.is_some() && !linked.status.success() {
-            linked = link(None).map_err(|e| fallback(&e.to_string()))?;
-        }
-        if std::env::var_os("YAWN_PROFILE").is_some() {
-            eprintln!("SIDE-PROF {} so-link {:?} ({})", key, t.elapsed(), fast.unwrap_or("cc"));
-        }
-        let _ = std::fs::remove_dir_all(&tmp);
-        if !linked.status.success() {
-            return Err(fallback(&String::from_utf8_lossy(&linked.stderr)));
-        }
-        self.native.retain(|(d, old)| {
-            if d == key {
-                let _ = std::fs::remove_file(old);
-            }
-            d != key
-        });
-        self.native.push((key.to_string(), out));
-        let list: Vec<String> =
-            self.native.iter().map(|(_, p)| p.to_string_lossy().into_owned()).collect();
-        std::fs::write(
-            dev_dir.join("native.json"),
-            serde_json::to_string(&list).unwrap_or_default(),
-        )
-        .map_err(|e| fallback(&e.to_string()))
-    }
 
     fn dyn_dir(&self, dist: &Path) -> PathBuf {
         dist.join("pkg").join("dyn")
@@ -1304,7 +1208,7 @@ impl Dynamic {
             return out;
         }
         out.extend(self.std_symbols());
-        let yawn = ["yawn_web", "yawn_kit", "yawn_reactivity", "yawn_router"];
+        let yawn = ["yawn_web", "huss_runtime", "yawn_kit", "yawn_reactivity", "yawn_router"];
         // the crates of the project too: a generic function a crate of it instantiated (the first
         // `signal("1")` of a text) is shared with the ones above it, which then import it from the
         // app, where nothing calls it as long as no code of the app uses that instantiation
@@ -1394,7 +1298,7 @@ impl Dynamic {
         if !cfg!(target_os = "linux") {
             return Ok(false);
         }
-        self.app_exe = Some(exe.to_path_buf());
+        self.native.set_app_exe(exe);
         let mut wanted = BTreeSet::new();
         for leaf in self.crates() {
             let krate = leaf.package.replace('-', "_");
@@ -1420,22 +1324,6 @@ impl Dynamic {
         relink_copy(&bin.out_dir.join(name), exe)?;
         self.server_exports = wanted;
         Ok(true)
-    }
-
-    /// The mirrored statics the running server defines, so a static that is new since its build stays
-    /// in the route library that introduces it. `None` when the server cannot be read
-    fn app_statics(&mut self) -> Option<BTreeSet<String>> {
-        let exe = self.app_exe.clone()?;
-        let meta = std::fs::metadata(&exe).ok()?;
-        let stamp = (meta.modified().ok()?, meta.len());
-        if let Some((seen, set)) = &self.app_statics
-            && *seen == stamp
-        {
-            return set.clone();
-        }
-        let set = elf_names(&exe, "__yawn_s_");
-        self.app_statics = Some((stamp, set.clone()));
-        set
     }
 
     /// Whether the crate has statics a library of its own could not share with the server
@@ -1518,45 +1406,6 @@ impl Dynamic {
 fn relink_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
     let _ = std::fs::remove_file(dst);
     std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ()))
-}
-
-/// The object files of a static library
-fn ar_objects(data: &[u8]) -> Vec<(String, &[u8])> {
-    let mut out = Vec::new();
-    if !data.starts_with(b"!<arch>\n") {
-        return out;
-    }
-    let mut i = 8;
-    let mut names: &[u8] = &[];
-    while i + 60 <= data.len() {
-        let header = &data[i..i + 60];
-        let name = String::from_utf8_lossy(&header[..16]).trim_end().to_string();
-        let size: usize = String::from_utf8_lossy(&header[48..58]).trim().parse().unwrap_or(0);
-        let start = i + 60;
-        let Some(body) = data.get(start..start + size) else { break };
-        if name == "//" {
-            names = body;
-        } else if name != "/" && !name.starts_with("/SYM64/") {
-            let real = match name
-                .strip_prefix('/')
-                .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
-            {
-                Some(offset) => {
-                    let at: usize = offset.parse().unwrap_or(0);
-                    let rest = names.get(at..).unwrap_or_default();
-                    let end =
-                        rest.iter().position(|&b| b == b'/' || b == b'\n').unwrap_or(rest.len());
-                    String::from_utf8_lossy(&rest[..end]).into_owned()
-                }
-                None => name.trim_end_matches('/').to_string(),
-            };
-            if real.ends_with(".o") {
-                out.push((real, body));
-            }
-        }
-        i = start + size + (size & 1);
-    }
-    out
 }
 
 struct Reader<'a> {
@@ -1666,29 +1515,6 @@ fn wasm_exports(d: &[u8]) -> Option<Vec<String>> {
         }
     }
     Some(out)
-}
-
-/// What an object file defines and refers to
-#[derive(Default)]
-struct Scan {
-    defined: BTreeSet<String>,
-    undefined: BTreeSet<String>,
-    /// Defined mutable statics: a second copy of one would be a second variable
-    writable: BTreeSet<String>,
-    /// Mutable statics that have no name to share by
-    unshareable: bool,
-    reasons: Vec<String>,
-}
-
-fn is_registration(name: &str) -> bool {
-    name.ends_with("___INVENTORY")
-}
-
-fn writable_segment(name: &str) -> bool {
-    name.starts_with(".bss")
-        || name.starts_with(".tbss")
-        || name.starts_with(".tdata")
-        || (name.starts_with(".data") && !name.starts_with(".data.rel.ro"))
 }
 
 fn put_u32(out: &mut Vec<u8>, mut v: u32) {
@@ -1859,208 +1685,6 @@ fn wasm_unshare(d: &[u8]) -> Result<Vec<u8>, String> {
         return Err("the crate has a private mutable static".into());
     }
     Ok(out.unwrap_or_else(|| d.to_vec()))
-}
-
-struct Elf<'a> {
-    d: &'a [u8],
-}
-
-impl<'a> Elf<'a> {
-    fn u16(&self, at: usize) -> Option<usize> {
-        Some(u16::from_le_bytes(self.d.get(at..at + 2)?.try_into().ok()?) as usize)
-    }
-    fn u32(&self, at: usize) -> Option<usize> {
-        Some(u32::from_le_bytes(self.d.get(at..at + 4)?.try_into().ok()?) as usize)
-    }
-    fn u64(&self, at: usize) -> Option<usize> {
-        Some(u64::from_le_bytes(self.d.get(at..at + 8)?.try_into().ok()?) as usize)
-    }
-    fn cstr(&self, at: usize) -> String {
-        let rest = self.d.get(at..).unwrap_or_default();
-        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-        String::from_utf8_lossy(&rest[..end]).into_owned()
-    }
-}
-
-/// Walks the symbols of a 64 bit ELF object; with `rewrite` the mutable statics become undefined
-fn elf_symbols(d: &mut [u8], rewrite: bool, known: Option<&BTreeSet<String>>) -> Option<Scan> {
-    if d.get(..4)? != b"\x7fELF" || d.get(4) != Some(&2) {
-        return None;
-    }
-    let (shoff, shentsize, shnum, shstrndx) = {
-        let e = Elf { d };
-        (e.u64(0x28)?, e.u16(0x3a)?, e.u16(0x3c)?, e.u16(0x3e)?)
-    };
-    let header = |i: usize| shoff + i * shentsize;
-    let mut sections = Vec::new();
-    {
-        let e = Elf { d };
-        let strtab = e.u64(header(shstrndx) + 0x18)?;
-        for i in 0..shnum {
-            let h = header(i);
-            sections.push((
-                e.cstr(strtab + e.u32(h)?),
-                e.u32(h + 4)?,
-                e.u64(h + 0x18)?,
-                e.u64(h + 0x20)?,
-                e.u32(h + 0x28)?,
-            ));
-        }
-    }
-    let mut scan = Scan::default();
-    let mut patches = Vec::new();
-    for (_, kind, offset, size, link) in sections.iter().filter(|s| s.1 == 2) {
-        let _ = kind;
-        let e = Elf { d };
-        let strtab = sections.get(*link)?.2;
-        for i in 1..size / 24 {
-            let at = offset + i * 24;
-            let name = e.u32(at)?;
-            let info = *d.get(at + 4)?;
-            let shndx = e.u16(at + 6)?;
-            let (bind, kind) = (info >> 4, info & 0xf);
-            if matches!(kind, 3 | 4) || name == 0 {
-                continue;
-            }
-            let n = e.cstr(strtab + name);
-            if bind == 0 {
-                if kind == 6 && shndx != 0 {
-                    scan.unshareable = true;
-                    scan.reasons.push(format!("tls {n}"));
-                }
-                if shndx != 0
-                    && shndx < 0xff00
-                    && sections.get(shndx).is_some_and(|s| writable_segment(&s.0))
-                    && kind == 1
-                    && !is_registration(&n)
-                {
-                    scan.unshareable = true;
-                    scan.reasons.push(format!("local {} in {}", n, sections[shndx].0));
-                }
-                continue;
-            }
-            if shndx == 0 {
-                scan.undefined.insert(n);
-            } else {
-                scan.defined.insert(n.clone());
-                if shndx < 0xff00 && sections.get(shndx).is_some_and(|s| writable_segment(&s.0)) {
-                    if kind == 6
-                        || sections[shndx].0.starts_with(".tbss")
-                        || sections[shndx].0.starts_with(".tdata")
-                    {
-                        scan.unshareable = true;
-                        scan.reasons.push(format!("tls {n}"));
-                    } else if kind == 1 && !n.starts_with("DW.ref.") {
-                        let new_here =
-                            n.starts_with("__yawn_s_") && known.is_some_and(|k| !k.contains(&n));
-                        scan.writable.insert(n);
-                        if !new_here {
-                            patches.push(at);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if rewrite {
-        for at in patches {
-            d[at + 6..at + 8].copy_from_slice(&0u16.to_le_bytes());
-            d[at + 8..at + 24].fill(0);
-        }
-    }
-    Some(scan)
-}
-
-/// The defined symbols of an ELF file that start with `prefix`, read from its symbol table alone
-/// (the file itself can be hundreds of megabytes)
-fn elf_names(path: &Path, prefix: &str) -> Option<BTreeSet<String>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut head = [0u8; 64];
-    f.read_exact(&mut head).ok()?;
-    if &head[..4] != b"\x7fELF" || head[4] != 2 {
-        return None;
-    }
-    let u16_at = |b: &[u8], at: usize| {
-        Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize)
-    };
-    let u32_at = |b: &[u8], at: usize| {
-        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
-    };
-    let u64_at = |b: &[u8], at: usize| {
-        Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?) as usize)
-    };
-    let (shoff, shentsize, shnum) =
-        (u64_at(&head, 0x28)?, u16_at(&head, 0x3a)?, u16_at(&head, 0x3c)?);
-    let mut table = vec![0u8; shentsize * shnum];
-    f.seek(SeekFrom::Start(shoff as u64)).ok()?;
-    f.read_exact(&mut table).ok()?;
-    let section = |i: usize| {
-        let h = i * shentsize;
-        Some((
-            u32_at(&table, h + 4)?,
-            u64_at(&table, h + 0x18)?,
-            u64_at(&table, h + 0x20)?,
-            u32_at(&table, h + 0x28)?,
-        ))
-    };
-    let mut out = BTreeSet::new();
-    let mut found = false;
-    for i in 0..shnum {
-        let (kind, offset, size, link) = section(i)?;
-        if kind != 2 {
-            continue;
-        }
-        found = true;
-        let (_, str_offset, str_size, _) = section(link)?;
-        let mut symbols = vec![0u8; size];
-        f.seek(SeekFrom::Start(offset as u64)).ok()?;
-        f.read_exact(&mut symbols).ok()?;
-        let mut strings = vec![0u8; str_size];
-        f.seek(SeekFrom::Start(str_offset as u64)).ok()?;
-        f.read_exact(&mut strings).ok()?;
-        for k in 1..size / 24 {
-            let at = k * 24;
-            let (name, shndx) = (u32_at(&symbols, at)?, u16_at(&symbols, at + 6)?);
-            if shndx == 0 || name == 0 {
-                continue;
-            }
-            let rest = strings.get(name..)?;
-            let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-            if rest[..end].starts_with(prefix.as_bytes()) {
-                out.insert(String::from_utf8_lossy(&rest[..end]).into_owned());
-            }
-        }
-    }
-    found.then_some(out)
-}
-
-fn elf_scan(d: &[u8]) -> Option<Scan> {
-    let mut copy = d.to_vec();
-    elf_symbols(&mut copy, false, None)
-}
-
-/// The object itself, or `Err` when it defines a mutable static: a library linked from it would
-/// have a second copy of the variable, and code of the app can't be made to share it
-fn elf_unshare(d: &[u8], known: Option<&BTreeSet<String>>) -> Result<Vec<u8>, String> {
-    let mut copy = d.to_vec();
-    let scan = elf_symbols(&mut copy, true, known).ok_or("unreadable object")?;
-    if scan.unshareable {
-        let name = scan.reasons.first().cloned().unwrap_or_default();
-        return Err(format!("the crate has a private mutable static {name}"));
-    }
-    Ok(copy)
-}
-
-/// A faster linker than the default one for the `.so` of a swap, when the machine has it
-fn fast_linker() -> Option<&'static str> {
-    static FOUND: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| {
-        ["mold", "lld"].into_iter().find(|name| {
-            let bin = if *name == "lld" { "ld.lld" } else { "mold" };
-            Command::new(bin).arg("--version").output().is_ok_and(|o| o.status.success())
-        })
-    })
 }
 
 #[cfg(test)]
