@@ -222,7 +222,7 @@ fn stateful(text: &str) -> bool {
     })
 }
 
-fn defined_types(text: &str) -> Vec<String> {
+pub(crate) fn defined_types(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for l in text.lines() {
         let t = l.trim_start();
@@ -406,9 +406,25 @@ pub fn refine(root: &Path, plan: &Plan, macros: &[Vec<String>]) -> Option<Refine
             defs.entry(name).or_default().insert(i);
         }
     }
+    let foreign: BTreeSet<String> = nodes
+        .iter()
+        .filter(|node| !node.file.ends_with("routes/mod.rs"))
+        .flat_map(|node| defined_types(&node.text))
+        .collect();
     let mut glue: Vec<(usize, usize)> = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
-        for (idents, _) in impl_headers(&node.text) {
+        let is_routes = node.file.ends_with("routes/mod.rs");
+        if is_routes
+            && crate::ext_impl::rewrite(&node.text, &foreign, &defined_types(&node.text).into_iter().collect())
+                .is_err()
+        {
+            eprintln!("yawn: a route has an `impl` of a type of another module that can't be rewritten (a generic impl?), so the project is split by whole modules. Move the impl next to the type.");
+            return None;
+        }
+        for (idents, is_trait) in impl_headers(&node.text) {
+            if is_routes && !is_trait {
+                continue;
+            }
             let known: Vec<&BTreeSet<usize>> =
                 idents.iter().filter_map(|id| defs.get(id)).collect();
             if known.is_empty() || known.iter().any(|set| set.contains(&i)) {
@@ -562,6 +578,15 @@ fn header(body: String) -> String {
 }
 
 impl Refined {
+    /// The names of the types defined outside the routes
+    pub fn foreign_types(&self) -> BTreeSet<String> {
+        self.nodes
+            .iter()
+            .filter(|node| !node.file.ends_with("routes/mod.rs"))
+            .flat_map(|node| defined_types(&node.text))
+            .collect()
+    }
+
     pub fn crate_ident(&self, k: usize) -> String {
         crate::manifest::member_package(&self.pkg, &self.crates[k].dir).replace('-', "_")
     }

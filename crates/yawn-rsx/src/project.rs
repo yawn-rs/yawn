@@ -311,7 +311,12 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<bool> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, content)?;
+    let tmp = path.with_file_name(format!(
+        ".{}.yawn-tmp",
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    ));
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
     Ok(true)
 }
 
@@ -433,12 +438,33 @@ pub fn app_packages(root: &Path) -> Vec<String> {
 /// [`compile_project`] with the split decided by the caller: `yawn build` passes `false` (one
 /// crate, see `split`)
 pub fn compile_project_with(root: &Path, split: bool) -> Result<Report, Vec<FileDiagnostic>> {
+    let dynamic = split && dynamic_enabled(root);
+    let mirror = dynamic && crate::mirror::enabled(root);
+    if mirror {
+        // what a public function is called from is looked for in the libraries too, and the libraries
+        // compile first
+        let mut dirs = vec![root.join("src")];
+        dirs.extend(libraries(root).into_iter().map(|l| l.join("src")));
+        crate::hotfn::index_words(&dirs);
+    }
+    compile_tree(root, split, dynamic, mirror, root)
+}
+
+/// The project and its libraries, which are compiled the way the project is: a dev build with
+/// replaceable functions has them in its libraries too
+fn compile_tree(
+    root: &Path,
+    split: bool,
+    dynamic: bool,
+    mirror: bool,
+    config: &Path,
+) -> Result<Report, Vec<FileDiagnostic>> {
     // component libraries first: the project's own files use them
     let mut lib_errors = Vec::new();
     let mut lib_report = Report::default();
     for lib in libraries(root) {
         let name = lib.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match compile_project_with(&lib, false) {
+        match compile_tree(&lib, false, dynamic, mirror, config) {
             Ok(r) => {
                 lib_report.written += r.written;
                 lib_report.sources.extend(r.sources.into_iter().map(|s| format!("{name}/{s}")));
@@ -449,7 +475,7 @@ pub fn compile_project_with(root: &Path, split: bool) -> Result<Report, Vec<File
             })),
         }
     }
-    match compile_own(root, split) {
+    match compile_own(root, split, dynamic, mirror, config) {
         Ok(mut report) => {
             report.written += lib_report.written;
             report.sources.extend(lib_report.sources);
@@ -462,10 +488,15 @@ pub fn compile_project_with(root: &Path, split: bool) -> Result<Report, Vec<File
     }
 }
 
-fn compile_own(root: &Path, split: bool) -> Result<Report, Vec<FileDiagnostic>> {
-    let dynamic = split && dynamic_enabled(root);
+fn compile_own(
+    root: &Path,
+    split: bool,
+    dynamic: bool,
+    mirror: bool,
+    config: &Path,
+) -> Result<Report, Vec<FileDiagnostic>> {
     crate::codegen::set_dynamic(dynamic);
-    crate::mirror::begin(root, dynamic && crate::mirror::enabled(root));
+    crate::mirror::begin(root, mirror, config);
     let out = out_dir(root);
     let sources = find_sources(root);
     let mut errors = Vec::new();
@@ -733,7 +764,10 @@ fn compile_own(root: &Path, split: bool) -> Result<Report, Vec<FileDiagnostic>> 
         return Err(vec![problem(CSS_FILE, format!("cannot write: {e}"))]);
     }
 
-    let (modules_rs, mut folder_files) = modules_file(root, &out, &modules);
+    let (mut modules_rs, mut folder_files) = modules_file(root, &out, &modules);
+    if !has_entry {
+        modules_rs.push_str(&library_modules(root, &modules));
+    }
     if !route_files.is_empty() {
         // the route table lives in the `routes` module, so using it's an explicit import
         let mod_rs = out.join("routes").join("mod.rs");
@@ -764,37 +798,10 @@ fn compile_own(root: &Path, split: bool) -> Result<Report, Vec<FileDiagnostic>> 
             }
         }
     }
-    for (path, text) in folder_files {
-        match write_if_changed(&path, &text) {
-            Ok(changed) => report.written += changed as usize,
-            Err(e) => {
-                return Err(vec![problem(
-                    ".yawn/rsx",
-                    format!("cannot write {}: {e}", path.display()),
-                )]);
-            }
-        }
-        keep.push(path);
-    }
     let (modules_rs, members) = match &split {
         Some(sp) => (sp.modules.clone(), sp.members.clone()),
         None => (modules_rs, Vec::new()),
     };
-    if let Some(client) = split.as_ref().map(|sp| &sp.client).or(client_text.as_ref()) {
-        match write_if_changed(&root.join(CLIENT_ROOT), client) {
-            Ok(changed) => report.written += changed as usize,
-            Err(e) => {
-                return Err(vec![problem(
-                    CLIENT_ROOT,
-                    format!("cannot write generated code: {e}"),
-                )]);
-            }
-        }
-        match crate::manifest::write(root, router, &members) {
-            Ok(changed) => report.written += changed as usize,
-            Err(e) => return Err(vec![problem("Cargo.toml", e)]),
-        }
-    }
     let crates_dir = root.join(crate::split::CRATES_DIR);
     let mut keep_crates: Vec<PathBuf> = Vec::new();
     for (path, text) in split.iter().flat_map(|sp| sp.files.iter()) {
@@ -809,6 +816,39 @@ fn compile_own(root: &Path, split: bool) -> Result<Report, Vec<FileDiagnostic>> 
         }
         keep_crates.push(path.clone());
         keep_crates.push(path.with_file_name("Cargo.toml"));
+    }
+    // the manifests come after the crates' sources: whoever reads the workspace between two writes finds
+    // every crate the manifest lists complete, never one without its `lib.rs` or with a stale dependency list
+    if split.is_some() || client_text.is_some() {
+        match crate::manifest::write(root, router, &members) {
+            Ok(changed) => report.written += changed as usize,
+            Err(e) => return Err(vec![problem("Cargo.toml", e)]),
+        }
+    }
+    // what names a split crate is written last: a build that reads the project between two writes (the client and the server
+    // are compiled side by side) must never see a module file or the client root pointing at a crate it has no manifest for
+    if let Some(client) = split.as_ref().map(|sp| &sp.client).or(client_text.as_ref()) {
+        match write_if_changed(&root.join(CLIENT_ROOT), client) {
+            Ok(changed) => report.written += changed as usize,
+            Err(e) => {
+                return Err(vec![problem(
+                    CLIENT_ROOT,
+                    format!("cannot write generated code: {e}"),
+                )]);
+            }
+        }
+    }
+    for (path, text) in folder_files {
+        match write_if_changed(&path, &text) {
+            Ok(changed) => report.written += changed as usize,
+            Err(e) => {
+                return Err(vec![problem(
+                    ".yawn/rsx",
+                    format!("cannot write {}: {e}", path.display()),
+                )]);
+            }
+        }
+        keep.push(path);
     }
     remove_stale(&crates_dir, &keep_crates);
     keep.push(out.join("modules.rs"));
@@ -898,6 +938,49 @@ fn modules_file(
     let mut files = Vec::new();
     declarations(root, &tree, Path::new(""), out, &mut text, &mut files);
     (text, files)
+}
+
+/// The plain Rust modules of a library that its `lib.rs` leaves to `yawn`: every file or folder of
+/// `src/` it does not declare itself, as a public module. They are declared here so a dev build can
+/// name their mirror instead of the file (`lib.rs` is the library's own and cannot be rewritten).
+fn library_modules(root: &Path, rsx: &BTreeMap<Vec<String>, PathBuf>) -> String {
+    let src = root.join("src");
+    let Ok(lib) = fs::read_to_string(src.join("lib.rs")) else { return String::new() };
+    let declared: Vec<String> = lib
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim_start();
+            let t = t.strip_prefix("pub(crate) ").or_else(|| t.strip_prefix("pub ")).unwrap_or(t);
+            let name = t.strip_prefix("mod ")?.trim_end().strip_suffix(';')?;
+            Some(name.trim().to_string())
+        })
+        .collect();
+    let Ok(entries) = fs::read_dir(&src) else { return String::new() };
+    let mut names: Vec<String> = Vec::new();
+    for e in entries.flatten() {
+        let path = e.path();
+        let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        let plain = if path.is_dir() {
+            path.join("mod.rs").is_file()
+        } else {
+            path.extension().is_some_and(|x| x == "rs") && !matches!(stem.as_str(), "lib" | "main")
+        };
+        if plain
+            && is_ident(&stem)
+            && !declared.contains(&stem)
+            && !rsx.keys().any(|m| m.first() == Some(&stem))
+        {
+            names.push(stem);
+        }
+    }
+    names.sort();
+    names.dedup();
+    let mut text = String::new();
+    for name in names {
+        text.push_str(&path_mod_in(&src, &format!("pub mod {name};")));
+        text.push('\n');
+    }
+    text
 }
 
 fn remove_stale(dir: &Path, keep: &[PathBuf]) {

@@ -448,6 +448,7 @@ fn find_units(client: &str, modules: &str, rsx_dir: &Path) -> Vec<(Unit, bool, u
 }
 
 /// What the split changes in the generated files
+#[derive(Clone)]
 pub struct Split {
     pub client: String,
     pub modules: String,
@@ -468,6 +469,8 @@ struct Leaf {
     deps: BTreeSet<String>,
     /// The lines that bring the modules it uses into scope, when the crates are cut by files
     facade: Option<String>,
+    /// The file with the impls of foreign types turned into traits, when it had any
+    rewritten: Option<String>,
 }
 
 fn leaf_decls(text: &str) -> Vec<(usize, String, String)> {
@@ -491,6 +494,14 @@ fn leaf_decls(text: &str) -> Vec<(usize, String, String)> {
     out
 }
 
+type LeafCalc = Option<(BTreeSet<String>, Option<String>, Option<String>)>;
+
+fn leaf_cache() -> &'static std::sync::Mutex<BTreeMap<PathBuf, (u64, LeafCalc)>> {
+    static CACHE: std::sync::Mutex<BTreeMap<PathBuf, (u64, LeafCalc)>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    &CACHE
+}
+
 /// The route files that can leave the `routes` crate, with the crates each one uses
 fn find_leaves(
     root: &Path,
@@ -509,6 +520,14 @@ fn find_leaves(
         .flat_map(|(i, ms)| ms.iter().map(move |m| (m.as_str(), i)))
         .collect();
     let mut out = Vec::new();
+    // what a route file needs is a function of its text and of everything but the routes
+    let others = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        stamp_of(root, true).hash(&mut h);
+        refined.is_some().hash(&mut h);
+        h.finish()
+    };
     for (path, text) in folder_files {
         if !path.starts_with(&routes_dir) || path.file_name().is_none_or(|n| n != "mod.rs") {
             continue;
@@ -518,7 +537,37 @@ fn find_leaves(
             if !file.starts_with(&routes_dir) {
                 continue;
             }
-            let Ok(source) = fs::read_to_string(&file) else { continue };
+            let Ok(mut source) = fs::read_to_string(&file) else { continue };
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                others.hash(&mut h);
+                source.hash(&mut h);
+                h.finish()
+            };
+            let cached = leaf_cache()
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&file).filter(|(k, _)| *k == key).map(|(_, v)| v.clone()));
+            if let Some(found) = cached {
+                if let Some((deps, facade, rewritten)) = found {
+                    let rel = file.strip_prefix(&routes_dir).unwrap_or(&file).with_extension("");
+                    let dir = format!(
+                        "routes_{}",
+                        rel.to_string_lossy().replace(['/', '-', '[', ']', '.'], "_")
+                    );
+                    out.push((path.clone(), at, Leaf { dir, name, file, deps, facade, rewritten }));
+                }
+                continue;
+            }
+            let mut rewritten = None;
+            if let Some(r) = refined {
+                let local = crate::split_nodes::defined_types(&source).into_iter().collect();
+                if let Ok(Some(text)) = crate::ext_impl::rewrite(&source, &r.foreign_types(), &local) {
+                    source = text.clone();
+                    rewritten = Some(text);
+                }
+            }
             let mut deps = BTreeSet::new();
             let mut stays = false;
             let mut facade = None;
@@ -545,21 +594,95 @@ fn find_leaves(
                     }
                 }
             }
+            if let Ok(mut c) = leaf_cache().lock() {
+                c.insert(
+                    file.clone(),
+                    (key, (!stays).then(|| (deps.clone(), facade.clone(), rewritten.clone()))),
+                );
+            }
             if stays {
                 continue;
             }
             let rel = file.strip_prefix(&routes_dir).unwrap_or(&file).with_extension("");
             let dir =
                 format!("routes_{}", rel.to_string_lossy().replace(['/', '-', '[', ']', '.'], "_"));
-            out.push((path.clone(), at, Leaf { dir, name, file, deps, facade }));
+            out.push((path.clone(), at, Leaf { dir, name, file, deps, facade, rewritten }));
         }
     }
     out
 }
 
+/// Every file the split can read, by path, size and time: when none of them nor the inputs changed,
+/// neither did the result
+fn stamp_of(root: &Path, skip_routes: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn walk(dir: &Path, h: &mut std::collections::hash_map::DefaultHasher, skip_routes: bool) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                if e.file_name() != "target" && !(skip_routes && e.file_name() == "routes") {
+                    walk(&path, h, skip_routes);
+                }
+            } else {
+                path.hash(h);
+                meta.len().hash(h);
+                meta.modified().ok().hash(h);
+            }
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut h);
+    walk(&root.join("src"), &mut h, skip_routes);
+    walk(&root.join(crate::project::OUT_DIR), &mut h, skip_routes);
+    for f in ["Cargo.toml", "Yawn.toml"] {
+        if let Ok(m) = fs::metadata(root.join(f)) {
+            m.len().hash(&mut h);
+            m.modified().ok().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+type Memo = BTreeMap<PathBuf, (u64, Option<Split>)>;
+
+fn memo() -> &'static std::sync::Mutex<Memo> {
+    static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(BTreeMap::new());
+    &MEMO
+}
+
 /// Rewrites the client root and `modules.rs` for a split project, and writes the member crates'
-/// roots
+/// roots. A rebuild that changed nothing the split looks at gets the answer of the last one
 pub fn apply(
+    root: &Path,
+    client: &str,
+    modules: &str,
+    folder_files: &[(PathBuf, String)],
+) -> Option<Split> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    stamp_of(root, false).hash(&mut h);
+    client.hash(&mut h);
+    modules.hash(&mut h);
+    folder_files.hash(&mut h);
+    let key = h.finish();
+    if let Ok(m) = memo().lock()
+        && let Some((k, found)) = m.get(root)
+        && *k == key
+    {
+        return found.clone();
+    }
+    let found = apply_fresh(root, client, modules, folder_files);
+    if let Ok(mut m) = memo().lock() {
+        m.insert(root.to_path_buf(), (key, found.clone()));
+    }
+    found
+}
+
+fn apply_fresh(
     root: &Path,
     client: &str,
     modules: &str,
@@ -713,9 +836,17 @@ pub fn apply(
                 }
             }
             // inside `route`, so the route's name can equal that of a module it imports
+            let route_file = match &leaf.rewritten {
+                Some(body) => {
+                    let copy = root.join(CRATES_DIR).join(&leaf.dir).join("route.rs");
+                    files.push((copy.clone(), body.clone()));
+                    copy
+                }
+                None => leaf.file.clone(),
+            };
             text.push_str(&format!(
                 "pub mod route {{\n#[path = {:?}]\npub mod {};\n}}\n",
-                crate::project::slashed(&leaf.file),
+                crate::project::slashed(&route_file),
                 leaf.name
             ));
             files.push((root.join(CRATES_DIR).join(&leaf.dir).join("lib.rs"), text));
