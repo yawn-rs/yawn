@@ -27,6 +27,9 @@ pub mod schema;
 #[cfg(feature = "serde")]
 pub mod dynamic;
 
+#[cfg(feature = "json")]
+mod json;
+
 pub use yawn_bits_derive::Bits;
 
 use std::fmt;

@@ -12,6 +12,8 @@ rust-version.workspace = true
 [dependencies]
 yawn-bits-derive = { path = "../yawn-bits-derive", version = "0.1.0" }
 serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
 
 [features]
 serde = ["dep:serde"]
+json = ["dep:serde_json"]

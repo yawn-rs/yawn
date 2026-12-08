@@ -113,31 +113,19 @@ fn attributes(t: &mut Tokens) -> Result<Attrs, String> {
     Ok(out)
 }
 
-/// A serde attribute that changes what is written is refused: a positional format cannot do it
+/// Bits writes a type by its own layout (fields in declaration order, enum variants by number), so
+/// the serde attributes that only change how a type looks as JSON (`flatten`, `untagged`, `tag`,
+/// `skip_serializing_if`, `default`...) have no say in it and are ignored. The ones that put other
+/// code in the path of a value (a conversion, a validation) are refused: Bits would silently go
+/// around them.
 fn check_serde(args: TokenStream) -> Result<(), String> {
     const REFUSED: &[(&str, &str)] = &[
-        ("flatten", "a flattened field has no place in a positional encoding: use a named field"),
-        ("untagged", "an untagged enum cannot be told apart without its content: use a tagged one"),
-        ("tag", "an internally tagged enum needs field names: Bits writes the variant as a number"),
-        (
-            "content",
-            "an adjacently tagged enum needs field names: Bits writes the variant as a number",
-        ),
-        ("skip", "a skipped field changes the shape: remove the field or move it out of the type"),
-        ("skip_serializing", "a skipped field changes the shape: remove it"),
-        ("skip_deserializing", "a skipped field changes the shape: remove it"),
-        (
-            "skip_serializing_if",
-            "an omitted field would shift the ones after it: write the field always",
-        ),
-        ("default", "a default needs a missing field, and a positional message never lacks one"),
         ("with", "a custom serializer is not used by Bits: implement Bits for the type"),
         ("serialize_with", "a custom serializer is not used by Bits: implement Bits for the type"),
         (
             "deserialize_with",
             "a custom deserializer is not used by Bits: implement Bits for the type",
         ),
-        ("transparent", "write the inner type directly"),
         ("from", "a conversion is not used by Bits: implement Bits for the type"),
         ("into", "a conversion is not used by Bits: implement Bits for the type"),
         ("try_from", "a conversion is not used by Bits: implement Bits for the type"),
