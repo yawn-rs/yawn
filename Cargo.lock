@@ -3054,6 +3054,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "walrus"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04f034ddbc5b46d705409d64c617d01b9ed8c6c9ccac0ab6483e907d525bbf37"
+dependencies = [
+ "anyhow",
+ "gimli",
+ "id-arena",
+ "log",
+ "walrus-macro",
+ "wasm-encoder",
+ "wasmparser 0.245.1",
+]
+
+[[package]]
 name = "walrus-macro"
 version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3115,7 +3130,7 @@ dependencies = [
  "rustc-demangle",
  "serde",
  "serde_json",
- "walrus",
+ "walrus 0.27.3",
  "wasm-bindgen-shared",
  "wasmparser 0.245.1",
 ]
@@ -3504,7 +3519,7 @@ name = "yawn-split"
 version = "0.1.0"
 dependencies = [
  "rustc-demangle",
- "walrus",
+ "walrus 0.28.0",
  "wasmparser 0.244.0",
 ]
 
