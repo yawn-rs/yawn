@@ -21,6 +21,8 @@ struct State {
     /// Bumped by every prefetch and navigation: a delayed prefetch runs only if it is still the latest
     prefetching: Cell<u64>,
     pending: Sig<bool>,
+    /// Set while a navigation of ours is applying its change: it already runs in its own transition
+    pushing: Rc<Cell<bool>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -68,6 +70,12 @@ impl State {
     }
 
     fn go(&self, f: impl FnOnce() + 'static) {
+        let pushing = self.pushing.clone();
+        let f = move || {
+            pushing.set(true);
+            f();
+            pushing.set(false);
+        };
         #[cfg(target_arch = "wasm32")]
         if self.transitions {
             return yawn::dom::with_view_transition(f);
@@ -110,13 +118,19 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
     let arena = Rc::new(routes.compile());
     let location = signal(history.current());
     let alive = Rc::new(Cell::new(true));
+    let pushing = Rc::new(Cell::new(false));
     {
-        let (alive, history) = (alive.clone(), history.clone());
+        let (alive, history, pushing) = (alive.clone(), history.clone(), pushing.clone());
         let h = history.clone();
         h.subscribe(Box::new(move || {
             if alive.get() {
                 let now = history.current();
                 // changes come from outside the runtime too (back button)
+                #[cfg(target_arch = "wasm32")]
+                if transitions && !pushing.get() {
+                    return yawn::dom::with_view_transition(move || ui::run(|| location.set(now)));
+                }
+                let _ = &pushing;
                 ui::run(|| location.set(now));
             }
         }));
@@ -135,6 +149,7 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
         nav: Cell::new(0),
         prefetching: Cell::new(0),
         pending: signal(false),
+        pushing,
     });
     let mine = st.clone();
     let previous = CURRENT.with(|c| c.replace(Some(st)));
