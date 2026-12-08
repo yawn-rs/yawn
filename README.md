@@ -14,9 +14,6 @@
 
 <p align="center">
   <a href="examples/README.md">Examples</a> ·
-  <a href="crates/yawn-rsx/README.md">.rsx guide</a> ·
-  <a href="crates/yawn-router/README.md">Router</a> ·
-  <a href="crates/yawn-reactivity/README.md">Reactivity</a> ·
   <a href="editors/README.md">Editors</a> ·
   <a href="bench/README.md">Benchmarks</a>
 </p>
@@ -40,33 +37,6 @@ them into plain Rust files you can read.
 
 > **Early stage.** The core works, but APIs will change and a few pieces are still missing (see
 > [Status](#status)).
-
-## Features
-
-- **Fine-grained reactivity.** Signals, memos and effects bind to single text nodes, attributes,
-  classes, `if` branches and keyed `for` rows.
-- **Server-side rendering with hydration.** The server renders the page, the WASM client picks it up.
-- **Folder-based routing.** `src/routes/users/[id].rsx` is `/users/:id`, with nested layouts,
-  `<Outlet />`, `<Link />` and a `preload` step that loads data before a page shows.
-- **Fast feedback.** `yawn dev` rebuilds on every save. Stylesheets swap live, text and attribute
-  edits in a view update the page in place, and after any other Rust edit the new client replaces the
-  running one with the values of its signals carried over (numbers, booleans, strings, options and
-  string lists). Compiler errors show their `.rsx` location in the terminal and the browser.
-- **API routes.** A file in `src/api/` is an HTTP endpoint written as an axum handler, with no
-  registration, and `yawn::http` calls it from the client.
-- **Server functions.** A `fn` marked `#[get]`, `#[post]`, `#[put]`, `#[patch]` or `#[delete]` in a
-  `.rsx` file runs on the server; the client calls it like any other async function and gets the
-  typed result back.
-- **Production builds.** `yawn build` writes `dist/` with content-hashed file names and
-  `Cache-Control: immutable` for everything the browser can keep.
-- **Static sites.** `yawn build --static` renders the pages to `.html` for a static host: every
-  route in `src/routes/` without parameters, plus the paths in `[build] prerender` of `Yawn.toml`
-  (`prerender = ["/users/1"]`). The data the pages load is saved next to them. It runs the
-  project's own server during the build to render them.
-- **Tailwind built in.** Tailwind v4 through its standalone executable.
-- **Editor support.** A language server for `.rsx` (rust-analyzer behind a source map, plus HTML,
-  CSS and Tailwind completion), a tree-sitter grammar and a Zed extension.
-- **A small, safe core.** `yawn-reactivity` has no dependencies and `#![forbid(unsafe_code)]`.
 
 ## Quick start
 

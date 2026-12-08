@@ -6,7 +6,7 @@ description = "Language server for .rsx: rust-analyzer behind a source map, plus
 license.workspace = true
 repository.workspace = true
 keywords = ["lsp", "language-server", "rsx", "web", "wasm"]
-include = ["src/**", "data/tailwind-classes.txt", "web/dist/web.cjs", "/README.md"]
+include = ["src/**", "data/tailwind-classes.txt", "web/dist/web.cjs"]
 categories = ["development-tools", "web-programming"]
 rust-version.workspace = true
 
