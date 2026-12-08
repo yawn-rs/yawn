@@ -129,6 +129,7 @@ struct Dev {
 impl Dev {
     fn new(src: DevSource, sink: EventSink) -> Dev {
         let (tx, rx) = mpsc::channel();
+        replay::set_extra_manifest(".yawn/Cargo.toml");
         let lane = |name: &str| {
             replay::Lane::new(
                 &src.project.root,
