@@ -280,9 +280,24 @@ fn error_if_let_without_a_value() {
 }
 
 #[test]
-fn error_unsupported_match() {
-    let (d, _) = err("component A() { view { match 1 { _ => {} } } }");
-    assert!(d.message.contains("`match` is not supported"));
+fn match_becomes_a_switch_on_the_value() {
+    let out = ok(
+        "component A() { view { match Some(1u8) { Some(x) if x > 1 => { <b>\"{x}\"</b> } Some(_) => { <i /> }, None => {} } } }",
+    );
+    assert!(out.contains("switch("), "{out}");
+    assert!(out.contains("Some(x) if (x > 1) =>"), "{out}");
+}
+
+#[test]
+fn error_match_arm_without_braces() {
+    let (d, _) = err("component A() { view { match 1 { _ => <b /> } } }");
+    assert!(d.message.contains("must be in `{ }`"), "{}", d.message);
+}
+
+#[test]
+fn error_unsupported_while() {
+    let (d, _) = err("component A() { view { while true { } } }");
+    assert!(d.message.contains("`while` is not supported"));
 }
 
 #[test]

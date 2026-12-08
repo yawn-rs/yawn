@@ -155,6 +155,7 @@ pub enum Node {
     Slot(Span, Option<String>),
     If(If),
     For(For),
+    Match(Match),
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +216,20 @@ pub struct If {
     pub then: Vec<Node>,
     /// Either the `else` block, or a single nested `If` for `else if`
     pub otherwise: Option<Vec<Node>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Match {
+    pub span: Span,
+    pub scrutinee: Span,
+    pub arms: Vec<Arm>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Arm {
+    pub pat: Span,
+    pub guard: Option<Span>,
+    pub body: Vec<Node>,
 }
 
 #[derive(Debug, Clone)]

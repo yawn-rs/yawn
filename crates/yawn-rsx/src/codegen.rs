@@ -448,6 +448,13 @@ impl Gen<'_> {
                         Self::spans_of(o, out);
                     }
                 }
+                Node::Match(m) => {
+                    out.push(m.scrutinee.clone());
+                    for a in &m.arms {
+                        out.extend(a.guard.clone());
+                        Self::spans_of(&a.body, out);
+                    }
+                }
                 Node::For(f) => {
                     out.push(f.iter.clone());
                     out.push(f.key.clone());
@@ -573,6 +580,11 @@ impl Gen<'_> {
                 self.w.origin(i.span.start);
                 self.if_node(i, sink)?;
             }
+            Node::Match(m) => {
+                self.w.nl();
+                self.w.origin(m.span.start);
+                self.match_node(m, sink)?;
+            }
             Node::For(f) => {
                 self.w.nl();
                 self.w.origin(f.span.start);
@@ -661,6 +673,50 @@ impl Gen<'_> {
                 None => g.w.raw(&format!("{{ {RT}::View::empty() }}")),
                 Some(nodes) => g.block(nodes)?,
             }
+            Ok(())
+        })?;
+        self.w.indent -= 1;
+        self.w.nl();
+        self.w.raw("));");
+        Ok(())
+    }
+
+    fn match_node(&mut self, m: &Match, sink: &str) -> Result<()> {
+        let key = self.fresh("__v");
+        self.w.raw(&format!("{RT}::add({sink}, {RT}::switch("));
+        self.w.indent += 1;
+        self.w.nl();
+        self.cloned(std::slice::from_ref(&m.scrutinee), |g| {
+            g.w.raw("move || ");
+            g.expr(&m.scrutinee)
+        })?;
+        self.w.raw(",");
+        self.w.nl();
+        let mut spans = Vec::new();
+        for a in &m.arms {
+            spans.extend(a.guard.clone());
+            Self::spans_of(&a.body, &mut spans);
+        }
+        self.cloned(&spans, |g| {
+            g.w.raw(&format!("move |{key}| match {key} {{"));
+            g.w.indent += 1;
+            for a in &m.arms {
+                g.w.nl();
+                g.w.verbatim(&a.pat);
+                if let Some(guard) = &a.guard {
+                    g.w.raw(" if ");
+                    g.expr(guard)?;
+                }
+                g.w.raw(" => ");
+                let outer = g.loops.len();
+                g.loops.extend(pattern_vars(&g.src[a.pat.clone()]));
+                g.block(&a.body)?;
+                g.loops.truncate(outer);
+                g.w.raw(",");
+            }
+            g.w.indent -= 1;
+            g.w.nl();
+            g.w.raw("}");
             Ok(())
         })?;
         self.w.indent -= 1;

@@ -801,9 +801,9 @@ impl Template<'_> {
                         nodes.push(Node::If(self.if_node()?));
                     } else if kind == Kind::Ident && word == "for" {
                         nodes.push(Node::For(self.for_node()?));
-                    } else if kind == Kind::Ident
-                        && matches!(word, "match" | "while" | "loop" | "let")
-                    {
+                    } else if kind == Kind::Ident && word == "match" {
+                        nodes.push(Node::Match(self.match_node()?));
+                    } else if kind == Kind::Ident && matches!(word, "while" | "loop" | "let") {
                         return Err(Diagnostic::new(format!("`{word}` is not supported in a view"), self.pos..end)
                             .help("use `if`, `for ... key ...`, or compute the value in the setup code and write `{value}`"));
                     } else {
@@ -1093,6 +1093,102 @@ impl Template<'_> {
             self.pos = save;
         }
         Ok(If { span: start..self.pos, cond, binding, then, otherwise })
+    }
+
+    fn match_node(&mut self) -> Result<Match> {
+        let start = self.pos;
+        let (head, open) = self.header(start + 5)?;
+        let text = &self.src[head.clone()];
+        let lead = text.len() - text.trim_start().len();
+        let scrutinee = head.start + lead..head.start + lead + text.trim().len();
+        if scrutinee.is_empty() {
+            return Err(
+                Diagnostic::new("`match` needs a value", start..start + 5).label("value expected")
+            );
+        }
+        let wrapped = format!("match {} {{}}", &self.src[scrutinee.clone()]);
+        if let Err(e) = syn::parse_str::<syn::Expr>(&wrapped) {
+            return Err(map_wrapped(
+                &e,
+                &wrapped,
+                6,
+                scrutinee.start,
+                &self.src[scrutinee.clone()],
+            ));
+        }
+        self.pos = open + 1;
+        let mut arms = Vec::new();
+        loop {
+            self.trivia()?;
+            if self.pos >= self.end {
+                return Err(Diagnostic::new("unclosed `match`", start..start + 5)
+                    .label("this `match` is never closed"));
+            }
+            if self.rest().starts_with('}') {
+                self.pos += 1;
+                break;
+            }
+            let from = self.pos;
+            let arrow = scan::find_top_level(self.src, from, self.end, |k, t, i| {
+                k == Kind::Punct && t == "=" && self.src[i + 1..].starts_with('>')
+            })?;
+            let Some(arrow) = arrow else {
+                return Err(Diagnostic::new(
+                    "expected `PATTERN => { ... }`",
+                    from..(from + 1).min(self.end),
+                )
+                .help("each arm is `pattern => { view }`"));
+            };
+            let guard_at = scan::find_top_level(self.src, from, arrow, |k, t, _| {
+                k == Kind::Ident && t == "if"
+            })?;
+            let trim = |a: usize, b: usize| {
+                let t = &self.src[a..b];
+                let lead = t.len() - t.trim_start().len();
+                a + lead..a + lead + t.trim().len()
+            };
+            let (pat, guard) = match guard_at {
+                Some(g) => (trim(from, g), Some(trim(g + 2, arrow))),
+                None => (trim(from, arrow), None),
+            };
+            if pat.is_empty() {
+                return Err(Diagnostic::new("`match` arm needs a pattern", arrow..arrow + 2));
+            }
+            if let Some(g) = &guard {
+                if g.is_empty() {
+                    return Err(Diagnostic::new(
+                        "`if` in a `match` arm needs a condition",
+                        g.start..arrow,
+                    ));
+                }
+                validate_expr(self.src, g.clone())?;
+            }
+            let arm = format!("match () {{ {} => {{}} }}", &self.src[pat.clone()]);
+            if let Err(e) = syn::parse_str::<syn::Expr>(&arm) {
+                return Err(map_wrapped(&e, &arm, 9, pat.start, &self.src[pat.clone()]));
+            }
+            self.pos = arrow + 2;
+            self.trivia()?;
+            if !self.rest().starts_with('{') {
+                return Err(Diagnostic::new(
+                    "the body of a `match` arm in a view must be in `{ }`",
+                    self.pos..(self.pos + 1).min(self.end),
+                )
+                .help("`Some(x) => { <b>\"{x}\"</b> }`"));
+            }
+            let body_open = self.pos;
+            self.pos += 1;
+            let body = self.children(&Close::Brace(body_open..body_open + 1))?;
+            arms.push(Arm { pat, guard, body });
+            self.trivia()?;
+            if self.rest().starts_with(',') {
+                self.pos += 1;
+            }
+        }
+        if arms.is_empty() {
+            return Err(Diagnostic::new("`match` needs at least one arm", start..self.pos));
+        }
+        Ok(Match { span: start..self.pos, scrutinee, arms })
     }
 
     fn for_node(&mut self) -> Result<For> {

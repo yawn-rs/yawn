@@ -204,6 +204,22 @@ fn if_let_rebuilds_when_the_value_changes_and_binds_it() {
     assert_eq!(app.find_all("u.got").len(), 1);
 }
 
+#[test]
+fn match_rebuilds_the_arm_when_the_value_changes() {
+    let app = mount(misc::Form::default());
+    assert_eq!(text(&app, "s.m"), "none");
+    app.click(app.find("button.up"));
+    assert_eq!(text(&app, "s.m"), "odd 1");
+    assert_eq!(text(&app, "button.mi"), "skip 1");
+    app.click(app.find("button.up"));
+    assert_eq!(text(&app, "s.m"), "even 2");
+    assert_eq!(app.find_all("s.m").len(), 1);
+    assert!(app.find_all("button.mi").is_empty());
+    app.click(app.find("button.up"));
+    app.click(app.find("button.mi"));
+    assert_eq!(text(&app, "s.m"), "odd 5");
+}
+
 fn ids(app: &MockApp) -> Vec<String> {
     app.find_all("li").iter().map(|n| app.attr(*n, "data-id").unwrap()).collect()
 }

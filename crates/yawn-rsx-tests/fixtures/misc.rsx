@@ -75,6 +75,14 @@ component Form() {
         } else {
             <u class="got">"nothing"</u>
         }
+        match level.get() {
+            0 => { <s class="m">"none"</s> }
+            n if n % 2 == 1 => {
+                <s class="m">"odd {n}"</s>
+                <button class="mi" on:click={move || level.update(|l| *l += 2)}>"skip {n}"</button>
+            }
+            n => { <s class="m">"even {n}"</s> },
+        }
     }
 }
 
