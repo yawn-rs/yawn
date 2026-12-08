@@ -230,12 +230,16 @@ pub struct For {
 pub fn returns_view(ret: &str) -> bool {
     let t = ret.trim_start();
     t.starts_with("View")
-        || t.strip_prefix("Result").is_some_and(|r| r.trim_start().strip_prefix('<').is_some_and(|r| r.trim_start().starts_with("View")))
+        || t.strip_prefix("Result").is_some_and(|r| {
+            r.trim_start().strip_prefix('<').is_some_and(|r| r.trim_start().starts_with("View"))
+        })
 }
 
 /// `Html` or `Result<Html, E>`
 pub fn returns_html(ret: &str) -> bool {
     let t = ret.trim_start();
     t.starts_with("Html")
-        || t.strip_prefix("Result").is_some_and(|r| r.trim_start().strip_prefix('<').is_some_and(|r| r.trim_start().starts_with("Html")))
+        || t.strip_prefix("Result").is_some_and(|r| {
+            r.trim_start().strip_prefix('<').is_some_and(|r| r.trim_start().starts_with("Html"))
+        })
 }

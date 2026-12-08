@@ -36,4 +36,3 @@ pub extern "C" fn __yawn_alloc(size: usize, align: usize) -> *mut u8 {
     // SAFETY: the loader passes a non-zero size and a power of two alignment
     unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(size, align)) }
 }
-

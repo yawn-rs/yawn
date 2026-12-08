@@ -385,7 +385,10 @@ fn server_fns_run_the_body_on_the_server() {
     assert!(matches!(now(server_fns::header_count()), Err(yawn::fns::Error::Status(500, _))));
     // the `_p` twin returns a pending call; its arguments are values (or pieces of answers, which
     // only the browser can take)
-    assert_eq!(now(server_fns::greeting("anna".into())), Ok(yawn::fns::Html("<p class=\"hello\">hi ANNA<b>long</b></p>".into())));
+    assert_eq!(
+        now(server_fns::greeting("anna".into())),
+        Ok(yawn::fns::Html("<p class=\"hello\">hi ANNA<b>long</b></p>".into()))
+    );
     assert_eq!(now(server_fns::checked("x".into())), Ok(Ok(yawn::fns::Html("<i>x</i>".into()))));
     assert_eq!(now(server_fns::checked(String::new())), Ok(Err("empty".into())));
     assert_eq!(now(server_fns::greeting_html("a".into())), Ok(yawn::fns::Html("<u>a</u>".into())));

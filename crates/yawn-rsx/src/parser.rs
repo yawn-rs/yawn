@@ -354,7 +354,9 @@ fn parse_server_fn(src: &str, after_fn: usize, attr: FnAttr) -> Result<(ServerFn
     let tail = if returns_html { tail_view(src, body_open + 1..body_close)? } else { None };
     if tail.is_none() && ret.as_ref().is_some_and(|t| returns_view(&src[t.clone()])) {
         return Err(Diagnostic::new(
-            format!("server function `{name}` returns a `View` but does not end in `view {{ .. }}`"),
+            format!(
+                "server function `{name}` returns a `View` but does not end in `view {{ .. }}`"
+            ),
             body_open..body_close + 1,
         )
         .help("end the body with `view { <p>\"markup\"</p> }`"));

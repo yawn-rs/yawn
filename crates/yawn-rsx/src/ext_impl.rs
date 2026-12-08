@@ -35,7 +35,10 @@ fn skip(s: &[u8], i: usize) -> usize {
             }
             (j + 1).min(n)
         }
-        b'r' if i + 1 < n && (s[i + 1] == b'"' || s[i + 1] == b'#') && (i == 0 || !is_ident(s[i - 1])) => {
+        b'r' if i + 1 < n
+            && (s[i + 1] == b'"' || s[i + 1] == b'#')
+            && (i == 0 || !is_ident(s[i - 1])) =>
+        {
             let mut j = i + 1;
             let mut hashes = 0;
             while j < n && s[j] == b'#' {
@@ -47,7 +50,9 @@ fn skip(s: &[u8], i: usize) -> usize {
             }
             j += 1;
             while j < n {
-                if s[j] == b'"' && s[j + 1..].iter().take(hashes).filter(|&&c| c == b'#').count() == hashes {
+                if s[j] == b'"'
+                    && s[j + 1..].iter().take(hashes).filter(|&&c| c == b'#').count() == hashes
+                {
                     return (j + 1 + hashes).min(n);
                 }
                 j += 1;
@@ -181,7 +186,8 @@ fn receiver(params: &str) -> bool {
         }
     }
     p = p.strip_prefix("mut ").unwrap_or(p).trim_start();
-    p.strip_prefix("self").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    p.strip_prefix("self")
+        .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
 }
 
 /// The trait declaration and the impl item of every member of one impl block
@@ -244,7 +250,11 @@ fn members(body: &str) -> Result<(String, String), ()> {
         let rest = strip_visibility(&body[i..]);
         let at = body.len() - rest.len();
         let end = item_end(s, at).ok_or(())?;
-        if rest.starts_with("const ") && !rest.starts_with("const fn") && !rest.starts_with("const unsafe") && !rest.starts_with("const async") {
+        if rest.starts_with("const ")
+            && !rest.starts_with("const fn")
+            && !rest.starts_with("const unsafe")
+            && !rest.starts_with("const async")
+        {
             if s[end] != b';' {
                 return Err(());
             }
@@ -255,7 +265,10 @@ fn members(body: &str) -> Result<(String, String), ()> {
             i = end + 1;
             continue;
         }
-        if s[end] != b'{' || rest.starts_with("const ") || rest.starts_with("unsafe") && rest.contains("extern") {
+        if s[end] != b'{'
+            || rest.starts_with("const ")
+            || rest.starts_with("unsafe") && rest.contains("extern")
+        {
             return Err(());
         }
         let close = close_of(s, end).ok_or(())?;
@@ -278,7 +291,11 @@ fn members(body: &str) -> Result<(String, String), ()> {
 
 /// `source` with every inherent impl of a type in `foreign` turned into a trait and an impl of it.
 /// `Ok(None)` when there is nothing to turn, `Err` when an impl is of a shape this can't turn.
-pub fn rewrite(source: &str, foreign: &BTreeSet<String>, local: &BTreeSet<String>) -> Result<Option<String>, ()> {
+pub fn rewrite(
+    source: &str,
+    foreign: &BTreeSet<String>,
+    local: &BTreeSet<String>,
+) -> Result<Option<String>, ()> {
     let s = source.as_bytes();
     let mut out = String::new();
     let (mut depth, mut i, mut copied, mut count) = (0usize, 0usize, 0usize, 0usize);
@@ -315,7 +332,8 @@ pub fn rewrite(source: &str, foreign: &BTreeSet<String>, local: &BTreeSet<String
                     i = close + 1;
                     continue;
                 }
-                let path: String = head.chars().take_while(|c| is_ident(*c as u8) || *c == ':').collect();
+                let path: String =
+                    head.chars().take_while(|c| is_ident(*c as u8) || *c == ':').collect();
                 let name = path.rsplit("::").next().unwrap_or("").to_string();
                 if !foreign.contains(&name) || local.contains(&name) {
                     let Some(close) = close_of(s, open) else { return Err(()) };

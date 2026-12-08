@@ -97,7 +97,12 @@ pub fn begin(root: &Path, on: bool, config: &Path) {
     if let Ok(mut s) = state().lock() {
         s.insert(
             root.to_path_buf(),
-            State { root: root.to_path_buf(), tag: tag_of(root, config), on, trees: BTreeMap::new() },
+            State {
+                root: root.to_path_buf(),
+                tag: tag_of(root, config),
+                on,
+                trees: BTreeMap::new(),
+            },
         );
     }
 }
@@ -106,7 +111,10 @@ fn tag_of(root: &Path, config: &Path) -> String {
     if root == config {
         return String::new();
     }
-    format!("lib_{}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    format!(
+        "lib_{}",
+        root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    )
 }
 
 fn tag_for(root: &Path) -> String {

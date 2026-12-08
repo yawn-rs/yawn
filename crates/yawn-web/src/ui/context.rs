@@ -95,8 +95,7 @@ type Live = Vec<Sig<Option<String>>>;
 
 /// How the browser gets a text that has no URL: it calls a server function
 #[cfg(target_arch = "wasm32")]
-pub(crate) type Fetcher =
-    Rc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Option<String>>>>>;
+pub(crate) type Fetcher = Rc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Option<String>>>>>;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn register_fetcher(name: &str, fetcher: Fetcher) {

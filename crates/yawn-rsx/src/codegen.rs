@@ -148,7 +148,9 @@ impl Gen<'_> {
         self.w.origin(f.name_span.start);
         // `-> View` or `-> Result<View, E>` declares markup: what is sent and returned is its `Html`
         let ret_text = f.ret.as_ref().map(|t| self.src[t.clone()].trim().to_string());
-        let ret_emit = ret_text.as_ref().map(|t| if returns_view(t) { t.replacen("View", "Html", 1) } else { t.clone() });
+        let ret_emit = ret_text
+            .as_ref()
+            .map(|t| if returns_view(t) { t.replacen("View", "Html", 1) } else { t.clone() });
         for server in [true, false] {
             if !self.w.text.ends_with('\n') {
                 self.w.raw("\n");
@@ -169,7 +171,9 @@ impl Gen<'_> {
             }
             self.w.raw(") -> ::core::result::Result<");
             match (&f.ret, &ret_emit) {
-                (Some(t), Some(e)) if e.as_str() == self.src[t.clone()].trim() => self.w.verbatim(t),
+                (Some(t), Some(e)) if e.as_str() == self.src[t.clone()].trim() => {
+                    self.w.verbatim(t)
+                }
                 (Some(_), Some(e)) => self.w.raw(e),
                 _ => self.w.raw("()"),
             }
@@ -187,7 +191,11 @@ impl Gen<'_> {
                         self.w.raw(" ::core::result::Result::Ok(async move {");
                         self.w.verbatim(&v.setup);
                         let root = self.fresh("__f");
-                        self.w.raw(if plain { " ::yawn::fns::Html::render_with(move || {" } else { " ::core::result::Result::Ok(::yawn::fns::Html::render_with(move || {" });
+                        self.w.raw(if plain {
+                            " ::yawn::fns::Html::render_with(move || {"
+                        } else {
+                            " ::core::result::Result::Ok(::yawn::fns::Html::render_with(move || {"
+                        });
                         self.w.raw(&format!(" let mut {root} = {RT}::Frag::new();"));
                         self.children(&v.nodes, &format!("&mut {root}"))?;
                         self.w.raw(&format!(" {root}.finish() }})"));

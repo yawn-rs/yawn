@@ -125,12 +125,15 @@ fn to_text<T: yawn_bits::Bits, E, E2>(answer: Result<Result<T, E>, E2>) -> Optio
     }
 }
 
+#[cfg(feature = "json")]
 fn from_bits_text<T: yawn_bits::Bits>(text: Option<String>) -> Option<T> {
     yawn_bits::from_slice(&base64_decode(&text?)?).ok()
 }
 
+#[cfg(feature = "json")]
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
+#[cfg(feature = "json")]
 #[inline(never)]
 fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -145,6 +148,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(feature = "json")]
 #[inline(never)]
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
@@ -225,7 +229,10 @@ mod tests {
     #[test]
     fn bits_text_round_trips_a_value() {
         let text = to_text::<Vec<String>, (), ()>(Ok(Ok(vec!["a".into(), "żółć".into()])));
-        assert_eq!(from_bits_text::<Vec<String>>(text), Some(vec!["a".to_string(), "żółć".to_string()]));
+        assert_eq!(
+            from_bits_text::<Vec<String>>(text),
+            Some(vec!["a".to_string(), "żółć".to_string()])
+        );
         assert_eq!(from_bits_text::<Vec<String>>(Some("!!".into())), None);
     }
 }

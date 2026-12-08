@@ -415,10 +415,16 @@ pub fn refine(root: &Path, plan: &Plan, macros: &[Vec<String>]) -> Option<Refine
     for (i, node) in nodes.iter().enumerate() {
         let is_routes = node.file.ends_with("routes/mod.rs");
         if is_routes
-            && crate::ext_impl::rewrite(&node.text, &foreign, &defined_types(&node.text).into_iter().collect())
-                .is_err()
+            && crate::ext_impl::rewrite(
+                &node.text,
+                &foreign,
+                &defined_types(&node.text).into_iter().collect(),
+            )
+            .is_err()
         {
-            eprintln!("yawn: a route has an `impl` of a type of another module that can't be rewritten (a generic impl?), so the project is split by whole modules. Move the impl next to the type.");
+            eprintln!(
+                "yawn: a route has an `impl` of a type of another module that can't be rewritten (a generic impl?), so the project is split by whole modules. Move the impl next to the type."
+            );
             return None;
         }
         for (idents, is_trait) in impl_headers(&node.text) {

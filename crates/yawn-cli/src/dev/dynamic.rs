@@ -3,11 +3,11 @@
 //! `yawn::dynamic`) instead of rebuilding and re-linking the app. The app itself is built as usual.
 
 use super::cargo::{self, KillGroup, Parsed};
-use huss_core::elf::{Scan, writable_segment, ar_objects, elf_names, elf_scan, elf_symbols, elf_unshare, fast_linker};
-pub use huss_core::native::SideError;
-use huss_core::native::{NATIVE, Native, native_argv};
 use super::overlay::{self, Overlay};
 use super::replay::{self, Recorded};
+use huss_core::elf::{Scan, ar_objects, elf_scan, writable_segment};
+pub use huss_core::native::SideError;
+use huss_core::native::{NATIVE, Native, native_argv};
 use std::collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -85,7 +85,6 @@ pub enum Plan {
     /// Anything else: the app is rebuilt
     Full(String),
 }
-
 
 type Snapshot = BTreeMap<PathBuf, (u64, u64)>;
 
@@ -262,7 +261,6 @@ fn only_added(before: Option<&Vec<String>>, after: Option<&Vec<String>>) -> bool
     true
 }
 
-
 fn hash<T: Hash + ?Sized>(v: &T) -> u64 {
     let mut h = DefaultHasher::new();
     v.hash(&mut h);
@@ -395,7 +393,8 @@ impl Dynamic {
         // a library is one crate, everything generated for it belongs to it
         for lib in &self.libs {
             let Some(package) = yawn_rsx::manifest::package_name(lib) else { continue };
-            let name = lib.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name =
+                lib.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             out.push((
                 lib.join(yawn_rsx::project::OUT_DIR),
                 true,
@@ -707,7 +706,6 @@ impl Dynamic {
         huss_core::native::rustc_emit(dev_dir, tmp, &leaf.dir, rec, kill, on, "--emit=link")
     }
 
-
     /// [`build_side`](Self::build_side) for leaves one of which changed a public signature, or after
     /// one did: the crates between are rebuilt as metadata and the leaves link as modules, the ones
     /// the others call first
@@ -742,9 +740,7 @@ impl Dynamic {
                 overlay: &self.overlay,
                 recs,
                 argv: &argv,
-                incr: &|n: &str| {
-                    dev_dir.join("dyn-incr").join(scope.short(n))
-                },
+                incr: &|n: &str| dev_dir.join("dyn-incr").join(scope.short(n)),
             },
             &names,
             kill,
@@ -793,9 +789,7 @@ impl Dynamic {
                 overlay,
                 recs,
                 argv: &argv,
-                incr: &|n: &str| {
-                    dev_dir.join("native-incr").join(scope.short(n))
-                },
+                incr: &|n: &str| dev_dir.join("native-incr").join(scope.short(n)),
             },
             &names,
             kill,
@@ -825,7 +819,6 @@ impl Dynamic {
     ) -> Result<(), SideError> {
         self.native.link_parts(&leaf.dir, &[(rlib.to_path_buf(), false)], dev_dir)
     }
-
 
     fn dyn_dir(&self, dist: &Path) -> PathBuf {
         dist.join("pkg").join("dyn")

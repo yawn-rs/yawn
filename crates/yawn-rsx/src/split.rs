@@ -563,7 +563,9 @@ fn find_leaves(
             let mut rewritten = None;
             if let Some(r) = refined {
                 let local = crate::split_nodes::defined_types(&source).into_iter().collect();
-                if let Ok(Some(text)) = crate::ext_impl::rewrite(&source, &r.foreign_types(), &local) {
+                if let Ok(Some(text)) =
+                    crate::ext_impl::rewrite(&source, &r.foreign_types(), &local)
+                {
                     source = text.clone();
                     rewritten = Some(text);
                 }

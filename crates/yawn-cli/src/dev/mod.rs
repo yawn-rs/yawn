@@ -135,13 +135,17 @@ impl Dev {
                 &src.project.watched_crates(),
                 src.project.dev_dir.join(name),
             )
-                .map(|l| Arc::new(Mutex::new(l)))
+            .map(|l| Arc::new(Mutex::new(l)))
         };
         let wanted = yawn_rsx::project::split_enabled(&src.project.root)
             && yawn_rsx::project::dynamic_enabled(&src.project.root);
         let dynamic = if wanted {
             match dynamic::available() {
-                Ok(()) => Some(dynamic::Dynamic::new(&src.project.root, &src.project.dev_dir, &src.project.libs)),
+                Ok(()) => Some(dynamic::Dynamic::new(
+                    &src.project.root,
+                    &src.project.dev_dir,
+                    &src.project.libs,
+                )),
                 Err(why) => {
                     sink.log(Level::Info, "client", format!("route hot-swap off: {why}"));
                     None
@@ -632,7 +636,13 @@ impl Dev {
             }
         }
         let snapshot = (cs.client && rsx_ok)
-            .then(|| literals::Snapshot::read(&self.project.root, &self.project.libs, &mut self.snapshot_cache))
+            .then(|| {
+                literals::Snapshot::read(
+                    &self.project.root,
+                    &self.project.libs,
+                    &mut self.snapshot_cache,
+                )
+            })
             .flatten();
         let patch = if !cs.initial
             && !cs.server

@@ -1,6 +1,4 @@
 use std::borrow::Cow;
-use std::fmt;
-use std::str::FromStr;
 use std::time::Duration;
 
 pub use huss_core::event::{Level, Location, clean};
@@ -138,7 +136,6 @@ impl Event {
         }
     }
 }
-
 
 pub fn fmt_duration(d: Duration) -> String {
     let ms = d.as_millis();

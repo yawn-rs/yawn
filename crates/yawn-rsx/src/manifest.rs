@@ -232,7 +232,8 @@ pub fn write(root: &Path, router: bool, members: &[Member]) -> Result<bool, Stri
         let path = root.join(".yawn/crates").join(&m.dir).join("Cargo.toml");
         if fs::read_to_string(&path).map_or(true, |old| old != text) {
             fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            write_atomic(&path, &text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            write_atomic(&path, &text)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             changed = true;
         }
     }
