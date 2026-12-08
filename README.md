@@ -74,7 +74,7 @@ takes about 17% more). Method, caveats and every number are in [`bench/results.m
 
 | works | not yet |
 |---|---|
-| `.rsx` components (generic ones too), signals, memos, effects, keyed lists, slots, prop defaults | `match`, `while` and `loop` in a view |
+| `.rsx` components (generic ones too, and passing `on:` and other attributes through with `{..attrs}`), signals, memos, effects, keyed lists, slots, prop defaults | `match`, `while` and `loop` in a view |
 | SSR with hydration, head tags, data loading | CSS scoped to a component (`style { }` is global) |
 | folder routing with layouts and params | a stable API |
 | API routes in `src/api/`, server functions | |

@@ -1,5 +1,5 @@
 use yawn::ui::mock::{MockApp, mount};
-use yawn_rsx_tests::{counter, defaults, generics, misc};
+use yawn_rsx_tests::{attrs, counter, defaults, generics, misc};
 
 fn text(app: &MockApp, sel: &str) -> String {
     app.text(app.find(sel))
@@ -324,6 +324,39 @@ fn generic_components_take_their_types_from_the_props() {
     assert!(html.contains("<span class=\"labeled\">name: x</span>"), "{html}");
     assert!(html.contains("<p class=\"joined\">#1, #2, #3</p>"), "{html}");
     assert!(html.contains("<b class=\"repeated\">aa</b>"), "{html}");
+}
+
+#[test]
+fn component_attrs_reach_the_element_with_the_spread() {
+    let app = mount(attrs::Forwards::default());
+    let html = app.html();
+    assert!(
+        html.contains("<button type=\"submit\" aria-busy=\"false\" class=\"btn\">Save</button>"),
+        "{html}"
+    );
+    assert!(html.contains("<button class=\"btn\" type=\"button\">Plain</button>"), "{html}");
+    assert!(
+        html.contains(
+            "<button class=\"named\" type=\"button\" data-id=\"7\" disabled>Named</button>"
+        ),
+        "{html}"
+    );
+    let save = app.find_all("button")[0];
+    app.click(save);
+    assert_eq!(attrs::CLICKS.with(|c| c.get()), 1);
+    assert_eq!(app.attr(save, "aria-busy").as_deref(), Some("true"));
+    assert_eq!(app.attr(save, "class").as_deref(), Some("btn busy"));
+
+    // the span is built again after `if` flips, and gets its attribute and listener again
+    let listeners = app.listeners();
+    app.click(app.find("span.maybe"));
+    assert!(app.find_all("span.maybe").is_empty());
+    app.click(app.find("button.show"));
+    let span = app.find("span.maybe");
+    assert_eq!(app.attr(span, "data-n").as_deref(), Some("1"));
+    assert_eq!(app.listeners(), listeners);
+    app.click(span);
+    assert!(app.find_all("span.maybe").is_empty());
 }
 
 #[test]

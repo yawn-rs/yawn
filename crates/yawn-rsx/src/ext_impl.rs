@@ -291,6 +291,7 @@ fn members(body: &str) -> Result<(String, String), ()> {
 
 /// `source` with every inherent impl of a type in `foreign` turned into a trait and an impl of it.
 /// `Ok(None)` when there is nothing to turn, `Err` when an impl is of a shape this can't turn.
+#[allow(clippy::result_unit_err)]
 pub fn rewrite(
     source: &str,
     foreign: &BTreeSet<String>,

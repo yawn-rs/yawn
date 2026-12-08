@@ -98,6 +98,7 @@ type Live = Vec<Sig<Option<String>>>;
 pub(crate) type Fetcher = Rc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Option<String>>>>>;
 
 #[cfg(target_arch = "wasm32")]
+#[cfg_attr(not(feature = "json"), allow(dead_code))]
 pub(crate) fn register_fetcher(name: &str, fetcher: Fetcher) {
     FETCHERS.with(|f| f.borrow_mut().insert(name.to_string(), fetcher));
 }

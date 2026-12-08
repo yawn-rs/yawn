@@ -71,8 +71,8 @@ module.exports = grammar({
       $.for_node,
     ),
 
-    start_tag: $ => seq('<', $._tag_name, repeat($.attribute), '>'),
-    self_closing_tag: $ => seq('<', $._tag_name, repeat($.attribute), '/>'),
+    start_tag: $ => seq('<', $._tag_name, repeat(choice($.attribute, $.spread)), '>'),
+    self_closing_tag: $ => seq('<', $._tag_name, repeat(choice($.attribute, $.spread)), '/>'),
     end_tag: $ => seq('</', $._tag_name, '>'),
 
     _tag_name: $ => choice($.component_tag, $.tag_name),
@@ -84,7 +84,10 @@ module.exports = grammar({
       optional(seq('=', field('value', choice($.string, $.expression)))),
     ),
 
-    directive: _ => token(/(on|class|prop):[A-Za-z_][A-Za-z0-9_-]*/),
+    // `{..attrs}`: a component's `attrs` prop put on an element
+    spread: $ => seq('{', '..', optional($.rust_expr), '}'),
+
+    directive: _ => token(/(on|class|prop|attr):[A-Za-z_][A-Za-z0-9_-]*/),
     attribute_name: _ => /[A-Za-z_][A-Za-z0-9_-]*/,
 
     expression: $ => seq('{', optional($.rust_expr), '}'),

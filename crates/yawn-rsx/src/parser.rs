@@ -921,6 +921,18 @@ impl Template<'_> {
 
     fn attr(&mut self, tag: &str) -> Result<Attr> {
         let start = self.pos;
+        // `{..attrs}`: what a component's caller wrote that isn't a prop, put on this element
+        if self.rest().starts_with("{..") {
+            let close = scan::find_close(self.src, start, self.end)?;
+            let expr = start + 3..close;
+            validate_expr(self.src, expr.clone())?;
+            self.pos = close + 1;
+            return Ok(Attr {
+                name: "..".into(),
+                name_span: start..start + 3,
+                value: AttrValue::Expr(expr),
+            });
+        }
         let mut j = start;
         for (o, ch) in self.src[start..self.end].char_indices() {
             if ch.is_alphanumeric() || matches!(ch, '_' | '-' | ':') {

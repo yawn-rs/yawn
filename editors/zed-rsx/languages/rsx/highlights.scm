@@ -20,5 +20,7 @@
 (interpolation ["{" "}"] @punctuation.special)
 
 (expression ["{" "}"] @punctuation.special)
+(spread ["{" "}"] @punctuation.special)
+(spread ".." @operator)
 ["<" ">" "</" "/>"] @punctuation.bracket
 ["(" ")" "{" "}"] @punctuation.bracket

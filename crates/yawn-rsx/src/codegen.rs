@@ -157,7 +157,7 @@ impl Gen<'_> {
             }
             // `Ok(body)` keeps a body that doesn't match the return type an error, `()` included
             let attrs = if server {
-                "#[cfg(not(target_arch = \"wasm32\"))]\n#[allow(clippy::unit_arg)]"
+                "#[cfg(not(target_arch = \"wasm32\"))]\n#[allow(clippy::unit_arg, clippy::redundant_closure, unused_parens, unused_braces)]"
             } else {
                 "#[cfg(target_arch = \"wasm32\")]"
             };
@@ -774,7 +774,7 @@ impl Gen<'_> {
         self.w.nl();
         self.w.origin(e.name_span.start);
         self.w.raw(&format!("let {id} = {RT}::element(\"{}\");", e.name));
-        for a in &e.attrs {
+        for a in spread_last(&e.attrs) {
             self.w.nl();
             self.w.origin(a.name_span.start);
             self.attr(&id, a)?;
@@ -955,7 +955,7 @@ impl Gen<'_> {
             None
         };
         if let Some(v) = var {
-            for a in &e.attrs {
+            for a in spread_last(&e.attrs) {
                 if self.markup_attr(a).is_none() {
                     self.w.nl();
                     self.w.origin(a.name_span.start);
@@ -1079,12 +1079,22 @@ impl Gen<'_> {
     }
 
     fn attr(&mut self, id: &str, a: &Attr) -> Result<()> {
-        let name = a.name.as_str();
+        let name = a.name.strip_prefix("attr:").unwrap_or(&a.name);
         let mut spans = Vec::new();
         match &a.value {
             AttrValue::Flag => {}
             AttrValue::Text(t) => Self::text_spans(t, &mut spans),
             AttrValue::Expr(s) => spans.push(s.clone()),
+        }
+        if name == ".." {
+            let AttrValue::Expr(expr) = &a.value else {
+                unreachable!("the parser reads `{{..x}}`")
+            };
+            return self.cloned(&spans, |g| {
+                g.expr(expr)?;
+                g.w.raw(&format!(".apply({id});"));
+                Ok(())
+            });
         }
         if name == "ref" {
             let AttrValue::Expr(expr) = &a.value else {
@@ -1134,7 +1144,7 @@ impl Gen<'_> {
                 a.name_span.clone(),
             )
             .help(
-                "supported: `on:event={handler}`, `class:name={condition}`, `prop:name={value}`, `ref={node}`",
+                "supported: `on:event={handler}`, `class:name={condition}`, `prop:name={value}`, `attr:name`, `ref={node}`",
             ));
         }
         match &a.value {
@@ -1174,6 +1184,61 @@ impl Gen<'_> {
         }
     }
 
+    /// `attrs: Attrs::default().on("click", ..).attr("aria-label", ..)` from what `forwarded` picks
+    fn forward(&mut self, e: &Element) -> Result<()> {
+        let mut first = true;
+        for a in e.attrs.iter().filter(|a| forwarded(a)) {
+            self.w.nl();
+            self.w.origin(a.name_span.start);
+            if first {
+                self.w.raw("attrs: ::yawn::ui::Attrs::default()");
+                first = false;
+            }
+            let mut spans = Vec::new();
+            match &a.value {
+                AttrValue::Flag => {}
+                AttrValue::Text(t) => Self::text_spans(t, &mut spans),
+                AttrValue::Expr(s) => spans.push(s.clone()),
+            }
+            let (method, target) = match a.name.split_once(':') {
+                Some((m @ ("on" | "class" | "prop" | "attr"), t)) => (m, t),
+                None => ("attr", a.name.as_str()),
+                Some(_) => {
+                    return Err(Diagnostic::new(format!("unknown directive in `{}`", a.name), a.name_span.clone())
+                        .help("supported on a component: `on:`, `class:`, `prop:`, `attr:` and names with a `-`, which go to its `attrs` prop"));
+                }
+            };
+            self.w.raw(&format!(".{method}(\"{target}\", "));
+            match (&a.value, method) {
+                (AttrValue::Expr(expr), "on") => self.cloned(&spans, |g| g.expr(expr))?,
+                (AttrValue::Expr(expr), _) => self.cloned(&spans, |g| {
+                    g.w.raw("move || ");
+                    g.expr(expr)
+                })?,
+                (_, "on" | "class" | "prop") => {
+                    return Err(Diagnostic::new(
+                        format!("`{}` needs an expression: `{}={{...}}`", a.name, a.name),
+                        a.name_span.clone(),
+                    ));
+                }
+                (AttrValue::Flag, _) => self.w.raw("|| \"\""),
+                (AttrValue::Text(t), _) if t.is_static() => {
+                    self.w.raw("|| ");
+                    self.static_str(t);
+                }
+                (AttrValue::Text(t), _) => self.cloned(&spans, |g| {
+                    g.w.raw("move || ");
+                    g.format(t)
+                })?,
+            }
+            self.w.raw(")");
+        }
+        if !first {
+            self.w.raw(",");
+        }
+        Ok(())
+    }
+
     fn component_use(&mut self, e: &Element, sink: &str) -> Result<()> {
         // what the caller wrote between the tags: children that name a slot (`slot="x"`, or the
         // contents of `<template slot="x">`) fill that prop, everything else is `children`
@@ -1208,6 +1273,7 @@ impl Gen<'_> {
             e.attrs.iter().any(|a| a.name == n)
                 || named.iter().any(|(k, _)| k == n)
                 || (n == "children" && !rest.is_empty())
+                || (n == "attrs" && e.attrs.iter().any(forwarded))
         };
         let left_out: Vec<&String> =
             known.get(last).into_iter().flatten().filter(|n| !filled(n)).collect();
@@ -1227,9 +1293,15 @@ impl Gen<'_> {
                 return Err(Diagnostic::new("`ref` is not a prop name".to_string(), a.name_span.clone())
                     .help("`ref={node}` only works on HTML elements; pass the handle as a prop with another name"));
             }
-            if a.name.contains(':') || a.name.contains('-') {
-                return Err(Diagnostic::new(format!("`{}` is not a prop name", a.name), a.name_span.clone())
-                    .help("component props are plain Rust field names; directives like `on:` only work on HTML elements"));
+            if a.name == ".." {
+                return Err(Diagnostic::new(
+                    "`{..}` only works on HTML elements".to_string(),
+                    a.name_span.clone(),
+                )
+                .help("pass the attributes on as the prop: `attrs={attrs}`"));
+            }
+            if forwarded(a) {
+                continue;
             }
             self.w.nl();
             self.w.origin(a.name_span.start);
@@ -1251,6 +1323,7 @@ impl Gen<'_> {
             }
             self.w.raw(",");
         }
+        self.forward(e)?;
         if let Some(d) = &marker {
             for name in left_out {
                 self.w.nl();
@@ -1281,6 +1354,19 @@ impl Gen<'_> {
         self.w.raw(if marker.is_some() { "}) }));" } else { "}));" });
         Ok(())
     }
+}
+
+/// On a component, what isn't a prop: directives and names with a `-` (`aria-label`) go to its
+/// `attrs` prop
+fn forwarded(a: &Attr) -> bool {
+    a.name.contains(':') || a.name.contains('-')
+}
+
+/// `{..attrs}` binds after the element's own attributes, wherever it's written, so the caller's
+/// value of a name set twice wins
+fn spread_last(attrs: &[Attr]) -> impl Iterator<Item = &Attr> {
+    let (spread, own): (Vec<&Attr>, Vec<&Attr>) = attrs.iter().partition(|a| a.name == "..");
+    own.into_iter().chain(spread)
 }
 
 struct Skeleton {

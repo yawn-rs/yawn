@@ -295,6 +295,16 @@ fn tag_body(src: &str, tag: &str, mut i: usize, offset: usize) -> Step {
         if rest.starts_with('>') {
             return Step::Continue(j + 1);
         }
+        // `{..attrs}`
+        if rest.starts_with('{') {
+            match scan::find_close(src, j, src.len()) {
+                Ok(close) if close < offset => {
+                    i = close + 1;
+                    continue;
+                }
+                _ => return Step::Done(Ctx::Rust),
+            }
+        }
         let name_end = rest.find(|c: char| !is_name_char(c)).map(|n| j + n).unwrap_or(src.len());
         if name_end == j {
             // stray character
@@ -360,6 +370,8 @@ mod tests {
         assert_eq!(at("component A() { let x = foo.| ; view { <b/> } }"), Ctx::Rust);
         assert_eq!(at("component A() { view { <p>{foo.|}</p> } }"), Ctx::Rust);
         assert_eq!(at("component A() { view { <p class={a.|} /> } }"), Ctx::Rust);
+        assert_eq!(at("component A() { view { <p {..a.|} /> } }"), Ctx::Rust, "spread");
+        assert!(matches!(at("component A() { view { <p {..a} cl| /> } }"), Ctx::Attr { .. }));
         assert_eq!(at("component A() { view { if a.| { <b/> } } }"), Ctx::Rust);
         assert_eq!(at("component A() { view { for x in a.| key x { <b/> } } }"), Ctx::Rust);
         assert_eq!(at("component A() { view { <p>\"v {a.|}\"</p> } }"), Ctx::Rust, "interpolation");

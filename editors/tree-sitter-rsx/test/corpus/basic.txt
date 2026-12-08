@@ -177,3 +177,39 @@ where
     (view_block
       (self_closing_tag
         (tag_name)))))
+
+==================
+attributes a component forwards
+==================
+component Button(attrs: Attrs = Attrs::default()) {
+    view { <button {..attrs} class="b" /> <Button attr:type="submit" aria-label="x" /> }
+}
+
+---
+
+(source_file
+  (component
+    name: (component_name)
+    (params
+      (param
+        name: (param_name)
+        type: (rust_type)))
+    (view_block
+      (self_closing_tag
+        (tag_name)
+        (spread
+          (rust_expr))
+        (attribute
+          name: (attribute_name)
+          value: (string
+            (string_content))))
+      (self_closing_tag
+        (component_tag)
+        (attribute
+          name: (directive)
+          value: (string
+            (string_content)))
+        (attribute
+          name: (attribute_name)
+          value: (string
+            (string_content)))))))
