@@ -4,5 +4,5 @@ pub use crate::ui::context::{
 };
 pub use crate::ui::loader::Source;
 #[cfg(feature = "json")]
-pub use crate::ui::loader::{Loader, loader};
+pub use crate::ui::loader::{Loader, loader_fn};
 pub use crate::ui::stream::{stream, stream_with_state};

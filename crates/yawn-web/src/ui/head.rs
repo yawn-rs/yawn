@@ -40,6 +40,17 @@ pub fn preload_font(href: &str) {
     });
 }
 
+/// Puts `text` in the page itself for the client to read with `yawn::web::boot(name)`, when it was
+/// already computed on the server and there is no URL to download it from
+pub fn boot_text(name: &str, text: &str) {
+    with_backend(|b| {
+        b.head_tag(
+            "meta",
+            &[("name", "yawn-boot-text"), ("data-yawn-boot-text", name), ("content", text)],
+        )
+    });
+}
+
 /// Asks the browser to download `url` before the client starts and keeps the text under `name`; the
 /// client reads it with `yawn::web::boot(name)`
 pub fn boot(name: &str, url: &str) {

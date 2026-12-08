@@ -128,16 +128,22 @@ impl<T: fmt::Display + Clone + 'static> fmt::Display for Memo<T> {
 
 /// A new reactive value: `let count = signal(0);`
 #[track_caller]
-pub fn signal<T: PartialEq + 'static>(value: T) -> Sig<T> {
+pub fn signal<T: PartialEq + 'static>(mut value: T) -> Sig<T> {
+    let mut kept = None;
     if super::keep::active() && super::keep::supported::<T>() {
         let initial = super::keep::encode(&value);
         let (key, saved) =
             super::keep::claim::<T>(std::panic::Location::caller(), initial.as_deref());
-        let made = Sig(with(|rt| rt.signal(saved.unwrap_or(value))));
-        super::keep::register(key, Box::new(move || made.try_encode()), initial);
-        return made;
+        if let Some(saved) = saved {
+            value = saved;
+        }
+        kept = Some((key, initial));
     }
-    Sig(with(|rt| rt.signal(value)))
+    let made = Sig(with(|rt| rt.signal(value)));
+    if let Some((key, initial)) = kept {
+        super::keep::register(key, Box::new(move || made.try_encode()), initial);
+    }
+    made
 }
 
 /// A signal that belongs to the application: it survives navigation and is never disposed

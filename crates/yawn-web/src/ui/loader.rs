@@ -67,7 +67,7 @@ impl Source {
     }
 }
 
-/// One piece of JSON a page is drawn from, parsed to `T`
+/// One piece of data a page is drawn from: the answer of a server function, read as a `T`
 #[cfg(feature = "json")]
 pub struct Loader<T> {
     source: Source,
@@ -81,38 +81,114 @@ impl<T> Clone for Loader<T> {
     }
 }
 
-/// A loader named `name` (what the server hands the browser it with and what's cached under),
-/// fetched from `url` in the browser and as JSON text by `server` while the page renders on the
-/// server
+/// A loader whose data is the answer of a server function: `call` is the call (`|| home(id.clone())`).
+/// While the page renders on the server it runs directly, with the request's cookies, and the
+/// answer goes into the page; in the browser it is called over the wire when the page has no copy
+/// or the copy is stale. A call that fails reads as no data.
 #[cfg(feature = "json")]
-pub fn loader<T, F>(
-    name: impl Into<String>,
-    url: impl Into<String>,
-    server: impl Fn() -> F + 'static,
-) -> Loader<T>
+pub fn loader_fn<T, F, E, E2>(name: impl Into<String>, call: impl Fn() -> F + 'static) -> Loader<T>
 where
-    T: serde::de::DeserializeOwned + Clone + 'static,
-    F: Future<Output = Option<String>> + 'static,
+    T: yawn_bits::Bits + Clone + 'static,
+    E: 'static,
+    E2: 'static,
+    F: Future<Output = Result<Result<T, E>, E2>> + 'static,
 {
-    Loader { source: Source::new(name.into(), url.into(), server), _type: std::marker::PhantomData }
+    let name = name.into();
+    let call = Rc::new(call);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let call = call.clone();
+        context::register_fetcher(
+            &name,
+            Rc::new(move || {
+                let call = call.clone();
+                Box::pin(async move { to_text(call().await) }) as Pending
+            }),
+        );
+    }
+    let server = move || {
+        let cookies = super::ssr::request().map(|r| r.cookies).unwrap_or_default();
+        let call = call.clone();
+        in_request(cookies, async move { to_text(call().await) })
+    };
+    Loader {
+        source: Source::new(name.clone(), format!("fn:{name}"), server),
+        _type: std::marker::PhantomData,
+    }
 }
 
 #[cfg(feature = "json")]
-fn parse<T: serde::de::DeserializeOwned>(text: Option<String>) -> Option<T> {
-    text.and_then(|t| serde_json::from_str::<T>(&t).ok())
+fn to_text<T: yawn_bits::Bits, E, E2>(answer: Result<Result<T, E>, E2>) -> Option<String> {
+    match answer {
+        Ok(Ok(value)) => Some(base64_encode(&yawn_bits::to_vec(&value))),
+        _ => None,
+    }
+}
+
+fn from_bits_text<T: yawn_bits::Bits>(text: Option<String>) -> Option<T> {
+    yawn_bits::from_slice(&base64_decode(&text?)?).ok()
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+#[inline(never)]
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..=chunk.len() {
+            out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = B64.iter().position(|&b| b == c)? as u32;
+        acc = acc << 6 | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Runs `f` as the request that is being rendered, so a server function called while rendering can
+/// read its session
+#[cfg(all(feature = "json", feature = "server", not(target_arch = "wasm32")))]
+async fn in_request<F: Future>(cookies: String, f: F) -> F::Output {
+    use axum::http::{HeaderValue, header::COOKIE};
+    let mut parts = axum::http::Request::new(()).into_parts().0;
+    if let Ok(value) = HeaderValue::from_str(&cookies) {
+        parts.headers.insert(COOKIE, value);
+    }
+    crate::fns::with_request(parts, f).await
+}
+
+#[cfg(all(feature = "json", not(all(feature = "server", not(target_arch = "wasm32")))))]
+async fn in_request<F: Future>(_cookies: String, f: F) -> F::Output {
+    f.await
 }
 
 #[cfg(feature = "json")]
-impl<T: serde::de::DeserializeOwned + Clone + 'static> Loader<T> {
+impl<T: yawn_bits::Bits + Clone + 'static> Loader<T> {
     /// The data, `None` until it's there or when it doesn't parse as a `T`
     pub fn read(&self) -> Sig<Option<T>> {
         let text = self.source.text();
-        let out = super::signals::signal_always(parse::<T>(text.peek()));
+        let out = super::signals::signal_always(from_bits_text::<T>(text.peek()));
         let first = std::cell::Cell::new(true);
         super::signals::effect(move || {
             let latest = text.get();
             if !first.replace(false) {
-                out.set(parse::<T>(latest));
+                out.set(from_bits_text::<T>(latest));
             }
         });
         out
@@ -121,11 +197,6 @@ impl<T: serde::de::DeserializeOwned + Clone + 'static> Loader<T> {
 
 #[cfg(feature = "json")]
 impl<T> Loader<T> {
-    /// The JSON as it came, for a page that takes it apart itself
-    pub fn text(&self) -> Sig<Option<String>> {
-        self.source.text()
-    }
-
     pub fn source(&self) -> Source {
         self.source.clone()
     }
@@ -135,5 +206,26 @@ impl<T> Loader<T> {
 impl<T> From<Loader<T>> for Source {
     fn from(loader: Loader<T>) -> Source {
         loader.source
+    }
+}
+
+#[cfg(all(test, feature = "json"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trips_every_length() {
+        for n in 0..70u32 {
+            let bytes: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(base64_decode(&base64_encode(&bytes)).as_deref(), Some(&bytes[..]), "{n}");
+        }
+        assert_eq!(base64_decode("a b"), None);
+    }
+
+    #[test]
+    fn bits_text_round_trips_a_value() {
+        let text = to_text::<Vec<String>, (), ()>(Ok(Ok(vec!["a".into(), "żółć".into()])));
+        assert_eq!(from_bits_text::<Vec<String>>(text), Some(vec!["a".to_string(), "żółć".to_string()]));
+        assert_eq!(from_bits_text::<Vec<String>>(Some("!!".into())), None);
     }
 }

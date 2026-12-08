@@ -36,7 +36,12 @@ fn clean(text: &str) -> bool {
 }
 
 pub(crate) fn encode<T: 'static>(value: &T) -> Option<String> {
-    let any = value as &dyn Any;
+    encode_any(value)
+}
+
+// The generic entry points below only name the type; the work is done once, not once per `T`
+#[inline(never)]
+fn encode_any(any: &dyn Any) -> Option<String> {
     macro_rules! number {
         ($($t:ty => $tag:literal),*) => {$(
             if let Some(v) = any.downcast_ref::<$t>() { return Some(format!("{}{}", $tag, v)); }
@@ -67,6 +72,11 @@ pub(crate) fn encode<T: 'static>(value: &T) -> Option<String> {
 }
 
 pub(crate) fn decode<T: 'static>(text: &str) -> Option<T> {
+    decode_candidates(text)?.into_iter().find_map(|c| c.downcast::<T>().ok().map(|b| *b))
+}
+
+#[inline(never)]
+fn decode_candidates(text: &str) -> Option<Vec<Box<dyn Any>>> {
     let mut chars = text.chars();
     let tag = chars.next()?;
     let rest = chars.as_str();
@@ -122,12 +132,16 @@ pub(crate) fn decode<T: 'static>(text: &str) -> Option<T> {
         })],
         _ => return None,
     };
-    candidates.into_iter().find_map(|c| c.downcast::<T>().ok().map(|b| *b))
+    Some(candidates)
 }
 
 pub(crate) fn supported<T: 'static>() -> bool {
+    supported_id(std::any::TypeId::of::<T>())
+}
+
+#[inline(never)]
+fn supported_id(id: std::any::TypeId) -> bool {
     use std::any::TypeId;
-    let id = TypeId::of::<T>();
     [
         TypeId::of::<bool>(),
         TypeId::of::<i32>(),
@@ -194,6 +208,12 @@ pub(crate) fn claim<T: 'static>(
     place: &std::panic::Location<'_>,
     fresh: Option<&str>,
 ) -> (String, Option<T>) {
+    let (key, text) = claim_text(place, fresh);
+    (key, text.and_then(|text| decode::<T>(&text)))
+}
+
+#[inline(never)]
+fn claim_text(place: &std::panic::Location<'_>, fresh: Option<&str>) -> (String, Option<String>) {
     KEEP.with(|k| {
         let mut keep = k.borrow_mut();
         #[cfg(target_arch = "wasm32")]
@@ -208,8 +228,7 @@ pub(crate) fn claim<T: 'static>(
         let text = keep.saved.remove(&key).filter(
             |_| !matches!((was.as_deref(), fresh), (Some(was), Some(fresh)) if was != fresh),
         );
-        let value = text.and_then(|text| decode::<T>(&text));
-        (key, value)
+        (key, text)
     })
 }
 

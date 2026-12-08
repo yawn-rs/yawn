@@ -484,7 +484,7 @@ impl Document {
             s.push_str("<script type=\"module\">window.__yawnLiteralsReady = fetch('/__yawn/literals.json', {cache:'no-store'}).then(r => { if (!r.ok) throw new Error('Cannot load dev literals'); return r.json(); }).then(v => { window.__yawnLiterals = v; });</script>\n");
         }
         s.push_str(&format!(
-            "<script type=\"module\">\nimport init, * as client from \"{}\";\nconst boot = {{}};\nawait Promise.all([...document.querySelectorAll(\"link[data-yawn-boot]\")].map(async (l) => {{ try {{ const r = await fetch(l.href); if (r.ok) boot[l.dataset.yawnBoot] = await r.text(); }} catch {{}} }}));\nwindow.__yawnBoot = boot;\nawait window.__yawnLiteralsReady;\nawait {};\nif (window.__yawnLoaded) {{ window.__yawnModule = client; window.__yawnLoaded(); }}\n</script>\n</body>\n</html>\n",
+            "<script type=\"module\">\nimport init, * as client from \"{}\";\nconst boot = {{}};\nawait Promise.all([...document.querySelectorAll(\"link[data-yawn-boot]\")].map(async (l) => {{ try {{ const r = await fetch(l.href); if (r.ok) boot[l.dataset.yawnBoot] = await r.text(); }} catch {{}} }}));\nfor (const m of document.querySelectorAll(\"meta[data-yawn-boot-text]\")) boot[m.dataset.yawnBootText] = m.content;\nwindow.__yawnBoot = boot;\nawait window.__yawnLiteralsReady;\nawait {};\nif (window.__yawnLoaded) {{ window.__yawnModule = client; window.__yawnLoaded(); }}\n</script>\n</body>\n</html>\n",
             escape_html(&entry),
             init
         ));

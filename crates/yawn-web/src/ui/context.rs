@@ -93,12 +93,23 @@ type Waiter = (Vec<String>, Rc<RefCell<Option<Box<dyn FnOnce()>>>>);
 #[cfg(target_arch = "wasm32")]
 type Live = Vec<Sig<Option<String>>>;
 
+/// How the browser gets a text that has no URL: it calls a server function
+#[cfg(target_arch = "wasm32")]
+pub(crate) type Fetcher =
+    Rc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Option<String>>>>>;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn register_fetcher(name: &str, fetcher: Fetcher) {
+    FETCHERS.with(|f| f.borrow_mut().insert(name.to_string(), fetcher));
+}
+
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static PRELOADED: RefCell<HashMap<String, (Option<Option<String>>, i64)>> = RefCell::new(HashMap::new());
     static WAITERS: RefCell<Vec<Waiter>> = const { RefCell::new(Vec::new()) };
     static LIVE: RefCell<HashMap<String, Live>> = RefCell::new(HashMap::new());
     static URLS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static FETCHERS: RefCell<HashMap<String, Fetcher>> = RefCell::new(HashMap::new());
     static REFRESHING: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
 }
 
@@ -151,6 +162,13 @@ pub fn invalidate() {
 
 #[cfg(target_arch = "wasm32")]
 async fn fetch_text(url: String) -> Option<String> {
+    if let Some(name) = url.strip_prefix("fn:") {
+        let fetcher = FETCHERS.with(|f| f.borrow().get(name).cloned());
+        return match fetcher {
+            Some(fetch) => fetch().await,
+            None => None,
+        };
+    }
     let req = crate::dom::FetchRequest {
         url: &url,
         method: "GET",
@@ -359,8 +377,12 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     {
         let text = super::ssr::fetched(name, || Box::pin(server())).flatten();
-        if text.is_some() {
-            super::head::boot(name, url);
+        if let Some(text) = &text {
+            if url.starts_with("fn:") {
+                super::head::boot_text(name, text);
+            } else {
+                super::head::boot(name, url);
+            }
         }
         signal_always(text)
     }
