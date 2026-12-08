@@ -147,6 +147,15 @@ fn build<C: Component>(root: C) -> Page {
     page
 }
 
+/// The markup of one component, for a server function that returns it
+pub fn render_fragment<C: Component>(root: C) -> String {
+    let app = mock::mount(root);
+    let html = app.html();
+    drop(app);
+    super::rt::release_document();
+    html
+}
+
 pub fn render<C: Component>(request: Request, root: C) -> Page {
     let _scope = Scope(CURRENT.with(|c| c.borrow_mut().replace(request)), false);
     build(root)

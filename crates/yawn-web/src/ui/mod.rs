@@ -16,6 +16,8 @@ pub(crate) mod stream;
 pub(crate) mod template;
 pub(crate) mod timer;
 mod view;
+#[cfg(any(feature = "server", feature = "json"))]
+mod fragment;
 
 pub use ambient::{is_active, is_mounted, run};
 pub use backend::{Backend, Event, FileRef, Handler, ListenerId, NodeId, Rect, RectSource};
@@ -28,6 +30,8 @@ pub use signals::{
     GlobalSig, Memo, Sig, batch, effect, memo, node_count, on_cleanup, signal, signal_always,
     untracked,
 };
+#[cfg(any(feature = "server", feature = "json"))]
+pub use fragment::Fragment;
 pub use view::{AttrValue, Child, Children, Frag, IntoChild, Parent, View};
 
 /// A component: props are the fields of the type, `render` builds its nodes once
@@ -43,6 +47,10 @@ pub fn set_title(title: &str) {
 /// Imported by every generated module
 pub mod prelude {
     pub use super::{Children, Class, Component, Event, Memo, NodeRef, Prop, Sig, View};
+    #[cfg(any(feature = "server", feature = "json"))]
+    pub use super::Fragment;
+    #[cfg(any(feature = "server", feature = "json"))]
+    pub use crate::fns::Html;
     pub use super::{
         batch, effect, memo, node_count, node_ref, on_cleanup, set_title, signal, signal_always,
         untracked,

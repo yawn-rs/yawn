@@ -131,6 +131,13 @@ impl IntoChild for View {
         Child::View(self)
     }
 }
+#[cfg(any(feature = "server", feature = "json"))]
+/// Markup a server function returned: `{html}` in a view shows it
+impl IntoChild for crate::fns::Html {
+    fn into_child(self) -> Child {
+        Child::View(super::Component::render(super::Fragment { html: self }))
+    }
+}
 impl IntoChild for Children {
     fn into_child(self) -> Child {
         Child::View(self.view())

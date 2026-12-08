@@ -1,12 +1,15 @@
 //! The runtime of server functions in `.rsx` files (`#[get]`, `#[post]`, `#[put]`, `#[patch]` and
 //! `#[delete]` on a `fn`): the client's call and the server's route. The compiler writes both
-//! versions of each function (see yawn-rsx's README).
+//! versions of each function (see yawn-rsx).
 
 use std::fmt;
 
 pub mod batch;
 pub mod codec;
+mod html;
 mod pipe;
+
+pub use html::Html;
 
 #[cfg(target_arch = "wasm32")]
 pub use pipe::ArgBuilder;
