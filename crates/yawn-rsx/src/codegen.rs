@@ -132,7 +132,7 @@ pub fn generate(
         match item {
             Item::Rust(range) => g.w.verbatim(range),
             Item::Component(c) => g.component(c)?,
-            Item::ServerFn(f) => g.server_fn(f),
+            Item::ServerFn(f) => g.server_fn(f)?,
         }
     }
     g.server_routes(file);
@@ -144,12 +144,14 @@ pub fn generate(
 impl Gen<'_> {
     /// Two functions of one signature: the server's runs the body, the client's sends the
     /// arguments to it. Both return `Result`, so a component that calls one compiles for SSR too.
-    fn server_fn(&mut self, f: &ServerFn) {
-        let w = &mut self.w;
-        w.origin(f.name_span.start);
+    fn server_fn(&mut self, f: &ServerFn) -> Result<()> {
+        self.w.origin(f.name_span.start);
+        // `-> View` or `-> Result<View, E>` declares markup: what is sent and returned is its `Html`
+        let ret_text = f.ret.as_ref().map(|t| self.src[t.clone()].trim().to_string());
+        let ret_emit = ret_text.as_ref().map(|t| if returns_view(t) { t.replacen("View", "Html", 1) } else { t.clone() });
         for server in [true, false] {
-            if !w.text.ends_with('\n') {
-                w.raw("\n");
+            if !self.w.text.ends_with('\n') {
+                self.w.raw("\n");
             }
             // `Ok(body)` keeps a body that doesn't match the return type an error, `()` included
             let attrs = if server {
@@ -157,33 +159,52 @@ impl Gen<'_> {
             } else {
                 "#[cfg(target_arch = \"wasm32\")]"
             };
-            w.raw(&format!("{attrs}\npub async fn {}(", f.name));
+            self.w.raw(&format!("{attrs}\npub async fn {}(", f.name));
             for (i, p) in f.params.iter().enumerate() {
                 if i > 0 {
-                    w.raw(", ");
+                    self.w.raw(", ");
                 }
                 // the client only forwards the arguments: a `mut` would be unused there
-                w.verbatim(if server { &p.span } else { &p.decl });
+                self.w.verbatim(if server { &p.span } else { &p.decl });
             }
-            w.raw(") -> ::core::result::Result<");
-            match &f.ret {
-                Some(t) => w.verbatim(t),
-                None => w.raw("()"),
+            self.w.raw(") -> ::core::result::Result<");
+            match (&f.ret, &ret_emit) {
+                (Some(t), Some(e)) if e.as_str() == self.src[t.clone()].trim() => self.w.verbatim(t),
+                (Some(_), Some(e)) => self.w.raw(e),
+                _ => self.w.raw("()"),
             }
-            w.raw(", ::yawn::fns::Error> {");
+            self.w.raw(", ::yawn::fns::Error> {");
             if server {
                 // taken from the request before the body runs: the body's own `?` is not ours
                 for e in &f.extractors {
-                    w.raw(&format!(" let {} = match ::yawn::fns::extract::<", e.name));
-                    w.verbatim(&e.ty);
-                    w.raw(">().await { ::core::result::Result::Ok(v) => v, ::core::result::Result::Err(e) => return ::core::result::Result::Err(e) };");
+                    self.w.raw(&format!(" let {} = match ::yawn::fns::extract::<", e.name));
+                    self.w.verbatim(&e.ty);
+                    self.w.raw(">().await { ::core::result::Result::Ok(v) => v, ::core::result::Result::Err(e) => return ::core::result::Result::Err(e) };");
                 }
-                w.raw(" ::core::result::Result::Ok(async move ");
-                w.verbatim(&f.body);
-                w.raw(".await) }");
+                match &f.view {
+                    Some(v) => {
+                        let plain = ret_emit.as_deref().is_some_and(|t| t.starts_with("Html"));
+                        self.w.raw(" ::core::result::Result::Ok(async move {");
+                        self.w.verbatim(&v.setup);
+                        let root = self.fresh("__f");
+                        self.w.raw(if plain { " ::yawn::fns::Html::render_with(move || {" } else { " ::core::result::Result::Ok(::yawn::fns::Html::render_with(move || {" });
+                        self.w.raw(&format!(" let mut {root} = {RT}::Frag::new();"));
+                        self.children(&v.nodes, &format!("&mut {root}"))?;
+                        self.w.raw(&format!(" {root}.finish() }})"));
+                        if !plain {
+                            self.w.raw(")");
+                        }
+                        self.w.raw(" }.await) }");
+                    }
+                    None => {
+                        self.w.raw(" ::core::result::Result::Ok(async move ");
+                        self.w.verbatim(&f.body);
+                        self.w.raw(".await) }");
+                    }
+                }
             } else {
                 let args: String = f.params.iter().map(|p| format!("{}, ", p.name)).collect();
-                w.raw(&format!(
+                self.w.raw(&format!(
                     " ::yawn::fns::call::<::yawn::fns::codec::{}, _, _>(::yawn::fns::Method::{}, ::core::module_path!(), \"{}\", &({args})).await }}",
                     f.encoding.marker(),
                     f.method.variant(),
@@ -191,16 +212,21 @@ impl Gen<'_> {
                 ));
             }
         }
-        w.raw("\n");
+        self.w.raw("\n");
         if f.encoding == Encoding::Bits {
             self.pipelined(f);
         }
+        Ok(())
     }
 
     /// `name_p`: the call as a [`Pending`](yawn::fns::Pending) whose arguments may be pieces of the
     /// answers of earlier calls. In the browser it joins the batch of the tick; on the server it
     /// runs the function where it is.
     fn pipelined(&mut self, f: &ServerFn) {
+        let ret_emit = f.ret.as_ref().map(|t| {
+            let t = self.src[t.clone()].trim();
+            if returns_view(t) { t.replacen("View", "Html", 1) } else { t.to_string() }
+        });
         let w = &mut self.w;
         for server in [true, false] {
             w.raw(if server {
@@ -218,8 +244,8 @@ impl Gen<'_> {
                 w.raw(">");
             }
             w.raw(") -> ::yawn::fns::Pending<");
-            match &f.ret {
-                Some(t) => w.verbatim(t),
+            match &ret_emit {
+                Some(t) => w.raw(t),
                 None => w.raw("()"),
             }
             w.raw("> {");
@@ -248,8 +274,8 @@ impl Gen<'_> {
                     w.raw(&format!(">::part({}, &mut args);", p.name));
                 }
                 w.raw(" ::yawn::fns::pipe::<");
-                match &f.ret {
-                    Some(t) => w.verbatim(t),
+                match &ret_emit {
+                    Some(t) => w.raw(t),
                     None => w.raw("()"),
                 }
                 w.raw(&format!(
@@ -265,12 +291,12 @@ impl Gen<'_> {
     /// `__yawn_server_fns`, which adds the file's server functions to the server's routes. The
     /// client's call builds the same URL from the same `module_path!()`.
     fn server_routes(&mut self, file: &File) {
-        let names: Vec<(&str, Method, Encoding)> = file
+        let names: Vec<(String, Method, Encoding)> = file
             .items
             .iter()
             .filter_map(|i| {
                 if let Item::ServerFn(f) = i {
-                    Some((f.name.as_str(), f.method, f.encoding))
+                    Some((f.name.clone(), f.method, f.encoding))
                 } else {
                     None
                 }
@@ -1255,8 +1281,7 @@ struct Skeleton {
 }
 
 /// Marks the part of a generated component a running page can swap out (see `yawn::dynamic`)
-pub const BODY_BEGIN: &str = "// yawn:body-begin";
-pub const BODY_END: &str = "// yawn:body-end";
+pub use huss_transform::{BODY_BEGIN, BODY_END};
 
 static DYNAMIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

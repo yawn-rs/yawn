@@ -347,9 +347,33 @@ fn parse_server_fn(src: &str, after_fn: usize, attr: FnAttr) -> Result<(ServerFn
             .help(shape));
     };
     let body_close = scan::find_close(src, body_open, src.len())?;
-    validate_block(src, body_open + 1..body_close)?;
+    let returns_html = ret.as_ref().is_some_and(|t| {
+        let t = &src[t.clone()];
+        returns_view(t) || crate::ast::returns_html(t)
+    });
+    let tail = if returns_html { tail_view(src, body_open + 1..body_close)? } else { None };
+    if tail.is_none() && ret.as_ref().is_some_and(|t| returns_view(&src[t.clone()])) {
+        return Err(Diagnostic::new(
+            format!("server function `{name}` returns a `View` but does not end in `view {{ .. }}`"),
+            body_open..body_close + 1,
+        )
+        .help("end the body with `view { <p>\"markup\"</p> }`"));
+    }
+    let view = match tail {
+        Some((kw, open, close)) => {
+            validate_block(src, body_open + 1..kw)?;
+            let mut p = Template { src, pos: open + 1, end: close };
+            let nodes = p.children(&Close::Eof)?;
+            Some(ServerView { setup: body_open + 1..kw, nodes })
+        }
+        None => {
+            validate_block(src, body_open + 1..body_close)?;
+            None
+        }
+    };
     Ok((
         ServerFn {
+            view,
             method,
             encoding,
             extractors,
@@ -361,6 +385,32 @@ fn parse_server_fn(src: &str, after_fn: usize, attr: FnAttr) -> Result<(ServerFn
         },
         body_close + 1,
     ))
+}
+
+/// The `view { .. }` that ends a block: its keyword, `{` and `}`
+fn tail_view(src: &str, body: std::ops::Range<usize>) -> Result<Option<(usize, usize, usize)>> {
+    let mut found = None;
+    let mut cursor = body.start;
+    let mut depth = 0usize;
+    while cursor < body.end {
+        let (kind, end) = scan::token(&src[..body.end], cursor)?;
+        match kind {
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => depth = depth.saturating_sub(1),
+            Kind::Ident if depth == 0 && &src[cursor..end] == "view" => {
+                let after = scan::skip_trivia(src, end, body.end)?;
+                if src[after..body.end].starts_with('{') {
+                    let close = scan::find_close(src, after, body.end)?;
+                    if scan::skip_trivia(src, close + 1, body.end)? == body.end {
+                        found = Some((cursor, after, close));
+                    }
+                }
+            }
+            _ => {}
+        }
+        cursor = end;
+    }
+    Ok(found)
 }
 
 fn parse_component(src: &str, after_kw: usize) -> Result<(Component, usize)> {

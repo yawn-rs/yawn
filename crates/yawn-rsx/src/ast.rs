@@ -102,6 +102,15 @@ pub struct ServerFn {
     pub ret: Option<Span>,
     /// The body, braces included
     pub body: Span,
+    /// A function that returns `Html` may end in `view { .. }`: the markup it returns
+    pub view: Option<ServerView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerView {
+    /// The statements before `view`, inside the braces of the body
+    pub setup: Span,
+    pub nodes: Vec<Node>,
 }
 
 #[derive(Debug, Clone)]
@@ -215,4 +224,18 @@ pub struct For {
     pub iter: Span,
     pub key: Span,
     pub body: Vec<Node>,
+}
+
+/// `View` or `Result<View, E>`: the return type of a server function whose markup is shown by the caller
+pub fn returns_view(ret: &str) -> bool {
+    let t = ret.trim_start();
+    t.starts_with("View")
+        || t.strip_prefix("Result").is_some_and(|r| r.trim_start().strip_prefix('<').is_some_and(|r| r.trim_start().starts_with("View")))
+}
+
+/// `Html` or `Result<Html, E>`
+pub fn returns_html(ret: &str) -> bool {
+    let t = ret.trim_start();
+    t.starts_with("Html")
+        || t.strip_prefix("Result").is_some_and(|r| r.trim_start().strip_prefix('<').is_some_and(|r| r.trim_start().starts_with("Html")))
 }

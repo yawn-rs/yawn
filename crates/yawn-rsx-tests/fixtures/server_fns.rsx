@@ -52,3 +52,32 @@ component Adder() {
         <button on:click={move || yawn::task::spawn(add(total.get(), 1), move |r| total.set(r.unwrap_or(-1)))}>"{total}"</button>
     }
 }
+
+/// Markup the server renders and the client shows
+#[get]
+fn greeting(name: String) -> View {
+    let shout = name.to_uppercase();
+    let long = shout.len() > 3;
+    view {
+        <p class="hello">
+            "hi " {shout.clone()}
+            if long {
+                <b>"long"</b>
+            }
+        </p>
+    }
+}
+
+#[get]
+fn checked(name: String) -> Result<View, String> {
+    if name.is_empty() {
+        return Err("empty".into());
+    }
+    view { <i>{name.clone()}</i> }
+}
+
+/// The same with the markup as `Html`, for a caller that wants the string
+#[get]
+fn greeting_html(name: String) -> Html {
+    view { <u>{name.clone()}</u> }
+}

@@ -640,3 +640,24 @@ fn server_fn_has_a_pipelined_twin_with_the_default_encoding_only() {
     assert!(!rust.contains("plain_p"), "only the default encoding can be piped\n{rust}");
     assert!(ok("#[get]\nfn ping() {}").contains("pub fn ping_p() -> ::yawn::fns::Pending<()> {"));
 }
+
+#[test]
+fn a_server_function_can_end_in_a_view() {
+    let out = ok("#[get]\nfn article(slug: String) -> Html {\n    let title = slug.to_uppercase();\n    view { <h1>{title}</h1> }\n}\n");
+    assert!(out.contains("::yawn::fns::Html::render_with(move || {"), "{out}");
+    assert!(out.contains("let title = slug.to_uppercase();"), "{out}");
+    assert!(out.contains("pub async fn article(slug: String) -> ::core::result::Result<Html, ::yawn::fns::Error>"), "{out}");
+    let out = ok("#[get]\nfn article(slug: String) -> Result<Html, Fail> {\n    let t = load(&slug)?;\n    view { <p>{t}</p> }\n}\n");
+    assert!(out.contains("Ok(::yawn::fns::Html::render_with("), "{out}");
+    // a function that does not return `Html` keeps `view` as plain text of its body
+    assert!(!ok("#[get]\nfn n() -> i32 { 1 }\n").contains("render_with"));
+}
+
+#[test]
+fn a_view_return_type_is_the_html_that_travels() {
+    let out = ok("#[get]\nfn card() -> View {\n    view { <p>\"x\"</p> }\n}\n#[get]\nfn two() -> Result<View, String> {\n    view { <p>\"x\"</p> }\n}\n");
+    assert!(out.contains("pub async fn card() -> ::core::result::Result<Html, ::yawn::fns::Error>"), "{out}");
+    assert!(out.contains("pub async fn two() -> ::core::result::Result<Result<Html, String>, ::yawn::fns::Error>"), "{out}");
+    let (d, _) = err("#[get]\nfn card() -> View { 1 }\n");
+    assert!(d.message.contains("does not end in `view"), "{}", d.message);
+}
