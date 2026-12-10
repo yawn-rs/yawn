@@ -306,6 +306,14 @@ fn reexports(code: &str, stems: &BTreeSet<String>) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+struct SideEnv<'a> {
+    dist: &'a Path,
+    work: &'a Path,
+    lld: &'a Path,
+    t0: std::time::Instant,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct TouchedItem {
     kind: String,
@@ -1068,7 +1076,7 @@ impl Dynamic {
         let work = self.dev_dir.join("dyn-tmp").join(&key);
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).map_err(|e| fallback(&e.to_string()))?;
-        self.finish_modules(&key, &parts, &dep_dirs, dist, &work, &lld, t0)?;
+        self.finish_modules(&key, &parts, &dep_dirs, SideEnv { dist, work: &work, lld: &lld, t0 })?;
         Ok(())
     }
 
@@ -1224,7 +1232,12 @@ impl Dynamic {
         let t0 = std::time::Instant::now();
         let dep_dirs = collect_dep_dirs(std::iter::once(rec.argv.as_slice()));
         match super::patch::wasm_patch(&self.root, &self.dev_dir, leaf, rec, kill, on) {
-            Ok(rlib) => match self.finish_side(leaf, &rlib, &dep_dirs, dist, &work, &lld, t0) {
+            Ok(rlib) => match self.finish_side(
+                leaf,
+                &rlib,
+                &dep_dirs,
+                SideEnv { dist, work: &work, lld: &lld, t0 },
+            ) {
                 Ok(()) => return Ok(()),
                 Err(SideError::Fallback(why)) => {
                     if prof {
@@ -1257,7 +1270,7 @@ impl Dynamic {
                 rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "rlib"))
             })
             .ok_or_else(|| fallback("rustc produced no library"))?;
-        self.finish_side(leaf, &rlib, &dep_dirs, dist, &work, &lld, t0)
+        self.finish_side(leaf, &rlib, &dep_dirs, SideEnv { dist, work: &work, lld: &lld, t0 })
     }
 
     /// The linking half of [`build_side`](Self::build_side): the module the page loads, made of the
@@ -1267,20 +1280,9 @@ impl Dynamic {
         leaf: &Leaf,
         rlib: &Path,
         dep_dirs: &[PathBuf],
-        dist: &Path,
-        work: &Path,
-        lld: &Path,
-        t0: std::time::Instant,
+        env: SideEnv,
     ) -> Result<(), SideError> {
-        self.finish_modules(
-            &leaf.dir,
-            &[(rlib.to_path_buf(), false)],
-            dep_dirs,
-            dist,
-            work,
-            lld,
-            t0,
-        )
+        self.finish_modules(&leaf.dir, &[(rlib.to_path_buf(), false)], dep_dirs, env)
     }
 
     /// The module of one or more libraries: the objects of those flagged `false` go in whole, those of
@@ -1290,11 +1292,9 @@ impl Dynamic {
         key: &str,
         parts: &[(PathBuf, bool)],
         dep_dirs: &[PathBuf],
-        dist: &Path,
-        work: &Path,
-        lld: &Path,
-        t0: std::time::Instant,
+        env: SideEnv,
     ) -> Result<(), SideError> {
+        let SideEnv { dist, work, lld, t0 } = env;
         let fallback = |why: &str| SideError::Fallback(why.to_string());
         let prof = std::env::var_os("YAWN_PROFILE").is_some();
         let mut objects = Vec::new();
@@ -2195,7 +2195,11 @@ fn collect_dep_dirs<'a>(argvs: impl IntoIterator<Item = &'a [String]>) -> Vec<Pa
     for argv in argvs {
         for (i, a) in argv.iter().enumerate() {
             if let Some(rest) = a.strip_prefix("-L") {
-                let spec = if rest.is_empty() { argv.get(i + 1).map(String::as_str).unwrap_or("") } else { rest };
+                let spec = if rest.is_empty() {
+                    argv.get(i + 1).map(String::as_str).unwrap_or("")
+                } else {
+                    rest
+                };
                 let path = spec
                     .strip_prefix("dependency=")
                     .or_else(|| spec.strip_prefix("all="))
