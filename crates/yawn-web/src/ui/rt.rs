@@ -1,6 +1,6 @@
 use super::ambient::{self, enter, with};
 use super::backend::{Backend, Event, Handler, NodeId};
-use super::signals::{batch, effect, memo, on_cleanup, untracked};
+use super::signals::{Call, batch, effect, memo, on_cleanup, untracked};
 use super::view::{AttrValue, Child, IntoChild, Parent};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -10,25 +10,50 @@ use yawn_reactivity::{Runtime, Scope};
 
 pub use super::view::{Frag, View};
 
+enum BackendSlot {
+    Empty,
+    Ready(Box<dyn Backend>),
+    InUse,
+}
+
 thread_local! {
     static ROOT_SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
-    static BACKEND: RefCell<Option<Box<dyn Backend>>> = const { RefCell::new(None) };
+    static BACKEND: RefCell<BackendSlot> = const { RefCell::new(BackendSlot::Empty) };
     /// Node ids created by the build in progress; released when its owner is disposed
     static REGIONS: RefCell<Vec<Vec<NodeId>>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(crate) fn with_backend<R>(f: impl FnOnce(&mut dyn Backend) -> R) -> R {
-    let (mut f, mut out) = (Some(f), None);
-    with_backend_dyn(&mut |b| out = Some((f.take().expect("runs once"))(b)));
-    out.expect("ran")
+struct BackendGuard(Option<Box<dyn Backend>>);
+
+impl Drop for BackendGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if let Some(b) = self.0.take() {
+            BACKEND.with(|slot| *slot.borrow_mut() = BackendSlot::Ready(b));
+        }
+    }
 }
 
 #[inline(never)]
-fn with_backend_dyn(f: &mut dyn FnMut(&mut dyn Backend)) {
-    BACKEND.with(|b| {
-        let mut b = b.try_borrow_mut().expect("yawn: the document backend is already in use");
-        f(b.as_mut().expect("yawn: no document: mount an app first").as_mut())
-    })
+fn take_backend() -> BackendGuard {
+    let b = BACKEND.with(|slot| {
+        let mut s = slot.try_borrow_mut().expect("yawn: the document backend is already in use");
+        match std::mem::replace(&mut *s, BackendSlot::InUse) {
+            BackendSlot::Ready(b) => b,
+            BackendSlot::InUse => panic!("yawn: the document backend is already in use"),
+            BackendSlot::Empty => {
+                *s = BackendSlot::Empty;
+                panic!("yawn: no document: mount an app first");
+            }
+        }
+    });
+    BackendGuard(Some(b))
+}
+
+#[inline]
+pub(crate) fn with_backend<R>(f: impl FnOnce(&mut dyn Backend) -> R) -> R {
+    let mut guard = take_backend();
+    f(guard.0.as_deref_mut().unwrap())
 }
 
 fn track(id: NodeId) -> NodeId {
@@ -85,24 +110,29 @@ pub fn template(html: &'static str) -> NodeId {
     node
 }
 
+#[inline(never)]
+fn template_holes_into(html: &'static str, paths: &'static [&'static [u8]], out: &mut [NodeId]) {
+    #[cfg(target_arch = "wasm32")]
+    let original = html;
+    let html = dev_literal("template", html);
+    with_backend(|b| b.create_template_holes(html, paths, out));
+    #[cfg(target_arch = "wasm32")]
+    if let Some(index) = paths.iter().position(|p| p.is_empty()) {
+        with_backend(|b| b.track_literal("template", original, html, out[index]));
+    }
+    for &id in out.iter() {
+        track(id);
+    }
+}
+
 /// A subtree of literals with some places left to fill in: returns the root and the nodes `paths`
 /// lead to; the generated code binds the dynamic parts to them
 pub fn template_holes<const N: usize>(
     html: &'static str,
     paths: &'static [&'static [u8]; N],
 ) -> [NodeId; N] {
-    #[cfg(target_arch = "wasm32")]
-    let original = html;
-    let html = dev_literal("template", html);
     let mut out = [NodeId(0); N];
-    with_backend(|b| b.create_template_holes(html, paths, &mut out));
-    #[cfg(target_arch = "wasm32")]
-    if let Some(index) = paths.iter().position(|p| p.is_empty()) {
-        with_backend(|b| b.track_literal("template", original, html, out[index]));
-    }
-    for id in out {
-        track(id);
-    }
+    template_holes_into(html, paths, &mut out);
     out
 }
 
@@ -125,17 +155,28 @@ fn comment() -> NodeId {
     track(with_backend(|b| b.create_comment()))
 }
 
+/// Single-method 1-arg callable trait to avoid dead `FnOnce::call_once` vtable shims in wasm.
+trait Call1<Arg, Out> {
+    fn call(&mut self, arg: Arg) -> Out;
+}
+
+impl<Arg, Out, F: FnMut(Arg) -> Out> Call1<Arg, Out> for F {
+    fn call(&mut self, arg: Arg) -> Out {
+        self(arg)
+    }
+}
+
 /// Text that follows the signals `f` reads
 pub fn text_fmt(f: impl FnMut() -> String + 'static) -> NodeId {
     text_fmt_dyn(Box::new(f))
 }
 
 #[inline(never)]
-fn text_fmt_dyn(mut f: Box<dyn FnMut() -> String>) -> NodeId {
+fn text_fmt_dyn(mut f: Box<dyn Call<String>>) -> NodeId {
     let node = text("");
     let mut last: Option<String> = None;
     effect(move || {
-        let s = f();
+        let s = f.call();
         if last.as_deref() != Some(s.as_str()) {
             with_backend(|b| b.set_text(node, &s));
             last = Some(s);
@@ -150,14 +191,14 @@ pub fn dyn_child<C: IntoChild>(mut f: impl FnMut() -> C + 'static) -> View {
 }
 
 #[inline(never)]
-fn dyn_child_dyn(mut f: Box<dyn FnMut() -> Child>) -> View {
-    match untracked(&mut f) {
+fn dyn_child_dyn(mut f: Box<dyn Call<Child>>) -> View {
+    match untracked(|| f.call()) {
         Child::View(v) => v,
         Child::Text(first) => {
             let node = text(&first);
             let mut last = first;
             effect(move || {
-                if let Child::Text(s) = f()
+                if let Child::Text(s) = f.call()
                     && s != last
                 {
                     with_backend(|b| b.set_text(node, &s));
@@ -202,10 +243,10 @@ pub fn bind_attr<V: AttrValue>(
 }
 
 #[inline(never)]
-fn bind_attr_dyn(node: NodeId, name: &'static str, mut f: Box<dyn FnMut() -> Option<String>>) {
+fn bind_attr_dyn(node: NodeId, name: &'static str, mut f: Box<dyn Call<Option<String>>>) {
     let mut last: Option<Option<String>> = None;
     effect(move || {
-        let v = f();
+        let v = f.call();
         if last.as_ref() != Some(&v) {
             with_backend(|b| match &v {
                 Some(s) => b.set_attr(node, name, &crate::assets::for_attr(s)),
@@ -238,12 +279,8 @@ pub fn bind_prop<V: AttrValue>(
 /// `Err` carries a bool: `checked`, `disabled` and the like take a bool, and any string but ""
 /// reads as true
 #[inline(never)]
-fn bind_prop_dyn(
-    node: NodeId,
-    name: &'static str,
-    mut f: Box<dyn FnMut() -> Result<String, bool>>,
-) {
-    effect(move || match f() {
+fn bind_prop_dyn(node: NodeId, name: &'static str, mut f: Box<dyn Call<Result<String, bool>>>) {
+    effect(move || match f.call() {
         Ok(v) => with_backend(|b| b.set_prop(node, name, &v)),
         Err(on) => with_backend(|b| b.set_prop_bool(node, name, on)),
     });
@@ -260,10 +297,10 @@ pub fn bind_class(node: NodeId, class: &'static str, f: impl FnMut() -> bool + '
 }
 
 #[inline(never)]
-fn bind_class_dyn(node: NodeId, class: &'static str, mut f: Box<dyn FnMut() -> bool>) {
+fn bind_class_dyn(node: NodeId, class: &'static str, mut f: Box<dyn Call<bool>>) {
     let mut last = None;
     effect(move || {
-        let on = f();
+        let on = f.call();
         if last != Some(on) {
             with_backend(|b| b.set_class(node, class, on));
             last = Some(on);
@@ -315,11 +352,11 @@ pub fn show(
 
 #[inline(never)]
 fn show_dyn(
-    cond: Box<dyn FnMut() -> bool>,
-    mut then: Box<dyn FnMut() -> View>,
-    mut otherwise: Box<dyn FnMut() -> View>,
+    cond: Box<dyn Call<bool>>,
+    mut then: Box<dyn Call<View>>,
+    mut otherwise: Box<dyn Call<View>>,
 ) -> View {
-    switch_dyn(cond, Box::new(move |on| if on { then() } else { otherwise() }))
+    switch_dyn(cond, Box::new(move |on| if on { then.call() } else { otherwise.call() }))
 }
 
 /// A region that's rebuilt when `key` changes: `build(key)` runs once per distinct value, the
@@ -332,19 +369,19 @@ pub fn switch<K: PartialEq + Clone + 'static>(
 }
 
 fn switch_dyn<K: PartialEq + Clone + 'static>(
-    key: Box<dyn FnMut() -> K>,
-    mut build: Box<dyn FnMut(K) -> View>,
+    mut key: Box<dyn Call<K>>,
+    mut build: Box<dyn Call1<K, View>>,
 ) -> View {
     let start = comment();
     let end = comment();
     let initial: Rc<RefCell<Vec<NodeId>>> = Rc::default();
     let first_nodes = initial.clone();
-    let k = memo(key);
+    let k = memo(move || key.call());
     let mut first = true;
     effect(move || {
         let key = k.get();
         untracked(|| {
-            let nodes = in_region(|| build(key)).into_nodes();
+            let nodes = in_region(|| build.call(key)).into_nodes();
             if first {
                 // Not attached yet: the nodes are returned as part of the view.
                 first = false;
@@ -388,6 +425,7 @@ impl RowNodes {
 
 type KeyId = u128;
 
+#[inline(never)]
 fn key_id<K: Hash>(key: &K) -> KeyId {
     use std::hash::Hasher;
     let mut a = std::collections::hash_map::DefaultHasher::new();
@@ -408,11 +446,16 @@ struct List {
     rows: Vec<Row>,
 }
 
+#[inline(never)]
+fn push_key(out: &mut Vec<KeyId>, id: KeyId) {
+    out.push(id);
+}
+
 /// What the list core needs from the typed side; the rest of the list machinery is not generic
 trait Rows {
     /// Reads the items, subscribing to what they read
     fn fetch(&mut self);
-    fn keys(&self) -> Vec<KeyId>;
+    fn keys(&mut self, out: &mut Vec<KeyId>);
     fn build(&mut self, i: usize) -> View;
 }
 
@@ -420,7 +463,9 @@ struct Typed<T, K, Kf, I, R> {
     items: I,
     key: Kf,
     row: R,
-    slots: Vec<Option<T>>,
+    pending: Vec<T>,
+    iter: std::vec::IntoIter<T>,
+    cursor: usize,
     marker: std::marker::PhantomData<fn() -> K>,
 }
 
@@ -433,15 +478,25 @@ where
     R: FnMut(T) -> View,
 {
     fn fetch(&mut self) {
-        self.slots = (self.items)().into_iter().map(Some).collect();
+        self.pending = (self.items)();
+        self.iter = Vec::new().into_iter();
+        self.cursor = 0;
     }
 
-    fn keys(&self) -> Vec<KeyId> {
-        self.slots.iter().flatten().map(|t| key_id(&(self.key)(t))).collect()
+    fn keys(&mut self, out: &mut Vec<KeyId>) {
+        out.clear();
+        for t in &self.pending {
+            push_key(out, key_id(&(self.key)(t)));
+        }
+        self.iter = std::mem::take(&mut self.pending).into_iter();
+        self.cursor = 0;
     }
 
     fn build(&mut self, i: usize) -> View {
-        (self.row)(self.slots[i].take().expect("row built once"))
+        let skip = i - self.cursor;
+        self.cursor = i + 1;
+        let item = self.iter.nth(skip).expect("row built once");
+        (self.row)(item)
     }
 }
 
@@ -459,7 +514,9 @@ where
         items,
         key,
         row,
-        slots: Vec::new(),
+        pending: Vec::new(),
+        iter: Vec::new().into_iter(),
+        cursor: 0,
         marker: std::marker::PhantomData,
     }))
 }
@@ -472,13 +529,14 @@ fn each_core(mut rows: Box<dyn Rows>) -> View {
     // survive the effect re-running.
     let list_scope = with(|rt| rt.scope(|_| {}));
     let mut list = List { rows: Vec::new() };
+    let mut keys: Vec<KeyId> = Vec::new();
     let initial: Rc<RefCell<Vec<NodeId>>> = Rc::default();
     let first_nodes = initial.clone();
     let mut first = true;
     effect(move || {
         rows.fetch();
         untracked(|| {
-            let keys = rows.keys();
+            rows.keys(&mut keys);
             let placed = reconcile(
                 &mut list,
                 &keys,
@@ -615,7 +673,7 @@ fn longest_increasing(pos: &[Option<usize>]) -> Vec<bool> {
 
 pub(crate) fn release_document() {
     ROOT_SCOPE.with(|scope| *scope.borrow_mut() = None);
-    BACKEND.with(|b| *b.borrow_mut() = None);
+    BACKEND.with(|b| *b.borrow_mut() = BackendSlot::Empty);
     REGIONS.with(|r| r.borrow_mut().clear());
     super::context::forget_live();
     ambient::clear_root();
@@ -623,12 +681,12 @@ pub(crate) fn release_document() {
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn swap_backend(backend: Box<dyn Backend>) {
-    BACKEND.with(|b| *b.borrow_mut() = Some(backend));
+    BACKEND.with(|b| *b.borrow_mut() = BackendSlot::Ready(backend));
 }
 
 /// Mounts `root` into `host` of `backend` and starts the application runtime
 pub fn mount<C: super::Component>(backend: Box<dyn Backend>, host: NodeId, root: C) {
-    BACKEND.with(|b| *b.borrow_mut() = Some(backend));
+    BACKEND.with(|b| *b.borrow_mut() = BackendSlot::Ready(backend));
     REGIONS.with(|r| r.borrow_mut().clear());
     ambient::install_root(Runtime::new());
     let scope = ambient::run(|| {

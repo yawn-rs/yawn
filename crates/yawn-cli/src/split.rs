@@ -11,7 +11,7 @@ const LOADER: &str = r#"
       started.set(i, (async () => {
         const main = globalThis.__yawnMain;
         const imports = Object.assign({}, globalThis.__yawnImports, {
-          main: new Proxy({}, { get: (_, name) => main[name] }),
+          m: new Proxy({}, { get: (_, name) => main[name] }),
         });
         const res = await fetch(new URL(FILES[i], import.meta.url));
         if (!res.ok) throw new Error("failed to fetch " + FILES[i]);

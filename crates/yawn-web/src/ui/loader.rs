@@ -16,17 +16,14 @@ pub struct Source {
 }
 
 impl Source {
-    #[cfg(feature = "json")]
+    #[cfg(all(feature = "json", not(target_arch = "wasm32")))]
     fn new<F>(name: String, url: String, server: impl Fn() -> F + 'static) -> Source
     where
         F: Future<Output = Option<String>> + 'static,
     {
-        #[cfg(target_arch = "wasm32")]
-        let _ = server;
         Source {
             name: Rc::from(name),
             url: Rc::from(url),
-            #[cfg(not(target_arch = "wasm32"))]
             server: Rc::new(move || Box::pin(server()) as Pending),
         }
     }
@@ -97,27 +94,39 @@ where
     let call = Rc::new(call);
     #[cfg(target_arch = "wasm32")]
     {
-        let call = call.clone();
         context::register_fetcher(
             &name,
             Rc::new(move || {
                 let call = call.clone();
-                Box::pin(async move { to_text(call().await) }) as Pending
+                Box::pin(async move {
+                    match call().await {
+                        Ok(Ok(value)) => Some(context::CacheEntry::Value(Rc::new(value))),
+                        _ => None,
+                    }
+                })
             }),
         );
+        let url = format!("fn:{name}");
+        return Loader {
+            source: Source { name: Rc::from(name), url: Rc::from(url) },
+            _type: std::marker::PhantomData,
+        };
     }
-    let server = move || {
-        let cookies = super::ssr::request().map(|r| r.cookies).unwrap_or_default();
-        let call = call.clone();
-        in_request(cookies, async move { to_text(call().await) })
-    };
-    Loader {
-        source: Source::new(name.clone(), format!("fn:{name}"), server),
-        _type: std::marker::PhantomData,
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let server = move || {
+            let cookies = super::ssr::request().map(|r| r.cookies).unwrap_or_default();
+            let call = call.clone();
+            in_request(cookies, async move { to_text(call().await) })
+        };
+        Loader {
+            source: Source::new(name.clone(), format!("fn:{name}"), server),
+            _type: std::marker::PhantomData,
+        }
     }
 }
 
-#[cfg(feature = "json")]
+#[cfg(all(feature = "json", not(target_arch = "wasm32")))]
 fn to_text<T: yawn_bits::Bits, E, E2>(answer: Result<Result<T, E>, E2>) -> Option<String> {
     match answer {
         Ok(Ok(value)) => Some(base64_encode(&yawn_bits::to_vec(&value))),
@@ -133,7 +142,7 @@ fn from_bits_text<T: yawn_bits::Bits>(text: Option<String>) -> Option<T> {
 #[cfg(feature = "json")]
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-#[cfg(feature = "json")]
+#[cfg(all(feature = "json", not(target_arch = "wasm32")))]
 #[inline(never)]
 fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -177,25 +186,52 @@ async fn in_request<F: Future>(cookies: String, f: F) -> F::Output {
     crate::fns::with_request(parts, f).await
 }
 
-#[cfg(all(feature = "json", not(all(feature = "server", not(target_arch = "wasm32")))))]
+#[cfg(all(feature = "json", not(target_arch = "wasm32"), not(feature = "server")))]
 async fn in_request<F: Future>(_cookies: String, f: F) -> F::Output {
     f.await
+}
+
+#[cfg(all(feature = "json", target_arch = "wasm32"))]
+#[inline(never)]
+fn decode_entry<T: yawn_bits::Bits + Clone + 'static>(
+    entry: Option<context::CacheEntry>,
+) -> Option<T> {
+    match entry? {
+        context::CacheEntry::Value(v) => v.downcast_ref::<T>().cloned(),
+        context::CacheEntry::Text(s) => from_bits_text::<T>(Some(s)),
+    }
 }
 
 #[cfg(feature = "json")]
 impl<T: yawn_bits::Bits + Clone + 'static> Loader<T> {
     /// The data, `None` until it's there or when it doesn't parse as a `T`
     pub fn read(&self) -> Sig<Option<T>> {
-        let text = self.source.text();
-        let out = super::signals::signal_always(from_bits_text::<T>(text.peek()));
-        let first = std::cell::Cell::new(true);
-        super::signals::effect(move || {
-            let latest = text.get();
-            if !first.replace(false) {
-                out.set(from_bits_text::<T>(latest));
-            }
-        });
-        out
+        #[cfg(target_arch = "wasm32")]
+        {
+            let entry = context::resource_entry(self.source.name(), self.source.url());
+            let out = super::signals::signal_always(decode_entry::<T>(entry.peek()));
+            let first = std::cell::Cell::new(true);
+            super::signals::effect(move || {
+                let latest = entry.get();
+                if !first.replace(false) {
+                    out.set(decode_entry::<T>(latest));
+                }
+            });
+            out
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let text = self.source.text();
+            let out = super::signals::signal_always(from_bits_text::<T>(text.peek()));
+            let first = std::cell::Cell::new(true);
+            super::signals::effect(move || {
+                let latest = text.get();
+                if !first.replace(false) {
+                    out.set(from_bits_text::<T>(latest));
+                }
+            });
+            out
+        }
     }
 }
 

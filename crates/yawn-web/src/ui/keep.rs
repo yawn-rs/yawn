@@ -135,33 +135,27 @@ fn decode_candidates(text: &str) -> Option<Vec<Box<dyn Any>>> {
     Some(candidates)
 }
 
+#[inline(always)]
 pub(crate) fn supported<T: 'static>() -> bool {
-    supported_id(std::any::TypeId::of::<T>())
-}
-
-#[inline(never)]
-fn supported_id(id: std::any::TypeId) -> bool {
     use std::any::TypeId;
-    [
-        TypeId::of::<bool>(),
-        TypeId::of::<i32>(),
-        TypeId::of::<i64>(),
-        TypeId::of::<u32>(),
-        TypeId::of::<u64>(),
-        TypeId::of::<usize>(),
-        TypeId::of::<f64>(),
-        TypeId::of::<String>(),
-        TypeId::of::<Option<String>>(),
-        TypeId::of::<Option<usize>>(),
-        TypeId::of::<Option<i64>>(),
-        TypeId::of::<Option<u64>>(),
-        TypeId::of::<Option<u32>>(),
-        TypeId::of::<Option<i32>>(),
-        TypeId::of::<Option<bool>>(),
-        TypeId::of::<Option<f64>>(),
-        TypeId::of::<Vec<String>>(),
-    ]
-    .contains(&id)
+    let id = TypeId::of::<T>();
+    id == TypeId::of::<bool>()
+        || id == TypeId::of::<i32>()
+        || id == TypeId::of::<i64>()
+        || id == TypeId::of::<u32>()
+        || id == TypeId::of::<u64>()
+        || id == TypeId::of::<usize>()
+        || id == TypeId::of::<f64>()
+        || id == TypeId::of::<String>()
+        || id == TypeId::of::<Option<String>>()
+        || id == TypeId::of::<Option<usize>>()
+        || id == TypeId::of::<Option<i64>>()
+        || id == TypeId::of::<Option<u64>>()
+        || id == TypeId::of::<Option<u32>>()
+        || id == TypeId::of::<Option<i32>>()
+        || id == TypeId::of::<Option<bool>>()
+        || id == TypeId::of::<Option<f64>>()
+        || id == TypeId::of::<Vec<String>>()
 }
 
 pub(crate) fn active() -> bool {

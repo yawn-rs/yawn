@@ -126,24 +126,28 @@ impl<T: fmt::Display + Clone + 'static> fmt::Display for Memo<T> {
     }
 }
 
-/// A new reactive value: `let count = signal(0);`
-#[track_caller]
-pub fn signal<T: PartialEq + 'static>(mut value: T) -> Sig<T> {
-    let mut kept = None;
-    if super::keep::active() && super::keep::supported::<T>() {
-        let initial = super::keep::encode(&value);
-        let (key, saved) =
-            super::keep::claim::<T>(std::panic::Location::caller(), initial.as_deref());
-        if let Some(saved) = saved {
-            value = saved;
-        }
-        kept = Some((key, initial));
+#[inline(never)]
+fn signal_kept<T: PartialEq + 'static>(
+    mut value: T,
+    place: &'static std::panic::Location<'static>,
+) -> Sig<T> {
+    let initial = super::keep::encode(&value);
+    let (key, saved) = super::keep::claim::<T>(place, initial.as_deref());
+    if let Some(saved) = saved {
+        value = saved;
     }
     let made = Sig(with(|rt| rt.signal(value)));
-    if let Some((key, initial)) = kept {
-        super::keep::register(key, Box::new(move || made.try_encode()), initial);
-    }
+    super::keep::register(key, Box::new(move || made.try_encode()), initial);
     made
+}
+
+/// A new reactive value: `let count = signal(0);`
+#[track_caller]
+pub fn signal<T: PartialEq + 'static>(value: T) -> Sig<T> {
+    if super::keep::supported::<T>() && super::keep::active() {
+        return signal_kept(value, std::panic::Location::caller());
+    }
+    Sig(with(|rt| rt.signal(value)))
 }
 
 /// A signal that belongs to the application: it survives navigation and is never disposed
@@ -195,7 +199,7 @@ impl<T: PartialEq + Clone + 'static> GlobalSig<T> {
 /// A signal that notifies on every `set`, even when the value is equal
 #[track_caller]
 pub fn signal_always<T: 'static>(value: T) -> Sig<T> {
-    Sig(with(|rt| rt.signal_with(value, |_, _| false)))
+    Sig(with(|rt| rt.signal_always(value)))
 }
 
 /// A value computed from other signals and cached: `let double = memo(move || count.get() * 2);`
@@ -209,6 +213,18 @@ pub fn memo<T: PartialEq + 'static>(mut f: impl FnMut() -> T + 'static) -> Memo<
     }))
 }
 
+/// Single-method callable trait so boxed `FnMut` closures don't emit dead `FnOnce::call_once`
+/// vtable shims in wasm.
+pub(crate) trait Call<Out> {
+    fn call(&mut self) -> Out;
+}
+
+impl<Out, F: FnMut() -> Out> Call<Out> for F {
+    fn call(&mut self) -> Out {
+        self()
+    }
+}
+
 /// Runs `f` now and again whenever a signal or memo it read changes
 #[track_caller]
 pub fn effect(f: impl FnMut() + 'static) {
@@ -218,50 +234,66 @@ pub fn effect(f: impl FnMut() + 'static) {
 // The closures of a view are all different types. The functions they're passed to box them and
 // pass them on to code that isn't generic, which the compiler then builds once.
 #[inline(never)]
-fn effect_dyn(mut f: Box<dyn FnMut()>) {
+fn effect_dyn(mut f: Box<dyn Call<()>>) {
     with(|rt| {
         rt.effect(move |rt| {
             let _g = enter(rt);
-            f()
+            f.call()
         })
     });
 }
 
-/// Defers effects until `f` returns, so several `set`s cause one update
-#[track_caller]
-pub fn batch<R>(f: impl FnOnce() -> R) -> R {
-    let (mut f, mut out) = (Some(f), None);
-    batch_dyn(&mut || out = Some((f.take().expect("runs once"))()));
-    out.expect("ran")
+struct BatchGuard {
+    committed: bool,
+}
+
+impl Drop for BatchGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        with(|rt| rt.exit_batch(self.committed));
+    }
 }
 
 #[inline(never)]
 #[track_caller]
-fn batch_dyn(f: &mut dyn FnMut()) {
-    with(|rt| {
-        rt.batch(|rt| {
-            let _g = enter(rt);
-            f()
-        })
-    })
+fn batch_begin() -> BatchGuard {
+    with(|rt| rt.enter_batch());
+    BatchGuard { committed: false }
+}
+
+/// Defers effects until `f` returns, so several `set`s cause one update
+#[inline]
+#[track_caller]
+pub fn batch<R>(f: impl FnOnce() -> R) -> R {
+    let mut guard = batch_begin();
+    let out = f();
+    guard.committed = true;
+    out
+}
+
+struct UntrackedGuard(Option<r::SavedTracking>);
+
+impl Drop for UntrackedGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if let Some(prev) = self.0.take() {
+            with(|rt| rt.exit_untracked(prev));
+        }
+    }
+}
+
+#[inline(never)]
+#[track_caller]
+fn untracked_begin() -> UntrackedGuard {
+    UntrackedGuard(Some(with(|rt| rt.enter_untracked())))
 }
 
 /// Runs `f` without subscribing to what it reads
+#[inline]
 #[track_caller]
 pub fn untracked<R>(f: impl FnOnce() -> R) -> R {
-    let (mut f, mut out) = (Some(f), None);
-    untracked_dyn(&mut || out = Some((f.take().expect("runs once"))()));
-    out.expect("ran")
-}
-
-#[inline(never)]
-fn untracked_dyn(f: &mut dyn FnMut()) {
-    with(|rt| {
-        rt.untracked(|rt| {
-            let _g = enter(rt);
-            f()
-        })
-    })
+    let _guard = untracked_begin();
+    f()
 }
 
 /// Runs `f` when the enclosing component, branch or row is disposed or the effect re-runs

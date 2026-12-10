@@ -89,6 +89,22 @@ fn bundle_is_current(wasm: &std::path::Path, bundle: &std::path::Path) -> bool {
     matches!((modified(wasm), modified(bundle)), (Some(w), Some(b)) if b >= w)
 }
 
+fn has_dev_debug_assertions(root: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+        return false;
+    };
+    let mut in_dev = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_dev = t.starts_with("[profile.dev");
+        } else if in_dev && t.starts_with("debug-assertions") {
+            return true;
+        }
+    }
+    false
+}
+
 struct Dev {
     project: Project,
     port: Option<u16>,
@@ -1388,6 +1404,11 @@ impl Dev {
             &["rustc", "--lib", "--target", WASM_TARGET, "--crate-type", "cdylib"],
             Some(CLIENT_TARGET_DIR),
         );
+        // UB/debug assertions bloat dev wasm with megabytes of duplicated precondition strings
+        // and checks (and side modules already compile with `debug-assertions=off`).
+        if !has_dev_debug_assertions(&root) {
+            client_args.extend(["--config".into(), "profile.dev.debug-assertions=false".into()]);
+        }
         // The app's crates follow the project's `[profile.dev]`: a size-tuned profile makes the
         // module wasm-bindgen reads much smaller, and a plain one stays unoptimized
         // The dev server binary is never shipped, so skip the project's size-tuned `[profile.dev]`

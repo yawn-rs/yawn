@@ -13,7 +13,21 @@ pub struct Output {
     pub unmatched: usize,
 }
 
-const MAIN: &str = "main";
+const MAIN: &str = "m";
+
+fn sym_name(mut n: usize) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut buf = Vec::with_capacity(4);
+    buf.push(b's');
+    loop {
+        buf.push(DIGITS[n % 62]);
+        n /= 62;
+        if n == 0 {
+            break;
+        }
+    }
+    String::from_utf8(buf).unwrap()
+}
 
 fn parse(bytes: &[u8]) -> Result<Module, String> {
     let mut cfg = ModuleConfig::new();
@@ -457,6 +471,8 @@ pub fn split(bindgened: &[u8], g: &Graph, plan: &Plan) -> Result<Output, String>
     for s in &imports_of {
         main_exports.extend(s.iter().copied());
     }
+    let export_names: HashMap<u32, String> =
+        main_exports.iter().enumerate().map(|(rank, o)| (*o, sym_name(rank))).collect();
 
     let width = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
     let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(plan.chunks.len());
@@ -467,12 +483,20 @@ pub fn split(bindgened: &[u8], g: &Graph, plan: &Plan) -> Result<Output, String>
                 .map(|c| {
                     let (funcs, needs, data) =
                         (&chunk_funcs[c.id], &imports_of[c.id], &plan.chunks[c.id].data);
-                    let (elem_slots, slot_of, owner, scanned) =
-                        (&elem_slots, &slot_of, &owner, &scanned);
+                    let (elem_slots, slot_of, owner, scanned, export_names) =
+                        (&elem_slots, &slot_of, &owner, &scanned, &export_names);
                     scope.spawn(move || {
                         emit_chunk(
-                            bindgened, scanned, c.id, funcs, needs, data, elem_slots, slot_of,
+                            bindgened,
+                            scanned,
+                            c.id,
+                            funcs,
+                            needs,
+                            data,
+                            elem_slots,
+                            slot_of,
                             owner,
+                            export_names,
                         )
                     })
                 })
@@ -543,19 +567,19 @@ pub fn split(bindgened: &[u8], g: &Graph, plan: &Plan) -> Result<Output, String>
     }
 
     for o in &main_exports {
-        main.exports.add(&format!("__s{o}"), main_order[*o as usize]);
+        main.exports.add(&export_names[o], main_order[*o as usize]);
     }
     let mem = main.memories.iter().next().map(|m| m.id());
     if let Some(m) = mem {
-        main.exports.add("__yawn_memory", m);
+        main.exports.add("_m", m);
     }
     let tables: Vec<_> = main.tables.iter().map(|t| t.id()).collect();
     for (i, t) in tables.iter().enumerate() {
-        main.exports.add(&format!("__yawn_table{i}"), *t);
+        main.exports.add(&format!("_t{i}"), *t);
     }
     let globals: Vec<_> = main.globals.iter().map(|g| g.id()).collect();
     for (i, gl) in globals.iter().enumerate() {
-        main.exports.add(&format!("__yawn_global{i}"), *gl);
+        main.exports.add(&format!("_g{i}"), *gl);
     }
 
     Ok(Output { main: main.emit_wasm(), chunks, unmatched })
@@ -572,6 +596,7 @@ fn emit_chunk(
     elem_slots: &[(u32, u32)],
     slot_of: &BTreeMap<u32, u32>,
     owner: &HashMap<u32, usize>,
+    export_names: &HashMap<u32, String>,
 ) -> Result<Vec<u8>, String> {
     let (hollow, old_of_new) = hollow(bindgened, scanned, funcs, needs)?;
     let new_of: HashMap<u32, u32> =
@@ -631,7 +656,7 @@ fn emit_chunk(
         }
         if needs.contains(&o) {
             let ty = m.funcs.get(*f).ty();
-            let imp = m.imports.add(MAIN, &format!("__s{o}"), ImportKind::Function(*f));
+            let imp = m.imports.add(MAIN, &export_names[&o], ImportKind::Function(*f));
             m.funcs.get_mut(*f).kind = FunctionKind::Import(ImportedFunction { import: imp, ty });
         } else {
             m.funcs.delete(*f);
@@ -639,7 +664,7 @@ fn emit_chunk(
     }
 
     if let Some(mem) = mem {
-        let imp = m.imports.add(MAIN, "__yawn_memory", ImportKind::Memory(mem));
+        let imp = m.imports.add(MAIN, "_m", ImportKind::Memory(mem));
         m.memories.get_mut(mem).import = Some(imp);
         pieces.sort_by_key(|p| p.0);
         let mut merged: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -655,7 +680,7 @@ fn emit_chunk(
     }
     let tables: Vec<_> = m.tables.iter().map(|t| t.id()).collect();
     for (i, t) in tables.iter().enumerate() {
-        let imp = m.imports.add(MAIN, &format!("__yawn_table{i}"), ImportKind::Table(*t));
+        let imp = m.imports.add(MAIN, &format!("_t{i}"), ImportKind::Table(*t));
         let tb = m.tables.get_mut(*t);
         tb.import = Some(imp);
         if *t == table_id {
@@ -667,7 +692,7 @@ fn emit_chunk(
     }
     let globals: Vec<_> = m.globals.iter().map(|g| g.id()).collect();
     for (i, gl) in globals.iter().enumerate() {
-        let imp = m.imports.add(MAIN, &format!("__yawn_global{i}"), ImportKind::Global(*gl));
+        let imp = m.imports.add(MAIN, &format!("_g{i}"), ImportKind::Global(*gl));
         m.globals.get_mut(*gl).kind = GlobalKind::Import(imp);
     }
 

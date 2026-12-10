@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Route {
     pub key: String,
     pub entry: u32,
+    pub preload: Option<u32>,
 }
 
 pub struct Chunk {
@@ -56,21 +57,38 @@ pub fn route_key(demangled: &str) -> Option<String> {
 
 pub fn make(g: &Graph, opts: &Options) -> Plan {
     let mut routes: Vec<Route> = Vec::new();
+    let mut preloads: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for (idx, name) in &g.func_name {
         let d = format!("{:#}", rustc_demangle::demangle(name));
         if let Some(key) = route_key(&d) {
-            routes.push(Route { key, entry: *idx });
+            routes.push(Route { key, entry: *idx, preload: None });
+        } else if let Some(mod_path) = d.strip_suffix("::preload") {
+            preloads.insert(mod_path.to_string(), *idx);
+        }
+    }
+    for r in &mut routes {
+        if let Some((mod_path, _)) = r.key.rsplit_once("::") {
+            r.preload = preloads.get(mod_path).copied();
         }
     }
     routes.sort_by(|a, b| a.key.cmp(&b.key));
-    let points: BTreeSet<Node> = routes.iter().map(|r| Node::Func(r.entry)).collect();
+    let mut points: BTreeSet<Node> = routes.iter().map(|r| Node::Func(r.entry)).collect();
+    for r in &routes {
+        if let Some(p) = r.preload {
+            points.insert(Node::Func(p));
+        }
+    }
 
     let main = graph::reach(g, &g.roots, &points, &|_| false);
     let main_bytes = main.iter().map(|n| size(g, n)).sum();
 
     let mut owners: BTreeMap<Node, BTreeSet<usize>> = BTreeMap::new();
     for (ri, r) in routes.iter().enumerate() {
-        let reached = graph::reach(g, &[Node::Func(r.entry)], &points, &|n| main.contains(&n));
+        let mut starts = vec![Node::Func(r.entry)];
+        if let Some(p) = r.preload {
+            starts.push(Node::Func(p));
+        }
+        let reached = graph::reach(g, &starts, &points, &|n| main.contains(&n));
         for n in reached {
             owners.entry(n).or_default().insert(ri);
         }
