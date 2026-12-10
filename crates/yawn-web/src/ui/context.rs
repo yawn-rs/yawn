@@ -100,6 +100,7 @@ where
 #[derive(Clone)]
 pub(crate) enum CacheEntry {
     Text(String),
+    #[cfg_attr(not(feature = "json"), allow(dead_code))]
     Value(Rc<dyn Any>),
 }
 
