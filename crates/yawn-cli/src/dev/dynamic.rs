@@ -1604,8 +1604,12 @@ impl Dynamic {
             let lib = if krate == "yawn_web" { "yawn" } else { krate };
             let prefix = format!("lib{lib}-");
             let mut newest = None;
+            // whether the crate is in the build at all: `yawn_kit` is optional, and an app without
+            // it has nothing missing
+            let mut built = false;
             for key in [krate, lib] {
                 let Some(dir) = out_dir_of(key) else { continue };
+                built = true;
                 let Ok(rd) = std::fs::read_dir(&dir) else { continue };
                 newest = rd
                     .flatten()
@@ -1630,6 +1634,7 @@ impl Dynamic {
                 // but each of them has a directory next to the ones of the project
                 let pkg = krate.replace('_', "-");
                 if let Ok(rd) = std::fs::read_dir(build.join(&pkg)) {
+                    built = true;
                     newest = rd
                         .flatten()
                         .filter_map(|v| std::fs::read_dir(v.path().join("out")).ok())
@@ -1646,7 +1651,7 @@ impl Dynamic {
                 }
             }
             let Some((mtime, len, rlib)) = newest else {
-                if yawn.contains(&krate) {
+                if built && yawn.contains(&krate) {
                     self.notes.push(format!(
                         "no library of `{lib}` was found among the finished crates, so what it defines is not exported ahead"
                     ));
@@ -2195,7 +2200,11 @@ fn collect_dep_dirs<'a>(argvs: impl IntoIterator<Item = &'a [String]>) -> Vec<Pa
     for argv in argvs {
         for (i, a) in argv.iter().enumerate() {
             if let Some(rest) = a.strip_prefix("-L") {
-                let spec = if rest.is_empty() { argv.get(i + 1).map(String::as_str).unwrap_or("") } else { rest };
+                let spec = if rest.is_empty() {
+                    argv.get(i + 1).map(String::as_str).unwrap_or("")
+                } else {
+                    rest
+                };
                 let path = spec
                     .strip_prefix("dependency=")
                     .or_else(|| spec.strip_prefix("all="))
