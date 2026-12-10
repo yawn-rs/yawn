@@ -67,7 +67,7 @@ use graph::{Compute, NodeId};
 use std::any::Any;
 use std::marker::PhantomData;
 
-pub use graph::{Runtime, TakenSignal};
+pub use graph::{Runtime, SavedTracking, TakenSignal};
 
 macro_rules! handle_impls {
     ($name:ident) => {
@@ -166,11 +166,26 @@ impl Disposable for Scope {
 
 const DISPOSED: &str = "read of a disposed signal or memo";
 
+#[inline(never)]
+fn update_memo_slot<T: PartialEq + 'static>(slot: &mut graph::Slot, new: T) -> bool {
+    match slot.as_mut().and_then(|b| b.downcast_mut::<T>()) {
+        Some(old) if *old == new => false,
+        Some(old) => {
+            *old = new;
+            true
+        }
+        None => {
+            *slot = Some(Box::new(new) as Box<dyn Any>);
+            true
+        }
+    }
+}
+
 fn memo_compute<T: 'static>(
     mut f: impl FnMut(&mut Runtime) -> T + 'static,
     eq: impl Fn(&T, &T) -> bool + 'static,
 ) -> Compute {
-    Box::new(move |rt, slot| {
+    Box::new(move |rt: &mut Runtime, slot: &mut graph::Slot| {
         let new = f(rt);
         match slot.as_mut().and_then(|b| b.downcast_mut::<T>()) {
             Some(old) if eq(old, &new) => false,
@@ -188,15 +203,21 @@ fn memo_compute<T: 'static>(
 
 impl Runtime {
     pub fn signal<T: PartialEq + 'static>(&mut self, value: T) -> Signal<T> {
-        Signal { id: self.create_signal(value, Box::new(|a: &T, b: &T| a == b)), _t: PhantomData }
+        Signal { id: self.create_signal(value, graph::EqCheck::Fn(PartialEq::eq)), _t: PhantomData }
     }
 
     /// Creates a signal owned by the runtime: nothing disposes it until the runtime goes
     pub fn signal_global<T: PartialEq + 'static>(&mut self, value: T) -> Signal<T> {
         Signal {
-            id: self.create_signal_unowned(value, Box::new(|a: &T, b: &T| a == b)),
+            id: self.create_signal_unowned(value, graph::EqCheck::Fn(PartialEq::eq)),
             _t: PhantomData,
         }
+    }
+
+    /// Creates a signal that notifies on every `set`, even when the value is equal
+    #[doc(hidden)]
+    pub fn signal_always<T: 'static>(&mut self, value: T) -> Signal<T> {
+        Signal { id: self.create_signal(value, graph::EqCheck::Fn(|_, _| false)), _t: PhantomData }
     }
 
     /// Creates a signal with a custom "same value" test; use it for types without `PartialEq` (`|_,
@@ -206,15 +227,19 @@ impl Runtime {
         value: T,
         eq: impl Fn(&T, &T) -> bool + 'static,
     ) -> Signal<T> {
-        Signal { id: self.create_signal(value, Box::new(eq)), _t: PhantomData }
+        Signal { id: self.create_signal(value, graph::EqCheck::Box(Box::new(eq))), _t: PhantomData }
     }
 
     /// Creates a memo and computes it once
     pub fn memo<T: PartialEq + 'static>(
         &mut self,
-        f: impl FnMut(&mut Runtime) -> T + 'static,
+        mut f: impl FnMut(&mut Runtime) -> T + 'static,
     ) -> Memo<T> {
-        Memo { id: self.create_memo(memo_compute(f, |a: &T, b: &T| a == b)), _t: PhantomData }
+        let compute: Compute = Box::new(move |rt: &mut Runtime, slot: &mut graph::Slot| {
+            let new = f(rt);
+            update_memo_slot(slot, new)
+        });
+        Memo { id: self.create_memo(compute), _t: PhantomData }
     }
 
     /// Memo with a custom comparison
@@ -228,7 +253,7 @@ impl Runtime {
 
     /// Creates an effect and runs it once right away
     pub fn effect(&mut self, mut f: impl FnMut(&mut Runtime) + 'static) -> Effect {
-        let compute: Compute = Box::new(move |rt, _| {
+        let compute: Compute = Box::new(move |rt: &mut Runtime, _: &mut graph::Slot| {
             f(rt);
             false
         });
@@ -256,6 +281,16 @@ impl Runtime {
     /// to it
     pub fn run_in<R>(&mut self, owner: Scope, f: impl FnOnce(&mut Runtime) -> R) -> Option<R> {
         self.run_in_owner(owner.id, f)
+    }
+
+    #[doc(hidden)]
+    pub fn enter_owner(&mut self, owner: Scope) -> Option<(Option<u32>, bool)> {
+        self.enter_owner_id(owner.id)
+    }
+
+    #[doc(hidden)]
+    pub fn exit_owner(&mut self, saved: (Option<u32>, bool)) {
+        self.exit_owner_id(saved);
     }
 
     /// Whether the code running now is a handler run by [`run_in`](Self::run_in)
@@ -355,9 +390,29 @@ impl Runtime {
         self.batch_impl(f)
     }
 
+    #[doc(hidden)]
+    pub fn enter_batch(&mut self) {
+        self.enter_batch_impl();
+    }
+
+    #[doc(hidden)]
+    pub fn exit_batch(&mut self, flush: bool) {
+        self.exit_batch_impl(flush);
+    }
+
     /// Runs `f` without recording reads as dependencies
     pub fn untracked<R>(&mut self, f: impl FnOnce(&mut Runtime) -> R) -> R {
         self.untracked_impl(f)
+    }
+
+    #[doc(hidden)]
+    pub fn enter_untracked(&mut self) -> SavedTracking {
+        self.enter_untracked_impl()
+    }
+
+    #[doc(hidden)]
+    pub fn exit_untracked(&mut self, prev: SavedTracking) {
+        self.exit_untracked_impl(prev);
     }
 
     /// Disposes a node and everything it owns

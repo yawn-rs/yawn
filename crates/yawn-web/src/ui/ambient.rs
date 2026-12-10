@@ -3,9 +3,15 @@ use std::marker::PhantomData;
 use std::ptr;
 use yawn_reactivity::{Runtime, Scope};
 
+enum RootState {
+    Empty,
+    Mounted(Box<Runtime>),
+    InUse,
+}
+
 thread_local! {
     static CURRENT: Cell<*mut Runtime> = const { Cell::new(ptr::null_mut()) };
-    static ROOT: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+    static ROOT: RefCell<RootState> = const { RefCell::new(RootState::Empty) };
 }
 
 /// Keeps a runtime published as the ambient one
@@ -32,18 +38,11 @@ pub fn is_active() -> bool {
 
 /// Runs `f` with the ambient runtime. Panics when there is none (signals used outside render,
 /// effects and event handlers) or when called from inside another `with` closure
+#[inline]
 #[track_caller]
 pub fn with<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
-    let (mut f, mut out) = (Some(f), None);
-    with_dyn(&mut |rt| out = Some((f.take().expect("runs once"))(rt)));
-    out.expect("ran")
-}
-
-#[inline(never)]
-#[track_caller]
-fn with_dyn(f: &mut dyn FnMut(&mut Runtime)) {
     let mut taken = take();
-    f(taken.runtime());
+    f(taken.runtime())
 }
 
 struct Taken(*mut Runtime);
@@ -76,16 +75,19 @@ fn take() -> Taken {
 }
 
 pub(crate) fn install_root(rt: Runtime) {
-    ROOT.with(|r| *r.borrow_mut() = Some(rt));
+    ROOT.with(|r| *r.borrow_mut() = RootState::Mounted(Box::new(rt)));
 }
 
 pub(crate) fn clear_root() {
-    ROOT.with(|r| *r.borrow_mut() = None);
+    ROOT.with(|r| *r.borrow_mut() = RootState::Empty);
 }
 
 /// Whether an application is mounted, so [`run`] has a runtime to enter
 pub fn is_mounted() -> bool {
-    is_active() || ROOT.with(|cell| cell.try_borrow().map(|r| r.is_some()).unwrap_or(false))
+    is_active()
+        || ROOT.with(|cell| {
+            cell.try_borrow().map(|r| matches!(*r, RootState::Mounted(_))).unwrap_or(false)
+        })
 }
 
 /// [`run`] for what may outlive the page: a timer, a listener or a request answered after the
@@ -95,29 +97,47 @@ pub fn run_if_mounted<R>(f: impl FnOnce() -> R) -> Option<R> {
     if is_mounted() { Some(run(f)) } else { None }
 }
 
-/// Runs `f` with the runtime entered: from inside the runtime when already running, otherwise from
-/// the installed application runtime
-pub fn run<R>(f: impl FnOnce() -> R) -> R {
-    let (mut f, mut out) = (Some(f), None);
-    run_dyn(&mut || out = Some((f.take().expect("runs once"))()));
-    out.expect("ran")
+struct RunGuard {
+    prev: *mut Runtime,
+    root: Option<Box<Runtime>>,
+}
+
+impl Drop for RunGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            CURRENT.with(|c| c.set(self.prev));
+            ROOT.with(|cell| *cell.borrow_mut() = RootState::Mounted(root));
+        }
+    }
 }
 
 #[inline(never)]
-fn run_dyn(f: &mut dyn FnMut()) {
+fn run_begin() -> RunGuard {
     if is_active() {
-        with_dyn(&mut |rt| {
-            let _g = enter(rt);
-            f()
-        });
-        return;
+        return RunGuard { prev: ptr::null_mut(), root: None };
     }
-    ROOT.with(|cell| {
+    let mut rt = ROOT.with(|cell| {
         let mut slot = cell.try_borrow_mut().expect("yawn: the runtime is already in use");
-        let rt = slot.as_mut().expect("yawn: no app is mounted");
-        let _g = enter(rt);
-        f()
-    })
+        match std::mem::replace(&mut *slot, RootState::InUse) {
+            RootState::Mounted(rt) => rt,
+            RootState::InUse => panic!("yawn: the runtime is already in use"),
+            RootState::Empty => {
+                *slot = RootState::Empty;
+                panic!("yawn: no app is mounted");
+            }
+        }
+    });
+    let prev = CURRENT.with(|c| c.replace(&mut *rt as *mut Runtime));
+    RunGuard { prev, root: Some(rt) }
+}
+
+/// Runs `f` with the runtime entered: from inside the runtime when already running, otherwise from
+/// the installed application runtime
+#[inline]
+pub fn run<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = run_begin();
+    f()
 }
 
 /// The component, effect or branch whose code is running now: what a handler, timer or answer from
@@ -126,34 +146,39 @@ pub fn capture_owner() -> Option<Scope> {
     if is_active() { with(|rt| rt.current_scope()) } else { None }
 }
 
-/// [`run_if_mounted`] inside `owner`, so the code is part of the component that asked for it: it
-/// can start work that ends with it and register cleanups
-pub fn run_in_owner<R>(owner: Option<Scope>, f: impl FnOnce() -> R) -> Option<R> {
-    let (mut f, mut out) = (Some(f), None);
-    run_in_owner_dyn(owner, &mut || out = Some((f.take().expect("runs once"))()));
-    out
+struct OwnerGuard {
+    saved: Option<(Option<u32>, bool)>,
+    _run: RunGuard,
+}
+
+impl Drop for OwnerGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            with(|rt| rt.exit_owner(saved));
+        }
+    }
 }
 
 #[inline(never)]
-fn run_in_owner_dyn(owner: Option<Scope>, f: &mut dyn FnMut()) {
+fn run_in_owner_begin(owner: Option<Scope>) -> Option<OwnerGuard> {
+    if !is_mounted() {
+        return None;
+    }
+    let run = run_begin();
     match owner {
-        None => {
-            if is_mounted() {
-                run_dyn(f);
-            }
-        }
+        None => Some(OwnerGuard { saved: None, _run: run }),
         Some(owner) => {
-            if !is_mounted() {
-                return;
-            }
-            run_dyn(&mut || {
-                with_dyn(&mut |rt| {
-                    let _ = rt.run_in(owner, |rt| {
-                        let _g = enter(rt);
-                        f()
-                    });
-                })
-            });
+            let saved = with(|rt| rt.enter_owner(owner))?;
+            Some(OwnerGuard { saved: Some(saved), _run: run })
         }
     }
+}
+
+/// [`run_if_mounted`] inside `owner`, so the code is part of the component that asked for it: it
+/// can start work that ends with it and register cleanups
+#[inline]
+pub fn run_in_owner<R>(owner: Option<Scope>, f: impl FnOnce() -> R) -> Option<R> {
+    let _guard = run_in_owner_begin(owner)?;
+    Some(f())
 }

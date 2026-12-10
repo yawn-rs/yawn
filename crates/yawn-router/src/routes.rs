@@ -1,7 +1,6 @@
 //! The route table: patterns, nesting and matching.
 
 use crate::router::PreloadFn;
-use std::rc::Rc;
 use yawn::ui::{Component, View};
 
 /// One segment of a pattern
@@ -79,7 +78,7 @@ impl Pattern {
     }
 }
 
-type Build = Rc<dyn Fn() -> View>;
+type RouteEntry = fn() -> View;
 type Params = Vec<(String, String)>;
 
 /// One function per route component, never inlined: it is the point where a build can cut a
@@ -91,36 +90,34 @@ fn route_entry<C: Component + Default + 'static>() -> View {
 
 /// What the router calls to build a route: in a build that splits the wasm into route modules, a
 /// route whose module has not arrived yet shows nothing and appears when it has
-fn gated<C: Component + Default + 'static>() -> View {
+#[inline(never)]
+pub(crate) fn gated(key: &'static str, entry: RouteEntry) -> View {
     #[cfg(target_arch = "wasm32")]
     {
-        let key = std::any::type_name::<C>();
         if !yawn::dom::split_ready(key) {
             let ready = yawn::ui::signal(false);
             yawn::dom::split_load(key, move || yawn::ui::run(|| ready.set(true)));
             return yawn::ui::rt::switch(
                 move || ready.get(),
-                move |loaded| if loaded { route_entry::<C>() } else { View::empty() },
+                move |loaded| if loaded { entry() } else { View::empty() },
             );
         }
     }
-    route_entry::<C>()
-}
-
-fn builder<C: Component + Default + 'static>() -> Build {
-    Rc::new(gated::<C>)
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = key;
+    entry()
 }
 
 enum Entry {
     Page {
         pattern: Pattern,
-        build: Build,
+        entry: RouteEntry,
         key: &'static str,
         preload: Option<PreloadFn>,
     },
     Layout {
         pattern: Pattern,
-        build: Build,
+        entry: RouteEntry,
         key: &'static str,
         children: Routes,
         preload: Option<PreloadFn>,
@@ -167,31 +164,54 @@ impl Routes {
         self
     }
 
-    /// A page at `pattern`, relative to the layout it's in
-    pub fn at<C: Component + Default + 'static>(mut self, pattern: &str) -> Routes {
+    #[inline(never)]
+    fn push_page(mut self, pattern: &str, key: &'static str, entry: RouteEntry) -> Routes {
         self.entries.push(Entry::Page {
             pattern: Pattern::parse(pattern),
-            build: builder::<C>(),
-            key: std::any::type_name::<C>(),
+            entry,
+            key,
             preload: None,
         });
         self
     }
 
-    /// A layout for the routes `inner` adds, under `pattern` (use `""` for none)
-    pub fn layout<C: Component + Default + 'static>(
+    #[inline(never)]
+    fn push_layout(
         mut self,
         pattern: &str,
-        inner: impl FnOnce(Routes) -> Routes,
+        key: &'static str,
+        entry: RouteEntry,
+        children: Routes,
     ) -> Routes {
         self.entries.push(Entry::Layout {
             pattern: Pattern::parse(pattern),
-            build: builder::<C>(),
-            key: std::any::type_name::<C>(),
-            children: inner(Routes::new()),
+            entry,
+            key,
+            children,
             preload: None,
         });
         self
+    }
+
+    /// A page at `pattern`, relative to the layout it's in
+    #[inline]
+    pub fn at<C: Component + Default + 'static>(self, pattern: &str) -> Routes {
+        self.push_page(pattern, std::any::type_name::<C>(), route_entry::<C>)
+    }
+
+    /// A layout for the routes `inner` adds, under `pattern` (use `""` for none)
+    #[inline]
+    pub fn layout<C: Component + Default + 'static>(
+        self,
+        pattern: &str,
+        inner: impl FnOnce(Routes) -> Routes,
+    ) -> Routes {
+        self.push_layout(
+            pattern,
+            std::any::type_name::<C>(),
+            route_entry::<C>,
+            inner(Routes::new()),
+        )
     }
 
     /// The data the route added last will read, as sources (`loader.into()`): `f` gets the address
@@ -222,7 +242,7 @@ impl Routes {
 
 pub(crate) struct Node {
     pattern: Pattern,
-    pub build: Build,
+    pub entry: RouteEntry,
     /// The component's `type_name`, which names its route module in a split build
     pub key: &'static str,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -248,12 +268,12 @@ impl Arena {
         let mut ids = Vec::new();
         for e in routes.entries {
             let node = match e {
-                Entry::Page { pattern, build, key, preload } => {
-                    Node { pattern, build, key, preload, children: None }
+                Entry::Page { pattern, entry, key, preload } => {
+                    Node { pattern, entry, key, preload, children: None }
                 }
-                Entry::Layout { pattern, build, key, children, preload } => {
+                Entry::Layout { pattern, entry, key, children, preload } => {
                     let kids = self.add_all(children);
-                    Node { pattern, build, key, preload, children: Some(kids) }
+                    Node { pattern, entry, key, preload, children: Some(kids) }
                 }
             };
             self.nodes.push(node);

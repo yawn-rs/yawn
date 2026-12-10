@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::rc::Rc;
+use yawn_reactivity::Scope;
 
 thread_local! {
     static CONTEXT: RefCell<HashMap<TypeId, Vec<(u64, Box<dyn Any>)>>> = RefCell::new(HashMap::new());
@@ -48,19 +49,24 @@ pub fn use_context<T: Clone + 'static>() -> Option<T> {
     })
 }
 
-/// Runs `future` in the browser and hands what it returns to `then`, inside the component, effect
-/// or event handler that called this
-pub fn spawn<T: 'static>(
-    future: impl Future<Output = T> + 'static,
-    then: impl FnOnce(T) + 'static,
-) {
+#[inline(never)]
+fn spawn_guard() -> (Rc<Cell<bool>>, Option<Scope>) {
     let alive = Rc::new(Cell::new(true));
     // an effect that runs again is the same owner, still alive, but the answer to its earlier run is stale
     if ambient::with(|rt| rt.has_owner() && !rt.in_handler()) {
         let alive = alive.clone();
         on_cleanup(move || alive.set(false));
     }
-    let owner = ambient::capture_owner();
+    (alive, ambient::capture_owner())
+}
+
+/// Runs `future` in the browser and hands what it returns to `then`, inside the component, effect
+/// or event handler that called this
+pub fn spawn<T: 'static>(
+    future: impl Future<Output = T> + 'static,
+    then: impl FnOnce(T) + 'static,
+) {
+    let (alive, owner) = spawn_guard();
     #[cfg(target_arch = "wasm32")]
     crate::dom::spawn_local(async move {
         let out = future.await;
@@ -91,14 +97,50 @@ where
 }
 
 #[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+pub(crate) enum CacheEntry {
+    Text(String),
+    #[cfg_attr(not(feature = "json"), allow(dead_code))]
+    Value(Rc<dyn Any>),
+}
+
+#[cfg(target_arch = "wasm32")]
+impl CacheEntry {
+    fn as_text(&self) -> Option<&str> {
+        match self {
+            CacheEntry::Text(s) => Some(s),
+            CacheEntry::Value(_) => None,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+enum LiveSig {
+    Text(Sig<Option<String>>),
+    Entry(Sig<Option<CacheEntry>>),
+}
+
+#[cfg(target_arch = "wasm32")]
+impl LiveSig {
+    fn is_alive(&self) -> bool {
+        match self {
+            LiveSig::Text(s) => s.is_alive(),
+            LiveSig::Entry(s) => s.is_alive(),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 type Waiter = (Vec<String>, Rc<RefCell<Option<Box<dyn FnOnce()>>>>);
 
 #[cfg(target_arch = "wasm32")]
-type Live = Vec<Sig<Option<String>>>;
+type Live = Vec<LiveSig>;
 
-/// How the browser gets a text that has no URL: it calls a server function
+/// How the browser gets a value that has no URL: it calls a server function
 #[cfg(target_arch = "wasm32")]
-pub(crate) type Fetcher = Rc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Option<String>>>>>;
+pub(crate) type Fetcher =
+    Rc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Option<CacheEntry>>>>>;
 
 #[cfg(target_arch = "wasm32")]
 #[cfg_attr(not(feature = "json"), allow(dead_code))]
@@ -108,7 +150,7 @@ pub(crate) fn register_fetcher(name: &str, fetcher: Fetcher) {
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static PRELOADED: RefCell<HashMap<String, (Option<Option<String>>, i64)>> = RefCell::new(HashMap::new());
+    static PRELOADED: RefCell<HashMap<String, (Option<Option<CacheEntry>>, i64)>> = RefCell::new(HashMap::new());
     static WAITERS: RefCell<Vec<Waiter>> = const { RefCell::new(Vec::new()) };
     static LIVE: RefCell<HashMap<String, Live>> = RefCell::new(HashMap::new());
     static URLS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
@@ -120,14 +162,15 @@ thread_local! {
 /// The text the page came with, the first time only: after that it lives in `PRELOADED`, where it
 /// ages and is invalidated like a download, so coming back to a page doesn't show the first copy
 #[cfg(target_arch = "wasm32")]
-fn boot_once(name: &str) -> Option<String> {
+fn boot_once(name: &str) -> Option<CacheEntry> {
     if BOOTED.with(|b| b.borrow().contains(name)) {
         return None;
     }
     let text = crate::web::boot(name)?;
     BOOTED.with(|b| b.borrow_mut().insert(name.to_string()));
-    remember(name, text.clone());
-    Some(text)
+    let entry = CacheEntry::Text(text);
+    remember(name, entry.clone());
+    Some(entry)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -185,7 +228,7 @@ pub fn invalidate() {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn fetch_text(url: String) -> Option<String> {
+async fn fetch_entry(url: String) -> Option<CacheEntry> {
     if let Some(name) = url.strip_prefix("fn:") {
         let fetcher = FETCHERS.with(|f| f.borrow().get(name).cloned());
         return match fetcher {
@@ -201,22 +244,24 @@ async fn fetch_text(url: String) -> Option<String> {
         timeout_ms: 30000,
     };
     match crate::dom::fetch_bytes(req).await {
-        Ok(res) if (200..300).contains(&res.status) => String::from_utf8(res.body).ok(),
+        Ok(res) if (200..300).contains(&res.status) => {
+            String::from_utf8(res.body).ok().map(CacheEntry::Text)
+        }
         _ => None,
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn remember(name: &str, text: String) {
+fn remember(name: &str, entry: CacheEntry) {
     let at = crate::browser::platform::now_millis();
-    PRELOADED.with(|p| p.borrow_mut().insert(name.to_string(), (Some(Some(text)), at)));
+    PRELOADED.with(|p| p.borrow_mut().insert(name.to_string(), (Some(Some(entry)), at)));
 }
 
 #[cfg(target_arch = "wasm32")]
-fn cached(name: &str) -> Option<(String, i64)> {
+fn cached(name: &str) -> Option<(CacheEntry, i64)> {
     let now = crate::browser::platform::now_millis();
     PRELOADED.with(|p| match p.borrow().get(name) {
-        Some((Some(Some(text)), at)) => Some((text.clone(), now - at)),
+        Some((Some(Some(entry)), at)) => Some((entry.clone(), now - at)),
         _ => None,
     })
 }
@@ -257,7 +302,7 @@ fn settle() {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn publish(name: &str, text: &str) {
+fn publish(name: &str, entry: &CacheEntry) {
     let sigs: Live = LIVE.with(|l| l.borrow().get(name).cloned().unwrap_or_default());
     if sigs.is_empty() {
         return;
@@ -265,8 +310,17 @@ fn publish(name: &str, text: &str) {
     ambient::run_if_mounted(|| {
         super::signals::batch(|| {
             for sig in sigs.iter().filter(|s| s.is_alive()) {
-                if sig.peek().as_deref() != Some(text) {
-                    sig.try_update(|v| *v = Some(text.to_string()));
+                match sig {
+                    LiveSig::Text(s) => {
+                        if let Some(text) = entry.as_text()
+                            && s.peek().as_deref() != Some(text)
+                        {
+                            s.try_update(|v| *v = Some(text.to_string()));
+                        }
+                    }
+                    LiveSig::Entry(s) => {
+                        s.try_update(|v| *v = Some(entry.clone()));
+                    }
                 }
             }
         });
@@ -285,11 +339,11 @@ fn refresh(name: &str, url: &str) {
     }
     let (name, url) = (name.to_string(), url.to_string());
     crate::dom::spawn_local(async move {
-        let text = fetch_text(url).await;
+        let entry = fetch_entry(url).await;
         REFRESHING.with(|r| r.borrow_mut().remove(&name));
-        if let Some(text) = text {
-            remember(&name, text.clone());
-            publish(&name, &text);
+        if let Some(entry) = entry {
+            remember(&name, entry.clone());
+            publish(&name, &entry);
         } else {
             PRELOADED.with(|p| p.borrow_mut().remove(&name));
         }
@@ -323,11 +377,11 @@ pub(crate) fn preload_url(name: &str, url: &str) {
     PRELOADED.with(|p| p.borrow_mut().insert(name.to_string(), (None, now)));
     let (name, url) = (name.to_string(), url.to_string());
     crate::dom::spawn_local(async move {
-        let text = fetch_text(url).await;
-        match text {
-            Some(text) => {
-                remember(&name, text.clone());
-                publish(&name, &text);
+        let entry = fetch_entry(url).await;
+        match entry {
+            Some(entry) => {
+                remember(&name, entry.clone());
+                publish(&name, &entry);
             }
             None => {
                 let at = crate::browser::platform::now_millis();
@@ -415,26 +469,57 @@ where
         let _ = server;
         let boot = boot_once(name);
         let kept = cached(name);
-        let booted = boot.or_else(|| kept.clone().map(|(text, _)| text));
+        let booted = boot
+            .or_else(|| kept.as_ref().map(|(e, _)| e.clone()))
+            .and_then(|e| e.as_text().map(str::to_string));
         let missing = booted.is_none();
         // never carried over a rebuild (see `carry`): resources of one kind share a place in the source
         let out = signal_always(booted);
         URLS.with(|u| u.borrow_mut().insert(name.to_string(), url.to_string()));
-        LIVE.with(|l| l.borrow_mut().entry(name.to_string()).or_default().push(out));
+        LIVE.with(|l| l.borrow_mut().entry(name.to_string()).or_default().push(LiveSig::Text(out)));
         if kept.as_ref().is_some_and(|(_, age)| !current(*age)) {
             refresh(name, url);
         }
         if missing && !is_loading(name) {
             let (url, name) = (url.to_string(), name.to_string());
-            spawn(fetch_text(url), move |text| {
-                if let Some(text) = text {
-                    remember(&name, text.clone());
-                    out.set(Some(text));
+            spawn(fetch_entry(url), move |entry| {
+                if let Some(entry) = entry {
+                    let text = entry.as_text().map(str::to_string);
+                    remember(&name, entry);
+                    if let Some(text) = text {
+                        out.set(Some(text));
+                    }
                 }
             });
         }
         out
     }
+}
+
+/// Like [`resource`], but preserves typed client-side values without re-encoding them through text
+#[cfg(target_arch = "wasm32")]
+#[cfg_attr(not(feature = "json"), allow(dead_code))]
+pub(crate) fn resource_entry(name: &str, url: &str) -> Sig<Option<CacheEntry>> {
+    let boot = boot_once(name);
+    let kept = cached(name);
+    let booted = boot.or_else(|| kept.as_ref().map(|(e, _)| e.clone()));
+    let missing = booted.is_none();
+    let out = signal_always(booted);
+    URLS.with(|u| u.borrow_mut().insert(name.to_string(), url.to_string()));
+    LIVE.with(|l| l.borrow_mut().entry(name.to_string()).or_default().push(LiveSig::Entry(out)));
+    if kept.as_ref().is_some_and(|(_, age)| !current(*age)) {
+        refresh(name, url);
+    }
+    if missing && !is_loading(name) {
+        let (url, name) = (url.to_string(), name.to_string());
+        spawn(fetch_entry(url), move |entry| {
+            if let Some(entry) = entry {
+                remember(&name, entry.clone());
+                out.set(Some(entry));
+            }
+        });
+    }
+    out
 }
 
 #[cfg(test)]

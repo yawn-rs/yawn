@@ -34,7 +34,7 @@ const PREFETCH_HOVER_MS: i32 = 40;
 
 impl State {
     #[cfg(target_arch = "wasm32")]
-    fn preload_for(&self, url: &str) -> Vec<String> {
+    fn plan_preload(&self, url: &str) -> (Target, Vec<(&'static str, Option<PreloadFn>)>) {
         let path_end = url.find(['?', '#']).unwrap_or(url.len());
         let (path, rest) = url.split_at(path_end);
         let stripped = match path.strip_prefix(&self.base) {
@@ -52,23 +52,114 @@ impl State {
             })),
             query: Query(signal(location.clone())),
         };
-        let mut names = Vec::new();
+        let mut needed = Vec::new();
         for (depth, id) in target.chain.iter().enumerate() {
             let unchanged = current.chain.get(depth) == Some(id) && current.params == target.params;
             if !unchanged {
-                yawn::dom::split_load(self.arena.nodes[*id].key, || {});
-            }
-            let Some(preload) = self.arena.nodes[*id].preload else {
-                continue;
-            };
-            if !unchanged {
-                for source in ui::untracked(|| preload(&aimed)) {
-                    source.preload();
-                    names.push(source.name().to_string());
-                }
+                let node = &self.arena.nodes[*id];
+                needed.push((node.key, node.preload));
             }
         }
-        names
+        (aimed, needed)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn preload_for(&self, url: &str) {
+        let (aimed, needed) = self.plan_preload(url);
+        let aimed = Rc::new(aimed);
+        for (key, preload) in needed {
+            if yawn::dom::split_ready(key) {
+                if let Some(preload) = preload {
+                    for source in ui::untracked(|| preload(&aimed)) {
+                        source.preload();
+                    }
+                }
+            } else {
+                let aimed = aimed.clone();
+                yawn::dom::split_load(key, move || {
+                    if let Some(preload) = preload {
+                        ui::run(|| {
+                            for source in ui::untracked(|| preload(&aimed)) {
+                                source.preload();
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn push_with_preload(self: &Rc<Self>, url: &str, ticket: u64) {
+        let (aimed, needed) = self.plan_preload(url);
+        let aimed = Rc::new(aimed);
+        let names = Rc::new(RefCell::new(Vec::<String>::new()));
+        let mut pending_chunks: Vec<(&'static str, Option<PreloadFn>)> = Vec::new();
+        for (key, preload) in needed {
+            if yawn::dom::split_ready(key) {
+                if let Some(preload) = preload {
+                    let mut out = names.borrow_mut();
+                    for source in ui::untracked(|| preload(&aimed)) {
+                        source.preload();
+                        out.push(source.name().to_string());
+                    }
+                }
+            } else {
+                pending_chunks.push((key, preload));
+            }
+        }
+        let finish = {
+            let (st, url, names) = (self.clone(), url.to_string(), names.clone());
+            move || {
+                if st.nav.get() != ticket {
+                    return;
+                }
+                let list = names.borrow().clone();
+                if yawn::data::loading(&list) {
+                    let (h, url, moved) = (st.history.clone(), url.clone(), st.clone());
+                    st.pending.set(true);
+                    yawn::data::when_loaded(&list, PRELOAD_WAIT_MS, move || {
+                        if moved.nav.get() == ticket {
+                            moved.pending.set(false);
+                            moved.go(move || h.push(&url));
+                        }
+                    });
+                } else {
+                    st.pending.set(false);
+                    let (h, url) = (st.history.clone(), url);
+                    st.go(move || h.push(&url));
+                }
+            }
+        };
+        if pending_chunks.is_empty() {
+            finish();
+            return;
+        }
+        self.pending.set(true);
+        let remaining = Rc::new(Cell::new(pending_chunks.len()));
+        let finish = Rc::new(RefCell::new(Some(finish)));
+        for (key, preload) in pending_chunks {
+            let (aimed, names, remaining, finish) =
+                (aimed.clone(), names.clone(), remaining.clone(), finish.clone());
+            yawn::dom::split_load(key, move || {
+                ui::run(|| {
+                    if let Some(preload) = preload {
+                        let mut out = names.borrow_mut();
+                        for source in ui::untracked(|| preload(&aimed)) {
+                            source.preload();
+                            out.push(source.name().to_string());
+                        }
+                    }
+                    let left = remaining.get() - 1;
+                    remaining.set(left);
+                    if left == 0
+                        && let Some(done) = finish.borrow_mut().take()
+                    {
+                        done();
+                    }
+                });
+            });
+        }
     }
 
     fn go(&self, f: impl FnOnce() + 'static) {
@@ -200,10 +291,11 @@ fn outlet(depth: usize) -> View {
         move |id| match id {
             None => View::empty(),
             Some(id) => {
-                let build = st.arena.nodes[id].build.clone();
+                let node = &st.arena.nodes[id];
+                let (key, entry) = (node.key, node.entry);
                 yawn::context::provide(Depth(depth + 1));
                 let before = DEPTH.replace(depth + 1);
-                let view = build();
+                let view = crate::routes::gated(key, entry);
                 DEPTH.set(before);
                 view
             }
@@ -281,21 +373,14 @@ impl Navigator {
         st.pending.set(false);
         #[cfg(target_arch = "wasm32")]
         {
-            let names = st.preload_for(url);
-            if yawn::data::loading(&names) {
-                let (h, url, moved) = (st.history.clone(), url.to_string(), st.clone());
-                st.pending.set(true);
-                yawn::data::when_loaded(&names, PRELOAD_WAIT_MS, move || {
-                    if moved.nav.get() == ticket {
-                        moved.pending.set(false);
-                        moved.go(move || h.push(&url));
-                    }
-                });
-                return;
-            }
+            st.push_with_preload(url, ticket);
+            return;
         }
-        let (h, url) = (st.history.clone(), url.to_string());
-        st.go(move || h.push(&url));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (h, url) = (st.history.clone(), url.to_string());
+            st.go(move || h.push(&url));
+        }
     }
 
     /// Starts downloading what the page at `url` will read, without going there: for a link that is

@@ -116,45 +116,64 @@ impl RawEvent {
     }
 }
 
-/// Calls `handler` for every `kind` event on the document or window, in the capture phase if
-/// `capture`, until the component that called this is disposed
-#[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
-pub fn listen_global(
+#[cfg(target_arch = "wasm32")]
+trait RawHandler {
+    fn call(&mut self, ev: &RawEvent);
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<F: FnMut(&RawEvent)> RawHandler for F {
+    fn call(&mut self, ev: &RawEvent) {
+        self(ev);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn listen_global_dyn(
     target: Target,
     kind: &'static str,
     capture: bool,
-    mut handler: impl FnMut(&RawEvent) + 'static,
+    mut handler: Box<dyn RawHandler>,
 ) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use crate::ui::signals::{batch, on_cleanup};
-        use wasm_bindgen::closure::Closure;
+    use crate::ui::signals::{batch, on_cleanup};
+    use wasm_bindgen::closure::Closure;
+    let (document, window) = (crate::dom::document(), crate::dom::window());
+    let node = match target {
+        Target::Document => document.as_ref().map(|d| d.target()),
+        Target::Window => window.as_ref().map(|w| w.target()),
+    };
+    let Some(node) = node else { return };
+    let owner = crate::ui::ambient::capture_owner();
+    let listener = Closure::<dyn FnMut(crate::dom::Event)>::new(move |event: crate::dom::Event| {
+        let raw = RawEvent { event };
+        // the listener runs outside the runtime
+        crate::ui::ambient::run_in_owner(owner, || batch(|| handler.call(&raw)));
+    });
+    let _ = node.add_event_listener_capture(kind, &listener, capture);
+    on_cleanup(move || {
         let (document, window) = (crate::dom::document(), crate::dom::window());
         let node = match target {
             Target::Document => document.as_ref().map(|d| d.target()),
             Target::Window => window.as_ref().map(|w| w.target()),
         };
-        let Some(node) = node else { return };
-        let owner = crate::ui::ambient::capture_owner();
-        let listener =
-            Closure::<dyn FnMut(crate::dom::Event)>::new(move |event: crate::dom::Event| {
-                let raw = RawEvent { event };
-                // the listener runs outside the runtime
-                crate::ui::ambient::run_in_owner(owner, || batch(|| handler(&raw)));
-            });
-        let _ = node.add_event_listener_capture(kind, &listener, capture);
-        on_cleanup(move || {
-            let (document, window) = (crate::dom::document(), crate::dom::window());
-            let node = match target {
-                Target::Document => document.as_ref().map(|d| d.target()),
-                Target::Window => window.as_ref().map(|w| w.target()),
-            };
-            if let Some(node) = node {
-                let _ = node.remove_event_listener_capture(kind, &listener, capture);
-            }
-            crate::task::defer_drop(listener);
-        });
-    }
+        if let Some(node) = node {
+            let _ = node.remove_event_listener_capture(kind, &listener, capture);
+        }
+        crate::task::defer_drop(listener);
+    });
+}
+
+/// Calls `handler` for every `kind` event on the document or window, in the capture phase if
+/// `capture`, until the component that called this is disposed
+pub fn listen_global(
+    target: Target,
+    kind: &'static str,
+    capture: bool,
+    handler: impl FnMut(&RawEvent) + 'static,
+) {
+    #[cfg(target_arch = "wasm32")]
+    listen_global_dyn(target, kind, capture, Box::new(handler));
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (target, kind, capture, handler);
 }

@@ -28,13 +28,51 @@ const RUNNING: u8 = 64;
 const VIS: u8 = 128;
 
 pub(crate) type Slot = Option<Box<dyn Any>>;
-pub(crate) type Compute = Box<dyn FnMut(&mut Runtime, &mut Slot) -> bool>;
 
-pub(crate) type EqBox<T> = Box<dyn Fn(&T, &T) -> bool>;
+/// Single-method trait instead of `FnMut` so boxed closures do not emit dead `FnOnce::call_once`
+/// vtable shims in wasm.
+pub(crate) trait ComputeFn {
+    fn compute(&mut self, rt: &mut Runtime, slot: &mut Slot) -> bool;
+}
+
+impl<F: FnMut(&mut Runtime, &mut Slot) -> bool> ComputeFn for F {
+    fn compute(&mut self, rt: &mut Runtime, slot: &mut Slot) -> bool {
+        self(rt, slot)
+    }
+}
+
+pub(crate) type Compute = Box<dyn ComputeFn>;
+
+pub(crate) trait EqFn<T> {
+    fn eq(&self, a: &T, b: &T) -> bool;
+}
+
+impl<T, F: Fn(&T, &T) -> bool> EqFn<T> for F {
+    fn eq(&self, a: &T, b: &T) -> bool {
+        self(a, b)
+    }
+}
+
+pub(crate) type EqBox<T> = Box<dyn EqFn<T>>;
+
+pub(crate) enum EqCheck<T> {
+    Fn(fn(&T, &T) -> bool),
+    Box(EqBox<T>),
+}
+
+impl<T> EqCheck<T> {
+    #[inline]
+    fn eq(&self, a: &T, b: &T) -> bool {
+        match self {
+            EqCheck::Fn(f) => f(a, b),
+            EqCheck::Box(f) => f.eq(a, b),
+        }
+    }
+}
 
 pub(crate) struct SigCell<T> {
     pub value: T,
-    pub eq: EqBox<T>,
+    pub eq: EqCheck<T>,
 }
 
 /// The value of a signal while a closure works on it outside the runtime
@@ -351,6 +389,10 @@ pub struct Runtime {
     pk_slots: Vec<u32>,
 }
 
+/// Opaque saved tracking state for [`Runtime::enter_untracked`] / [`Runtime::exit_untracked`]
+#[doc(hidden)]
+pub struct SavedTracking(Option<Vec<(u32, u32)>>);
+
 impl Runtime {
     pub fn new() -> Self {
         Runtime {
@@ -476,13 +518,13 @@ impl Runtime {
         self.aux[i].get_or_insert_with(Default::default)
     }
 
-    pub(crate) fn create_signal<T: 'static>(&mut self, value: T, eq: EqBox<T>) -> NodeId {
+    pub(crate) fn create_signal<T: 'static>(&mut self, value: T, eq: EqCheck<T>) -> NodeId {
         let cell: Box<dyn Any> = Box::new(SigCell { value, eq });
         let idx = self.alloc(0, Some(cell), None);
         self.id_of(idx)
     }
 
-    pub(crate) fn create_signal_unowned<T: 'static>(&mut self, value: T, eq: EqBox<T>) -> NodeId {
+    pub(crate) fn create_signal_unowned<T: 'static>(&mut self, value: T, eq: EqCheck<T>) -> NodeId {
         let saved = self.owner_now.take();
         let id = self.create_signal(value, eq);
         self.owner_now = saved;
@@ -543,21 +585,28 @@ impl Runtime {
         self.owner_now.filter(|o| *o != NIL).map(|o| self.id_of(o as usize))
     }
 
-    pub(crate) fn run_in_owner<R>(
-        &mut self,
-        owner: NodeId,
-        f: impl FnOnce(&mut Runtime) -> R,
-    ) -> Option<R> {
+    pub(crate) fn enter_owner_id(&mut self, owner: NodeId) -> Option<(Option<u32>, bool)> {
         // an owner of an application that was replaced since (a timer or an answer outliving a reload) is as gone as a disposed one
         if owner.rt != self.id {
             return None;
         }
         let o = self.resolve(owner)?;
-        let saved =
-            (self.owner_now.replace(o as u32), std::mem::replace(&mut self.in_handler, true));
-        let out = f(self);
+        Some((self.owner_now.replace(o as u32), std::mem::replace(&mut self.in_handler, true)))
+    }
+
+    pub(crate) fn exit_owner_id(&mut self, saved: (Option<u32>, bool)) {
         self.owner_now = saved.0;
         self.in_handler = saved.1;
+    }
+
+    pub(crate) fn run_in_owner<R>(
+        &mut self,
+        owner: NodeId,
+        f: impl FnOnce(&mut Runtime) -> R,
+    ) -> Option<R> {
+        let saved = self.enter_owner_id(owner)?;
+        let out = f(self);
+        self.exit_owner_id(saved);
         Some(out)
     }
 
@@ -706,7 +755,7 @@ impl Runtime {
             .expect("signal has a value")
             .downcast_mut::<SigCell<T>>()
             .expect("handle type matches stored value");
-        if (cell.eq)(&cell.value, &new) {
+        if cell.eq.eq(&cell.value, &new) {
             return Some(());
         }
         cell.value = new;
@@ -817,6 +866,26 @@ impl Runtime {
         self.propagating = was;
     }
 
+    pub(crate) fn enter_batch_impl(&mut self) {
+        self.check_usable();
+        self.batch_depth += 1;
+    }
+
+    pub(crate) fn exit_batch_impl(&mut self, flush: bool) {
+        self.batch_depth -= 1;
+        if flush {
+            self.maybe_flush();
+        }
+    }
+
+    pub(crate) fn enter_untracked_impl(&mut self) -> SavedTracking {
+        SavedTracking(self.tracking.take())
+    }
+
+    pub(crate) fn exit_untracked_impl(&mut self, prev: SavedTracking) {
+        self.tracking = prev.0;
+    }
+
     pub(crate) fn batch_impl<R>(&mut self, f: impl FnOnce(&mut Runtime) -> R) -> R {
         self.check_usable();
         self.batch_depth += 1;
@@ -899,7 +968,7 @@ impl Runtime {
         let prev_track = self.tracking.replace(frame);
         let prev_owner = self.owner_now.replace(idx as u32);
         let prev_memo = std::mem::replace(&mut self.in_memo, is_memo);
-        let result = catch_unwind(AssertUnwindSafe(|| f(self, &mut value)));
+        let result = catch_unwind(AssertUnwindSafe(|| f.compute(self, &mut value)));
         let mut frame = std::mem::replace(&mut self.tracking, prev_track).expect("frame set above");
         self.owner_now = prev_owner;
         self.in_memo = prev_memo;
@@ -1085,7 +1154,7 @@ impl Runtime {
         let mut slots = std::mem::take(&mut self.pk_slots);
         slots.clear();
         slots.extend(b.iter().chain(f.iter()).map(|&x| self.rank[x as usize]));
-        slots.sort_unstable();
+        sort_ids(&mut slots, &|x| u64::from(x));
         for &x in b.iter().chain(f.iter()) {
             self.flags[x as usize] &= !VIS;
             if self.flags[x as usize] & (QUEUED | MEMO) == (QUEUED | MEMO) {
@@ -1326,8 +1395,12 @@ impl Default for Runtime {
 }
 
 fn sort_ids(ids: &mut [u32], key: &dyn Fn(u32) -> u64) {
-    if ids.len() <= 20 {
-        for i in 1..ids.len() {
+    let n = ids.len();
+    if n <= 1 {
+        return;
+    }
+    if n <= 20 {
+        for i in 1..n {
             let (x, kx) = (ids[i], key(ids[i]));
             let mut j = i;
             while j > 0 && key(ids[j - 1]) > kx {
@@ -1336,7 +1409,51 @@ fn sort_ids(ids: &mut [u32], key: &dyn Fn(u32) -> u64) {
             }
             ids[j] = x;
         }
-    } else {
-        ids.sort_unstable_by_key(|&x| key(x));
+        return;
+    }
+    let mut prev = key(ids[0]);
+    let mut sorted = true;
+    for &x in &ids[1..] {
+        let k = key(x);
+        if k < prev {
+            sorted = false;
+            break;
+        }
+        prev = k;
+    }
+    if sorted {
+        return;
+    }
+    // Compact O(n log n) heapsort avoids pulling std's large driftsort (~12 KB in wasm).
+    fn sift(ids: &mut [u32], mut root: usize, end: usize, key: &dyn Fn(u32) -> u64) {
+        let val = ids[root];
+        let kv = key(val);
+        loop {
+            let mut child = root * 2 + 1;
+            if child >= end {
+                break;
+            }
+            let mut kc = key(ids[child]);
+            if child + 1 < end {
+                let kr = key(ids[child + 1]);
+                if kr > kc {
+                    child += 1;
+                    kc = kr;
+                }
+            }
+            if kv >= kc {
+                break;
+            }
+            ids[root] = ids[child];
+            root = child;
+        }
+        ids[root] = val;
+    }
+    for i in (0..n / 2).rev() {
+        sift(ids, i, n, key);
+    }
+    for end in (1..n).rev() {
+        ids.swap(0, end);
+        sift(ids, 0, end, key);
     }
 }

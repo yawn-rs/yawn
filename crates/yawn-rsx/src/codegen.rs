@@ -428,7 +428,8 @@ impl Gen<'_> {
                 }
                 sig ^= b':' as u64;
                 sig = sig.wrapping_mul(0x100000001b3);
-                for b in self.src[p.ty.start..p.ty.end].bytes().filter(|b| !b.is_ascii_whitespace()) {
+                for b in self.src[p.ty.start..p.ty.end].bytes().filter(|b| !b.is_ascii_whitespace())
+                {
                     sig ^= b as u64;
                     sig = sig.wrapping_mul(0x100000001b3);
                 }
