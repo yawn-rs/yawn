@@ -44,7 +44,7 @@ webpki-roots = { version = "1", optional = true }
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "query"] }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "signal", "macros"] }
 tokio-stream = { version = "0.1", optional = true, features = ["sync", "time"] }
-sha2 = { version = "0.10", optional = true }
+sha2 = { version = "0.11", optional = true }
 tower-http = { version = "0.6", optional = true, features = ["fs", "set-header", "compression-gzip", "compression-br"] }
 
 [target.'cfg(unix)'.dependencies]
