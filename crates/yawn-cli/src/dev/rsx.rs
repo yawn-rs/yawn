@@ -7,6 +7,11 @@ pub fn compile(root: &Path) -> Result<Report, Vec<FileDiagnostic>> {
     project::compile_project(root)
 }
 
+/// Fast incremental mirror refresh when only existing mirrored `.rs` files changed
+pub fn refresh_plain(root: &Path, files: &[PathBuf]) -> Option<usize> {
+    yawn_rsx::mirror::refresh_plain(root, files)
+}
+
 /// [`compile`] for a release build: the project stays one crate, which comes out a little smaller
 /// than the split one
 pub fn compile_whole(root: &Path) -> Result<Report, Vec<FileDiagnostic>> {

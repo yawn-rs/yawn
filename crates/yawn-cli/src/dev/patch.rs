@@ -66,6 +66,12 @@ fn module_of(lib_rs: &str, file: &Path) -> Option<Vec<String>> {
 
 /// The rustc command for a library of replaced bodies: the crate's own, as cargo ran it, with the
 /// crate itself as an extern crate named `host`
+#[derive(Clone, Copy)]
+struct Mode<'a> {
+    wasm: bool,
+    overlay: Option<&'a super::overlay::Overlay>,
+}
+
 fn argv(
     rec: &Recorded,
     source: &Path,
@@ -73,8 +79,9 @@ fn argv(
     incr: &Path,
     krate: &str,
     name: &str,
-    wasm: bool,
+    mode: Mode,
 ) -> Option<Vec<String>> {
+    let Mode { wasm, overlay } = mode;
     let mut extra = None;
     let mut crate_name = None;
     let mut dir = None;
@@ -99,7 +106,14 @@ fn argv(
     if crate_name != krate {
         return None;
     }
-    let rmeta = Path::new(&dir).join(format!("lib{crate_name}{extra}.rmeta"));
+    let ov_sigs = overlay.map(|o| o.sigs()).unwrap_or_default();
+    let rmeta = if let Some(ov) = overlay
+        && ov_sigs.contains(&crate_name)
+    {
+        ov.dir().join(format!("lib{crate_name}{extra}ov.rmeta"))
+    } else {
+        Path::new(&dir).join(format!("lib{crate_name}{extra}.rmeta"))
+    };
     if !rmeta.is_file() {
         return None;
     }
@@ -119,6 +133,23 @@ fn argv(
         if skip2 {
             i += 2;
             continue;
+        }
+        if a == "--extern"
+            && let Some(ov) = overlay
+            && let Some((dep, path)) = next.split_once('=')
+            && ov_sigs.contains(dep)
+        {
+            let stem = Path::new(path)
+                .file_stem()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let file = ov.dir().join(format!("{stem}ov.rmeta"));
+            if file.is_file() {
+                v.push("--extern".into());
+                v.push(format!("{dep}={}", file.display()));
+                i += 2;
+                continue;
+            }
         }
         if a.starts_with("--emit=")
             || a.starts_with("-Cincremental=")
@@ -146,6 +177,9 @@ fn argv(
         "-C".into(),
         format!("incremental={}", incr.display()),
     ]);
+    if let Some(ov) = overlay {
+        v.extend(["-L".into(), format!("dependency={}", ov.dir().display())]);
+    }
     if wasm {
         v.extend(["-C".into(), "relocation-model=pic".into()]);
     }
@@ -224,7 +258,19 @@ pub fn native_patch(
     kill: &KillGroup,
     on: &mut dyn FnMut(&Parsed),
 ) -> Result<PathBuf, SideError> {
-    patch_rlib(root, dev_dir, leaf, rec, kill, on, false)
+    patch_rlib(root, dev_dir, leaf, rec, kill, on, Mode { wasm: false, overlay: None })
+}
+
+pub fn native_patch_with_overlay(
+    root: &Path,
+    dev_dir: &Path,
+    leaf: &Leaf,
+    rec: &Recorded,
+    overlay: &super::overlay::Overlay,
+    kill: &KillGroup,
+    on: &mut dyn FnMut(&Parsed),
+) -> Result<PathBuf, SideError> {
+    patch_rlib(root, dev_dir, leaf, rec, kill, on, Mode { wasm: false, overlay: Some(overlay) })
 }
 
 /// The same for the browser's build of the crate
@@ -236,7 +282,19 @@ pub fn wasm_patch(
     kill: &KillGroup,
     on: &mut dyn FnMut(&Parsed),
 ) -> Result<PathBuf, SideError> {
-    patch_rlib(root, dev_dir, leaf, rec, kill, on, true)
+    patch_rlib(root, dev_dir, leaf, rec, kill, on, Mode { wasm: true, overlay: None })
+}
+
+pub fn wasm_patch_with_overlay(
+    root: &Path,
+    dev_dir: &Path,
+    leaf: &Leaf,
+    rec: &Recorded,
+    overlay: &super::overlay::Overlay,
+    kill: &KillGroup,
+    on: &mut dyn FnMut(&Parsed),
+) -> Result<PathBuf, SideError> {
+    patch_rlib(root, dev_dir, leaf, rec, kill, on, Mode { wasm: true, overlay: Some(overlay) })
 }
 
 fn patch_rlib(
@@ -246,8 +304,9 @@ fn patch_rlib(
     rec: &Recorded,
     kill: &KillGroup,
     on: &mut dyn FnMut(&Parsed),
-    wasm: bool,
+    mode: Mode,
 ) -> Result<PathBuf, SideError> {
+    let wasm = mode.wasm;
     if leaf.lib.is_some() || leaf.files.is_empty() {
         return Err(fallback("not a file of the split"));
     }
@@ -277,7 +336,7 @@ fn patch_rlib(
         .join(&leaf.dir)
         .join(&tag);
     std::fs::create_dir_all(&incr).map_err(|e| fallback(e.to_string()))?;
-    let argv = argv(rec, &source_path, &work.join("out"), &incr, &krate, &name, wasm)
+    let argv = argv(rec, &source_path, &work.join("out"), &incr, &krate, &name, mode)
         .ok_or_else(|| fallback("no metadata of the crate to build against"))?;
     std::fs::create_dir_all(work.join("out")).map_err(|e| fallback(e.to_string()))?;
     let t = std::time::Instant::now();
