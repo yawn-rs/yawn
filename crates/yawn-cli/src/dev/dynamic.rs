@@ -114,9 +114,21 @@ pub struct Dynamic {
     items: Items,
     /// What the browser's build of each generated file is made of, as of the last build
     views: BTreeMap<PathBuf, u64>,
+    scan_cache: std::collections::HashMap<
+        PathBuf,
+        (
+            (std::time::SystemTime, u64),
+            (u64, u64),
+            BTreeMap<String, String>,
+            Vec<String>,
+            Option<Option<u64>>,
+        ),
+    >,
     pub overlay: Arc<Overlay>,
     pub native_overlay: Arc<Overlay>,
     side_exports: BTreeSet<String>,
+    /// Export lists were loaded from the previous dev session rather than reset to empty
+    pub exports_reused: bool,
 }
 
 type Sigs = BTreeMap<PathBuf, BTreeMap<String, String>>;
@@ -183,16 +195,24 @@ fn side_argv_emit(rec: &Recorded, work: &Path, incr: &Path, emit: &str) -> Vec<S
 }
 
 /// Compiles the crates once in the background, as side modules would be, so that the first edit
-/// of each finds its incremental state warm. Nothing it builds is used
-pub fn warm(dev_dir: PathBuf, jobs: Vec<(Leaf, Recorded, bool)>) {
-    let kill = std::sync::Arc::new(KillGroup::default());
+/// of each finds its incremental state warm. Nothing it builds is used. Skips crates whose
+/// incremental cache is already populated, and stops immediately when `kill` is triggered (e.g.
+/// on a user save or shutdown) so warming never blocks or steals CPU from a real edit.
+pub fn warm(dev_dir: PathBuf, jobs: Vec<(Leaf, Recorded, bool)>, kill: std::sync::Arc<KillGroup>) {
+    let dir_warm = |p: &Path| std::fs::read_dir(p).ok().is_some_and(|mut rd| rd.next().is_some());
     for native in [false, true] {
         let jobs: Vec<(Leaf, Recorded)> =
             jobs.iter().filter(|j| j.2 == native).map(|j| (j.0.clone(), j.1.clone())).collect();
         let (kill, dev_dir) = (kill.clone(), dev_dir.clone());
         std::thread::spawn(move || {
             for (leaf, rec) in jobs {
+                if kill.cut() {
+                    break;
+                }
                 if native {
+                    if dir_warm(&dev_dir.join("native-incr").join(&leaf.dir)) {
+                        continue;
+                    }
                     let _ = Dynamic::native_rustc(
                         &dev_dir,
                         "native-tmp",
@@ -203,9 +223,15 @@ pub fn warm(dev_dir: PathBuf, jobs: Vec<(Leaf, Recorded, bool)>) {
                     );
                     continue;
                 }
-                let _turn = SIDE.lock().unwrap_or_else(|e| e.into_inner());
-                let work = dev_dir.join("dyn-tmp").join(&leaf.dir);
                 let incr = dev_dir.join("dyn-incr").join(&leaf.dir);
+                if dir_warm(&incr) {
+                    continue;
+                }
+                let _turn = SIDE.lock().unwrap_or_else(|e| e.into_inner());
+                if kill.cut() {
+                    break;
+                }
+                let work = dev_dir.join("dyn-tmp").join(&leaf.dir);
                 let _ = std::fs::remove_dir_all(&work);
                 if std::fs::create_dir_all(&work).is_err() {
                     continue;
@@ -577,9 +603,11 @@ impl Dynamic {
             sigs: Sigs::new(),
             items: Items::new(),
             views: BTreeMap::new(),
+            scan_cache: Default::default(),
             overlay: Overlay::new(dev_dir.join("overlay-wasm")),
             native_overlay: Overlay::new(dev_dir.join("overlay-native")),
             side_exports: BTreeSet::new(),
+            exports_reused: false,
         };
         d.overlay.clear();
         d.native_overlay.clear();
@@ -589,7 +617,9 @@ impl Dynamic {
             .filter(|t| t.lines().next() == Some(stamp.as_str()))
             .map(|t| t.lines().skip(1).filter(|l| !l.is_empty()).map(str::to_string).collect())
             .unwrap_or_default();
-        d.reset_exports();
+        if !d.load_exports() {
+            d.reset_exports();
+        }
         d
     }
 
@@ -607,28 +637,105 @@ impl Dynamic {
         format!("# {:016x}", std::hash::Hasher::finish(&h))
     }
 
-    fn scan(&self) -> (Snapshot, Sigs, Items) {
+    fn scan(&mut self) -> (Snapshot, Sigs, Items) {
+        let (snapshot, sigs, items, _) = self.scan_inner(false);
+        (snapshot, sigs, items)
+    }
+
+    fn scan_inner(&mut self, with_views: bool) -> (Snapshot, Sigs, Items, BTreeMap<PathBuf, u64>) {
         let mut files = Vec::new();
         walk(&self.root.join(yawn_rsx::project::OUT_DIR), &mut files);
         for lib in &self.libs {
             walk(&lib.join(yawn_rsx::project::OUT_DIR), &mut files);
         }
+        if files.is_empty() {
+            self.scan_cache.clear();
+            return (Snapshot::new(), Sigs::new(), Items::new(), BTreeMap::new());
+        }
         let mut snapshot = Snapshot::new();
         let mut sigs = Sigs::new();
         let mut items = Items::new();
+        let mut views = BTreeMap::new();
+        let mut next_cache = std::collections::HashMap::with_capacity(files.len());
+        let mut to_parse: Vec<(PathBuf, (std::time::SystemTime, u64))> = Vec::new();
+
         for p in files {
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            snapshot.insert(p.clone(), hashes(&text));
-            let found = yawn_rsx::hotfn::sigs(&text);
-            if !found.is_empty() {
-                sigs.insert(p.clone(), found);
-            }
-            let list = yawn_rsx::hotfn::items(&text);
-            if !list.is_empty() {
-                items.insert(p, list);
+            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            let Ok(mtime) = meta.modified() else { continue };
+            let stamp = (mtime, meta.len());
+            if let Some(entry) = self.scan_cache.remove(&p)
+                && entry.0 == stamp
+                && (!with_views || entry.4.is_some())
+            {
+                let (_, h, found, list, view_opt) = entry;
+                snapshot.insert(p.clone(), h);
+                if !found.is_empty() {
+                    sigs.insert(p.clone(), found.clone());
+                }
+                if !list.is_empty() {
+                    items.insert(p.clone(), list.clone());
+                }
+                if let Some(Some(v)) = view_opt {
+                    views.insert(p.clone(), v);
+                }
+                next_cache.insert(p, (stamp, h, found, list, view_opt));
+            } else {
+                to_parse.push((p, stamp));
             }
         }
-        (snapshot, sigs, items)
+
+        if !to_parse.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(to_parse.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let out: std::sync::Mutex<
+                Vec<(
+                    PathBuf,
+                    (std::time::SystemTime, u64),
+                    (u64, u64),
+                    BTreeMap<String, String>,
+                    Vec<String>,
+                    Option<Option<u64>>,
+                )>,
+            > = std::sync::Mutex::new(Vec::with_capacity(to_parse.len()));
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((p, stamp)) = to_parse.get(i) else { break };
+                            let Ok(text) = std::fs::read_to_string(p) else { continue };
+                            let h = hashes(&text);
+                            let found = yawn_rsx::hotfn::sigs(&text);
+                            let list = yawn_rsx::hotfn::items(&text);
+                            let view_opt = with_views.then(|| yawn_rsx::hotfn::wasm_view(&text));
+                            local.push((p.clone(), *stamp, h, found, list, view_opt));
+                        }
+                        out.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+                    });
+                }
+            });
+            for (p, stamp, h, found, list, view_opt) in
+                out.into_inner().unwrap_or_else(|e| e.into_inner())
+            {
+                snapshot.insert(p.clone(), h);
+                if !found.is_empty() {
+                    sigs.insert(p.clone(), found.clone());
+                }
+                if !list.is_empty() {
+                    items.insert(p.clone(), list.clone());
+                }
+                if let Some(Some(v)) = view_opt {
+                    views.insert(p.clone(), v);
+                }
+                next_cache.insert(p, (stamp, h, found, list, view_opt));
+            }
+        }
+        self.scan_cache = next_cache;
+        (snapshot, sigs, items, views)
     }
 
     /// The route files that live in a crate of their own, with that crate
@@ -638,8 +745,74 @@ impl Dynamic {
         let _ = std::fs::create_dir_all(&self.dev_dir);
         let _ = std::fs::write(self.dynamic_list(), "{\n__yawn_dynamic;\n};\n");
         let _ = std::fs::write(self.rsp(), "--export-table\n--growable-table\n");
+        let _ = std::fs::remove_file(self.dev_dir.join("exports.stamp"));
+        let _ = std::fs::remove_file(self.dev_dir.join("blocked.txt"));
         self.exports.clear();
         self.server_exports.clear();
+        self.blocked.clear();
+        self.exports_reused = false;
+    }
+
+    fn exports_stamp(&self) -> String {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&self.learned_stamp(), &mut h);
+        std::hash::Hash::hash(
+            &std::fs::read(self.root.join(yawn_rsx::manifest::MANIFEST)).unwrap_or_default(),
+            &mut h,
+        );
+        format!("# {:016x}", std::hash::Hasher::finish(&h))
+    }
+
+    fn load_exports(&mut self) -> bool {
+        let stamp = self.exports_stamp();
+        let ok = std::fs::read_to_string(self.dev_dir.join("exports.stamp"))
+            .ok()
+            .is_some_and(|s| s.trim() == stamp);
+        if !ok {
+            return false;
+        }
+        let (Ok(rsp), Ok(dyn_list)) =
+            (std::fs::read_to_string(self.rsp()), std::fs::read_to_string(self.dynamic_list()))
+        else {
+            return false;
+        };
+        let mut exports = BTreeSet::new();
+        for line in rsp.lines() {
+            if let Some(name) =
+                line.strip_prefix("--export=").or_else(|| line.strip_prefix("--export-if-defined="))
+                && !name.is_empty()
+            {
+                exports.insert(name.to_string());
+            }
+        }
+        let mut server_exports = BTreeSet::new();
+        for line in dyn_list.lines() {
+            if let Some(name) = line.trim().strip_suffix(';')
+                && !name.is_empty()
+                && name != "__yawn_dynamic"
+                && !name.contains('}')
+            {
+                server_exports.insert(name.to_string());
+            }
+        }
+        if exports.is_empty() || server_exports.is_empty() {
+            return false;
+        }
+        self.exports = exports;
+        self.server_exports = server_exports;
+        self.blocked = std::fs::read_to_string(self.dev_dir.join("blocked.txt"))
+            .ok()
+            .map(|t| t.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default();
+        self.exports_reused = true;
+        true
+    }
+
+    fn save_exports_stamp(&self) {
+        let _ = std::fs::create_dir_all(&self.dev_dir);
+        let _ = std::fs::write(self.dev_dir.join("exports.stamp"), self.exports_stamp());
+        let blocked: Vec<&str> = self.blocked.iter().map(String::as_str).collect();
+        let _ = std::fs::write(self.dev_dir.join("blocked.txt"), blocked.join("\n"));
     }
 
     /// Every crate of the split project: the file or folder each one holds a module of, and the crate
@@ -745,14 +918,8 @@ impl Dynamic {
 
     /// Records the generated code the app was just built from
     pub fn remember(&mut self) {
-        let (snapshot, sigs, items) = self.scan();
-        self.views = snapshot
-            .keys()
-            .filter_map(|p| {
-                let text = std::fs::read_to_string(p).ok()?;
-                Some((p.clone(), yawn_rsx::hotfn::wasm_view(&text)?))
-            })
-            .collect();
+        let (snapshot, sigs, items, views) = self.scan_inner(true);
+        self.views = views;
         self.items = items;
         self.snapshot = Some(snapshot);
         self.sigs = sigs;
@@ -1093,8 +1260,16 @@ impl Dynamic {
     ) -> Result<Vec<(String, PathBuf, bool)>, SideError> {
         let _turn = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
         let names: Vec<String> = leaves.iter().map(|l| overlay::crate_name(&l.package)).collect();
-        let argv =
-            |rec: &Recorded, out: &Path, incr: &Path, emit: &str| native_argv(rec, out, incr, emit);
+        let argv = |rec: &Recorded, out: &Path, incr: &Path, emit: &str| {
+            let mut v = native_argv(rec, out, incr, emit);
+            v.extend([
+                "-C".into(),
+                "debuginfo=0".into(),
+                "-C".into(),
+                "debug-assertions=off".into(),
+            ]);
+            v
+        };
         let t0 = std::time::Instant::now();
         let built = overlay::run(
             &overlay::Build {
@@ -1270,6 +1445,37 @@ impl Dynamic {
                 rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "rlib"))
             })
             .ok_or_else(|| fallback("rustc produced no library"))?;
+        self.finish_side(leaf, &rlib, &dep_dirs, SideEnv { dist, work: &work, lld: &lld, t0 })
+    }
+
+    /// Tries a body-only micro-patch for `leaf` against the active overlay's `.rmeta` files so a
+    /// body edit after a signature change does not have to rebuild the whole overlay chain.
+    pub fn build_side_patch_overlaid(
+        &mut self,
+        leaf: &Leaf,
+        rec: &Recorded,
+        dist: &Path,
+        kill: &KillGroup,
+        on: &mut dyn FnMut(&Parsed),
+    ) -> Result<(), SideError> {
+        let fallback = |why: &str| SideError::Fallback(why.to_string());
+        let lld = self.linker().ok_or_else(|| fallback("rust-lld not found"))?;
+        let _turn = SIDE.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.dev_dir.join("dyn-tmp").join(&leaf.dir);
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).map_err(|e| fallback(&e.to_string()))?;
+        let t0 = std::time::Instant::now();
+        let dep_dirs = collect_dep_dirs(std::iter::once(rec.argv.as_slice()));
+        let overlay = self.overlay.clone();
+        let rlib = super::patch::wasm_patch_with_overlay(
+            &self.root,
+            &self.dev_dir,
+            leaf,
+            rec,
+            &overlay,
+            kill,
+            on,
+        )?;
         self.finish_side(leaf, &rlib, &dep_dirs, SideEnv { dist, work: &work, lld: &lld, t0 })
     }
 
@@ -1486,22 +1692,18 @@ impl Dynamic {
         wasm: &Path,
         kill: &KillGroup,
     ) -> std::io::Result<bool> {
-        let mut wanted = BTreeSet::new();
-        for leaf in self.crates() {
-            let krate = leaf.package.replace('-', "_");
-            let Some(dir) = out_dir_of(&krate) else { continue };
-            wanted.extend(self.imports_of(&dir, &krate, None)?);
-        }
+        let leaves = self.crates();
+        let mut wanted = self.scan_all_imports(&leaves, out_dir_of, false)?;
         let routes = yawn_rsx::manifest::member_package(
             &yawn_rsx::manifest::package_name(&self.root).unwrap_or_else(|| "app".into()),
             "routes_",
         )
         .replace('-', "_");
         wanted.extend(self.learned.iter().cloned());
-        let project: Vec<String> =
-            self.crates().iter().map(|l| l.package.replace('-', "_")).collect();
-        let runtime = self.runtime_symbols(out_dir_of, &project);
+        let project: Vec<String> = leaves.iter().map(|l| l.package.replace('-', "_")).collect();
+        let (runtime, soft_deps) = self.runtime_symbols(out_dir_of, &project);
         wanted.extend(runtime.iter().cloned());
+        wanted.extend(soft_deps.iter().cloned());
         wanted.extend(self.failure_symbols());
         wanted.retain(|n| !n.contains(&routes) || self.learned.contains(n));
         wanted.retain(|n| !n.starts_with("__yawn_pub_"));
@@ -1522,7 +1724,7 @@ impl Dynamic {
             return Ok(false);
         }
         let Some(root) = root else { return Ok(false) };
-        std::fs::write(self.rsp(), export_args(&wanted, &runtime, &self.learned))?;
+        std::fs::write(self.rsp(), export_args(&wanted, &runtime, &soft_deps, &self.learned))?;
         let mut why: Vec<String> = Vec::new();
         let mut ok = false;
         // the linker names the symbols it cannot export (a few at a time): they are left out, and
@@ -1535,27 +1737,31 @@ impl Dynamic {
                 }
                 _ => {}
             })?;
-            if ok || runtime.is_empty() {
+            if ok || (runtime.is_empty() && soft_deps.is_empty()) {
                 break;
             }
             let missing = unexportable(&why.join("\n"));
             let before = wanted.len();
-            wanted.retain(|n| !(missing.contains(n) && runtime.contains(n)));
+            wanted.retain(|n| {
+                !(missing.contains(n) && (runtime.contains(n) || soft_deps.contains(n)))
+            });
             if wanted.len() == before {
                 break;
             }
-            std::fs::write(self.rsp(), export_args(&wanted, &runtime, &self.learned))?;
+            std::fs::write(self.rsp(), export_args(&wanted, &runtime, &soft_deps, &self.learned))?;
         }
-        if !ok && !runtime.is_empty() {
+        if !ok && (!runtime.is_empty() || !soft_deps.is_empty()) {
             let _ = std::fs::write(self.dev_dir.join("runtime-exports.log"), why.join("\n\n"));
             self.notes.push(format!(
                 "linking the app with {} extra exports failed, so only what is needed is exported (every new symbol will cost a full build once); the reason is in {}",
-                runtime.len(),
+                runtime.len() + soft_deps.len(),
                 self.dev_dir.join("runtime-exports.log").display()
             ));
             // the guess about what an edit may need was wrong somewhere: keep to what is known
-            wanted.retain(|n| !runtime.contains(n) || self.learned.contains(n));
-            std::fs::write(self.rsp(), export_args(&wanted, &runtime, &self.learned))?;
+            wanted.retain(|n| {
+                (!runtime.contains(n) && !soft_deps.contains(n)) || self.learned.contains(n)
+            });
+            std::fs::write(self.rsp(), export_args(&wanted, &runtime, &soft_deps, &self.learned))?;
             self.runtime_off = true;
             ok = replay::run_recorded(&root.argv, &root.env, &root.cwd, kill, &mut |_| {})?;
         }
@@ -1565,6 +1771,7 @@ impl Dynamic {
         let name = wasm.file_name().ok_or_else(|| std::io::Error::other("no file name"))?;
         relink_copy(&root.out_dir.join(name), wasm)?;
         self.exports = wanted;
+        self.save_exports_stamp();
         Ok(true)
     }
 
@@ -1576,10 +1783,11 @@ impl Dynamic {
         &mut self,
         out_dir_of: &mut dyn FnMut(&str) -> Option<PathBuf>,
         project: &[String],
-    ) -> BTreeSet<String> {
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut out = BTreeSet::new();
+        let mut soft_deps = BTreeSet::new();
         if self.runtime_off || std::env::var_os("YAWN_NO_RUNTIME_EXPORTS").is_some() {
-            return out;
+            return (out, soft_deps);
         }
         out.extend(self.std_symbols());
         let yawn = [
@@ -1598,6 +1806,8 @@ impl Dynamic {
             let build = dir.ancestors().nth(3)?;
             (build.file_name()? == "build").then(|| build.to_path_buf())
         });
+        let mut rlibs: Vec<(std::time::SystemTime, u64, PathBuf, bool)> = Vec::new();
+        let mut seen_rlib: BTreeSet<PathBuf> = BTreeSet::new();
         for krate in yawn.iter().copied().chain(project.iter().map(String::as_str)) {
             // the library of the `yawn-web` package is called `yawn`, and the build knows it by
             // either name
@@ -1650,31 +1860,112 @@ impl Dynamic {
                         .max();
                 }
             }
-            let Some((mtime, len, rlib)) = newest else {
-                if built && yawn.contains(&krate) {
-                    self.notes.push(format!(
-                        "no library of `{lib}` was found among the finished crates, so what it defines is not exported ahead"
-                    ));
+            match newest {
+                Some(entry) => {
+                    if seen_rlib.insert(entry.2.clone()) {
+                        rlibs.push((entry.0, entry.1, entry.2, false));
+                    }
                 }
-                continue;
-            };
+                None => {
+                    if built && yawn.contains(&krate) {
+                        self.notes.push(format!(
+                            "no library of `{lib}` was found among the finished crates, so what it defines is not exported ahead"
+                        ));
+                    }
+                }
+            }
+        }
+        // Also scan all other WASM dependency crates in `build_root` (e.g. serde_json,
+        // fluent_bundle, type_map, itoa, hashbrown) so side modules can call any function from
+        // them on the very first edit without needing a one-time full build to "learn" it.
+        if let Some(build) = &build_root
+            && let Ok(pkgs) = std::fs::read_dir(build)
+        {
+            for pkg_entry in pkgs.flatten() {
+                let pkg_name = pkg_entry.file_name().to_string_lossy().into_owned();
+                if matches!(pkg_name.as_str(), "web-sys" | "js-sys")
+                    || pkg_name.contains("-routes_")
+                {
+                    continue;
+                }
+                let Ok(versions) = std::fs::read_dir(pkg_entry.path()) else { continue };
+                let newest = versions
+                    .flatten()
+                    .filter_map(|v| std::fs::read_dir(v.path().join("out")).ok())
+                    .flat_map(|files| files.flatten())
+                    .filter(|e| {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        n.starts_with("lib") && n.ends_with(".rlib")
+                    })
+                    .filter_map(|e| {
+                        let m = e.metadata().ok()?;
+                        Some((m.modified().ok()?, m.len(), e.path()))
+                    })
+                    .max();
+                if let Some(entry) = newest
+                    && seen_rlib.insert(entry.2.clone())
+                {
+                    rlibs.push((entry.0, entry.1, entry.2, true));
+                }
+            }
+        }
+        let mut to_scan: Vec<(std::time::SystemTime, u64, PathBuf, bool)> = Vec::new();
+        for (mtime, len, rlib, is_dep) in rlibs {
             if let Some((stamp, set)) = self.runtime_seen.get(&rlib)
                 && *stamp == (mtime, len)
             {
-                out.extend(set.iter().cloned());
-                continue;
-            }
-            let Ok(data) = std::fs::read(&rlib) else { continue };
-            let mut set = BTreeSet::new();
-            for (_, obj) in ar_objects(&data) {
-                if let Some(scan) = wasm_scan(obj) {
-                    set.extend(scan.defined.into_iter().filter(|n| n.starts_with("_R")));
+                if is_dep {
+                    soft_deps.extend(set.iter().cloned());
+                } else {
+                    out.extend(set.iter().cloned());
                 }
+            } else {
+                to_scan.push((mtime, len, rlib, is_dep));
             }
-            out.extend(set.iter().cloned());
-            self.runtime_seen.insert(rlib, ((mtime, len), set));
         }
-        out
+        if !to_scan.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(to_scan.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results: std::sync::Mutex<
+                Vec<(PathBuf, (std::time::SystemTime, u64), BTreeSet<String>, bool)>,
+            > = std::sync::Mutex::new(Vec::with_capacity(to_scan.len()));
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((mtime, len, rlib, is_dep)) = to_scan.get(i) else { break };
+                            let Ok(data) = std::fs::read(rlib) else { continue };
+                            let mut set = BTreeSet::new();
+                            for (_, obj) in ar_objects(&data) {
+                                if let Some(scan) = wasm_scan(obj) {
+                                    set.extend(
+                                        scan.defined.into_iter().filter(|n| n.starts_with("_R")),
+                                    );
+                                }
+                            }
+                            local.push((rlib.clone(), (*mtime, *len), set, *is_dep));
+                        }
+                        results.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+                    });
+                }
+            });
+            for (rlib, stamp, set, is_dep) in
+                results.into_inner().unwrap_or_else(|e| e.into_inner())
+            {
+                if is_dep {
+                    soft_deps.extend(set.iter().cloned());
+                } else {
+                    out.extend(set.iter().cloned());
+                }
+                self.runtime_seen.insert(rlib, (stamp, set));
+            }
+        }
+        (out, soft_deps)
     }
 
     /// What the standard library of the wasm target defines that an edit may need first: the
@@ -1764,12 +2055,8 @@ impl Dynamic {
             return Ok(false);
         }
         self.native.set_app_exe(exe);
-        let mut wanted = BTreeSet::new();
-        for leaf in self.crates() {
-            let krate = leaf.package.replace('-', "_");
-            let Some(dir) = out_dir_of(&krate) else { continue };
-            wanted.extend(self.imports_of(&dir, &krate, Some(&leaf.dir))?);
-        }
+        let leaves = self.crates();
+        let mut wanted = self.scan_all_imports(&leaves, out_dir_of, true)?;
         // Export every writable/TLS variable defined in the server binary (~a few hundred
         // symbols total, vs ~240k functions). Functions and rodata constants are already
         // stubbed by huss without being in .dynsym, while mutable/TLS variables cannot be
@@ -1795,6 +2082,7 @@ impl Dynamic {
         let name = exe.file_name().ok_or_else(|| std::io::Error::other("no file name"))?;
         relink_copy(&bin.out_dir.join(name), exe)?;
         self.server_exports = wanted;
+        self.save_exports_stamp();
         Ok(true)
     }
 
@@ -1819,59 +2107,127 @@ impl Dynamic {
         })
     }
 
-    /// The symbols the objects of a crate's newest library take from the rest of the app: what it
-    /// refers to and doesn't define, and the mutable statics it defines (a side module refers to
-    /// the app's copy of those)
-    fn imports_of(
+    /// Scans the newest `.rlib` of every crate in `leaves` in parallel, reading each `deps`
+    /// directory once and caching results by `(mtime, len)`
+    fn scan_all_imports(
         &mut self,
-        dir: &Path,
-        krate: &str,
-        elf: Option<&str>,
+        leaves: &[Leaf],
+        out_dir_of: &mut dyn FnMut(&str) -> Option<PathBuf>,
+        elf: bool,
     ) -> std::io::Result<BTreeSet<String>> {
-        let prefix = format!("lib{krate}-");
-        let newest = std::fs::read_dir(dir)?
-            .flatten()
-            .filter(|e| {
-                let n = e.file_name().to_string_lossy().into_owned();
-                n.starts_with(&prefix) && n.ends_with(".rlib")
-            })
-            .filter_map(|e| {
-                let m = e.metadata().ok()?;
-                Some((m.modified().ok()?, m.len(), e.path()))
-            })
-            .max();
-        let Some((mtime, len, rlib)) = newest else { return Ok(BTreeSet::new()) };
-        if let Some((stamp, set)) = self.seen.get(&rlib)
-            && *stamp == (mtime, len)
-        {
-            return Ok(set.clone());
+        use std::collections::HashMap;
+        use std::time::SystemTime;
+
+        let mut wanted = BTreeSet::new();
+        let mut by_dir: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
+        for leaf in leaves {
+            let krate = leaf.package.replace('-', "_");
+            let Some(dir) = out_dir_of(&krate) else { continue };
+            by_dir.entry(dir).or_default().push((krate, leaf.dir.clone()));
         }
-        let data = std::fs::read(&rlib)?;
-        let (mut defined, mut undefined, mut writable) =
-            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        for (_, obj) in ar_objects(&data) {
-            let scan = if elf.is_some() { elf_scan(obj) } else { wasm_scan(obj) };
-            if let Some(scan) = scan {
-                if let Some(dir) = elf
-                    && scan.unshareable
-                {
-                    if std::env::var_os("YAWN_PROFILE").is_some() {
-                        huss_core::profile::push(format!(
-                            "BLOCKED {dir} {:?}",
-                            scan.reasons.iter().take(3).collect::<Vec<_>>()
-                        ));
+
+        let mut to_scan: Vec<(PathBuf, (SystemTime, u64), String)> = Vec::new();
+        for (dir, crates) in by_dir {
+            let mut newest: HashMap<String, (SystemTime, u64, PathBuf)> = HashMap::new();
+            for e in std::fs::read_dir(&dir)?.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let Some(rest) = n.strip_prefix("lib").and_then(|s| s.strip_suffix(".rlib")) else {
+                    continue;
+                };
+                let Some((krate, _)) = rest.rsplit_once('-') else { continue };
+                let Ok(m) = e.metadata() else { continue };
+                let Ok(mtime) = m.modified() else { continue };
+                let entry = (mtime, m.len(), e.path());
+                match newest.get_mut(krate) {
+                    Some(prev) if entry > *prev => *prev = entry,
+                    None => {
+                        newest.insert(krate.to_string(), entry);
                     }
-                    self.blocked.insert(dir.to_string());
+                    _ => {}
                 }
-                defined.extend(scan.defined);
-                undefined.extend(scan.undefined);
-                writable.extend(scan.writable);
+            }
+            for (krate, leaf_dir) in crates {
+                let Some((mtime, len, rlib)) = newest.get(&krate).cloned() else { continue };
+                if let Some((stamp, set)) = self.seen.get(&rlib)
+                    && *stamp == (mtime, len)
+                {
+                    wanted.extend(set.iter().cloned());
+                } else {
+                    to_scan.push((rlib, (mtime, len), leaf_dir));
+                }
             }
         }
-        let mut set: BTreeSet<String> = undefined.difference(&defined).cloned().collect();
-        set.extend(writable);
-        self.seen.insert(rlib, ((mtime, len), set.clone()));
-        Ok(set)
+
+        if to_scan.is_empty() {
+            return Ok(wanted);
+        }
+
+        let workers =
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(to_scan.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<
+            Vec<(PathBuf, (SystemTime, u64), BTreeSet<String>, Option<String>)>,
+        > = std::sync::Mutex::new(Vec::with_capacity(to_scan.len()));
+        let err: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::new(None);
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((rlib, stamp, leaf_dir)) = to_scan.get(i) else { break };
+                        let data = match std::fs::read(rlib) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                let mut g = err.lock().unwrap_or_else(|x| x.into_inner());
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                return;
+                            }
+                        };
+                        let (mut defined, mut undefined, mut writable) =
+                            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+                        let mut blocked = None;
+                        for (_, obj) in ar_objects(&data) {
+                            let scan = if elf { elf_scan(obj) } else { wasm_scan(obj) };
+                            if let Some(scan) = scan {
+                                if elf && scan.unshareable {
+                                    if std::env::var_os("YAWN_PROFILE").is_some() {
+                                        huss_core::profile::push(format!(
+                                            "BLOCKED {leaf_dir} {:?}",
+                                            scan.reasons.iter().take(3).collect::<Vec<_>>()
+                                        ));
+                                    }
+                                    blocked = Some(leaf_dir.clone());
+                                }
+                                defined.extend(scan.defined);
+                                undefined.extend(scan.undefined);
+                                writable.extend(scan.writable);
+                            }
+                        }
+                        let mut set: BTreeSet<String> =
+                            undefined.difference(&defined).cloned().collect();
+                        set.extend(writable);
+                        local.push((rlib.clone(), *stamp, set, blocked));
+                    }
+                    results.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+                });
+            }
+        });
+
+        if let Some(e) = err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(e);
+        }
+        for (rlib, stamp, set, blocked) in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            if let Some(dir) = blocked {
+                self.blocked.insert(dir);
+            }
+            wanted.extend(set.iter().cloned());
+            self.seen.insert(rlib, (stamp, set));
+        }
+        Ok(wanted)
     }
 }
 
@@ -1971,6 +2327,42 @@ fn wasm_imports_kind(d: &[u8]) -> Option<Vec<(String, String, u8)>> {
 
 fn wasm_imports(d: &[u8]) -> Option<Vec<(String, String)>> {
     Some(wasm_imports_kind(d)?.into_iter().map(|(m, n, _)| (m, n)).collect())
+}
+
+/// Whether a WASM object file is safe to link into a `--experimental-pic` side module: rejects
+/// objects whose `reloc.CODE` section contains absolute non-PIC relocations (which `rust-lld`
+/// rejects with `recompile with -fPIC`).
+fn wasm_is_pic(d: &[u8]) -> bool {
+    for (id, body) in sections(d) {
+        if id != 0 {
+            continue;
+        }
+        let mut r = Reader { d: body, i: 0 };
+        let Some(name) = r.name() else { continue };
+        if name != "reloc.CODE" {
+            continue;
+        }
+        let Some(_) = r.u32() else { return false };
+        let Some(count) = r.u32() else { return false };
+        for _ in 0..count {
+            let Some(kind) = r.u8() else { return false };
+            let Some(_) = r.u32() else { return false };
+            let Some(_) = r.u32() else { return false };
+            // Non-PIC code relocations: R_WASM_TABLE_INDEX_SLEB(1), R_WASM_MEMORY_ADDR_LEB(3),
+            // R_WASM_MEMORY_ADDR_SLEB(4), R_WASM_MEMORY_ADDR_SLEB64(14),
+            // R_WASM_MEMORY_ADDR_LEB64(15), R_WASM_TABLE_INDEX_SLEB64(18).
+            if matches!(kind, 1 | 3 | 4 | 14 | 15 | 18) {
+                return false;
+            }
+            // Relocation types carrying a signed LEB128 addend.
+            if matches!(kind, 3 | 4 | 5 | 8 | 9 | 10 | 14 | 15 | 16 | 17 | 19 | 24)
+                && r.u32().is_none()
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn wasm_exports(d: &[u8]) -> Option<Vec<String>> {
@@ -2155,10 +2547,21 @@ fn wasm_symbols(d: &[u8], rewrite: bool) -> Option<(Scan, Option<Vec<u8>>)> {
 fn export_args(
     wanted: &BTreeSet<String>,
     runtime: &BTreeSet<String>,
+    soft_deps: &BTreeSet<String>,
     learned: &BTreeSet<String>,
 ) -> String {
     let mut text = String::from("--export-table\n--growable-table\n");
     for n in wanted {
+        // Extra dependency crates: export only if already linked into the app (no `--undefined`,
+        // so wasm-ld still dead-code-strips unused functions and app_bg.wasm does not bloat).
+        if soft_deps.contains(n)
+            && !runtime.contains(n)
+            && !learned.contains(n)
+            && !n.contains("___rustc")
+        {
+            text.push_str(&format!("--export-if-defined={n}\n"));
+            continue;
+        }
         // the allocator's entry points are in every app, and only demanded ones are kept by the linker
         let guessed = runtime.contains(n) && !learned.contains(n) && !n.contains("___rustc");
         text.push_str(&format!(
@@ -2297,10 +2700,12 @@ fn pull_dep_objects(
                     continue;
                 }
                 // Never pull objects that depend on wasm-bindgen JS glue (side modules are not
-                // processed by wasm-bindgen-cli, so those imports would return 0 / corrupt JsValue).
+                // processed by wasm-bindgen-cli, so those imports would return 0 / corrupt JsValue)
+                // or objects compiled without -fPIC (rust-lld --experimental-pic rejects them).
                 if wasm_imports(body).is_some_and(|imps| {
                     imps.iter().any(|(m, _)| !matches!(m.as_str(), "env" | "GOT.func" | "GOT.mem"))
-                }) {
+                }) || !wasm_is_pic(body)
+                {
                     continue;
                 }
                 let Ok(unshared) = wasm_unshare(body) else { continue };

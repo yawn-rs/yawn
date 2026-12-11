@@ -41,6 +41,172 @@ impl Overlay {
         self.sigs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+
+    /// Finds the overlay's compiled `lib<krate>-*ov.rlib`, if present.
+    pub fn rlib(&self, krate: &str) -> Option<PathBuf> {
+        let prefix = format!("lib{krate}-");
+        std::fs::read_dir(&self.dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+            p.file_name().is_some_and(|n| {
+                let s = n.to_string_lossy();
+                s.starts_with(&prefix) && s.ends_with("ov.rlib")
+            })
+        })
+    }
+}
+
+fn ov_dir_cache() -> &'static Mutex<BTreeMap<PathBuf, ((std::time::SystemTime, u64), u64)>> {
+    static CACHE: std::sync::OnceLock<
+        Mutex<BTreeMap<PathBuf, ((std::time::SystemTime, u64), u64)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Prepares a directory of all ELF objects from `ov_rlib` with any symbol already defined in
+/// `patch_rlib` downgraded from `STB_GLOBAL` to `STB_WEAK`, so `link_native_parts` can lazily
+/// pull any `ov`-hashed symbol in a single pass with zero `multiple definition` errors.
+///
+/// The directory is reused across saves whenever `ov_rlib` and `patch_rlib`'s defined-symbol set
+/// are unchanged (0 ms on repeated body edits), and extracted in parallel across CPU cores on the
+/// first body edit after a signature change.
+pub fn prepare_native_support_dir(
+    patch_rlib: &Path,
+    ov_rlib: &Path,
+    out_dir: &Path,
+) -> Option<PathBuf> {
+    let meta = std::fs::metadata(ov_rlib).ok()?;
+    let ov_stamp = (meta.modified().ok()?, meta.len());
+
+    let patch_data = std::fs::read(patch_rlib).ok()?;
+    let mut patch_defined = BTreeSet::new();
+    for (_, obj) in huss_core::elf::ar_objects(&patch_data) {
+        if let Some(scan) = huss_core::elf::elf_scan(obj) {
+            patch_defined.extend(scan.defined);
+        }
+    }
+    let def_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        patch_defined.hash(&mut h);
+        h.finish()
+    };
+
+    if out_dir.is_dir()
+        && ov_dir_cache().lock().ok().is_some_and(|c| c.get(out_dir) == Some(&(ov_stamp, def_hash)))
+    {
+        return Some(out_dir.to_path_buf());
+    }
+
+    let ov_data = std::fs::read(ov_rlib).ok()?;
+    let raw_objs: Vec<(String, &[u8])> = huss_core::elf::ar_objects(&ov_data)
+        .into_iter()
+        .map(|(name, obj)| (name.to_string(), obj))
+        .collect();
+    if raw_objs.is_empty() {
+        return None;
+    }
+
+    let _ = std::fs::remove_dir_all(out_dir);
+    std::fs::create_dir_all(out_dir).ok()?;
+
+    let workers =
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(raw_objs.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let written = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((name, obj)) = raw_objs.get(i) else { break };
+                    let mut bytes = obj.to_vec();
+                    elf64_weaken_defined(&mut bytes, &patch_defined);
+                    let safe = name.replace('/', "_");
+                    if std::fs::write(out_dir.join(safe), bytes).is_ok() {
+                        written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    if written.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return None;
+    }
+    if let Ok(mut c) = ov_dir_cache().lock() {
+        c.insert(out_dir.to_path_buf(), (ov_stamp, def_hash));
+    }
+    Some(out_dir.to_path_buf())
+}
+
+/// Mutates an ELF64 little-endian relocatable object in-place: any defined `STB_GLOBAL` symbol
+/// present in `weaken` is downgraded to `STB_WEAK`, so the patch's `STB_GLOBAL` symbol overrides
+/// it without linker `multiple definition` errors.
+fn elf64_weaken_defined(elf: &mut [u8], weaken: &BTreeSet<String>) {
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+        return;
+    }
+    let u16_at = |d: &[u8], o: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(d.get(o..o + 2)?.try_into().ok()?))
+    };
+    let u32_at = |d: &[u8], o: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(d.get(o..o + 4)?.try_into().ok()?))
+    };
+    let u64_at = |d: &[u8], o: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(d.get(o..o + 8)?.try_into().ok()?))
+    };
+    let Some(e_shoff) = u64_at(elf, 40).map(|v| v as usize) else { return };
+    let Some(e_shentsize) = u16_at(elf, 58).map(|v| v as usize) else { return };
+    let Some(e_shnum) = u16_at(elf, 60).map(|v| v as usize) else { return };
+    if e_shentsize < 64 || e_shoff == 0 {
+        return;
+    }
+
+    let mut symtabs: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    for i in 0..e_shnum {
+        let sh = e_shoff + i * e_shentsize;
+        let Some(sh_type) = u32_at(elf, sh + 4) else { continue };
+        if sh_type != 2 {
+            // SHT_SYMTAB
+            continue;
+        }
+        let Some(sh_offset) = u64_at(elf, sh + 24).map(|v| v as usize) else { continue };
+        let Some(sh_size) = u64_at(elf, sh + 32).map(|v| v as usize) else { continue };
+        let Some(sh_link) = u32_at(elf, sh + 40).map(|v| v as usize) else { continue };
+        let Some(sh_entsize) = u64_at(elf, sh + 56).map(|v| v as usize) else { continue };
+        if sh_entsize < 24 || sh_link >= e_shnum {
+            continue;
+        }
+        let str_sh = e_shoff + sh_link * e_shentsize;
+        let Some(str_off) = u64_at(elf, str_sh + 24).map(|v| v as usize) else { continue };
+        let Some(str_size) = u64_at(elf, str_sh + 32).map(|v| v as usize) else { continue };
+        if str_off + str_size <= elf.len() && sh_offset + sh_size <= elf.len() {
+            symtabs.push((sh_offset, sh_size, sh_entsize, str_off, str_size));
+        }
+    }
+
+    for (sh_offset, sh_size, sh_entsize, str_off, str_size) in symtabs {
+        let mut pos = sh_offset;
+        while pos + sh_entsize <= sh_offset + sh_size {
+            let Some(st_name) = u32_at(elf, pos).map(|v| v as usize) else { break };
+            let st_info = elf[pos + 4];
+            let bind = st_info >> 4;
+            let Some(st_shndx) = u16_at(elf, pos + 6) else { break };
+            if bind == 1 && st_shndx != 0 && st_name < str_size {
+                let start = str_off + st_name;
+                let end = elf[start..str_off + str_size]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|p| start + p)
+                    .unwrap_or(str_off + str_size);
+                if let Ok(name) = std::str::from_utf8(&elf[start..end])
+                    && weaken.contains(name)
+                {
+                    // STB_GLOBAL (1) -> STB_WEAK (2), preserving STT_* type nibble
+                    elf[pos + 4] = (2 << 4) | (st_info & 0x0f);
+                }
+            }
+            pos += sh_entsize;
+        }
+    }
 }
 
 pub fn crate_name(package: &str) -> String {
