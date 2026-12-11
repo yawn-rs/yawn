@@ -443,11 +443,15 @@ pub fn refine(root: &Path, plan: &Plan, macros: &[Vec<String>]) -> Option<Refine
             }
         }
     }
+    let mut glue_set: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (a, b) in glue {
         deps[a].insert(b);
         deps[b].insert(a);
+        glue_set.insert((a, b));
+        glue_set.insert((b, a));
     }
     let all: Vec<usize> = (0..n).collect();
+    let bridged = break_function_cycles(&nodes, &plan.units, &mut deps, &glue_set);
     let comps = strongly_connected(&all, &deps);
     let mut comp_of = vec![0usize; n];
     for (c, comp) in comps.iter().enumerate() {
@@ -560,11 +564,41 @@ pub fn refine(root: &Path, plan: &Plan, macros: &[Vec<String>]) -> Option<Refine
         files: Vec::new(),
         members: Vec::new(),
     };
+    let mut caller_bridges: BTreeMap<usize, BTreeMap<String, BTreeMap<String, BridgeFn>>> =
+        BTreeMap::new();
+    let mut callee_bridges: BTreeMap<usize, BTreeMap<String, (String, BridgeFn)>> = BTreeMap::new();
+    for (from, to, fns) in bridged {
+        let kc = refined.node_crate[from];
+        let kt = refined.node_crate[to];
+        if kc == kt || refined.crates[kc].needs.contains(&to) {
+            continue;
+        }
+        let mod_name = refined.units[refined.nodes[to].unit].name.clone();
+        for f in fns {
+            caller_bridges
+                .entry(kc)
+                .or_default()
+                .entry(mod_name.clone())
+                .or_default()
+                .insert(f.name.clone(), f.clone());
+            callee_bridges
+                .entry(kt)
+                .or_default()
+                .entry(f.export.clone())
+                .or_insert((mod_name.clone(), f));
+        }
+    }
     for k in 0..refined.crates.len() {
         let own = refined.crates[k].nodes.clone();
         let needs = refined.crates[k].needs.clone();
         let dir = refined.crates[k].dir.clone();
-        let (text, shadows) = refined.facade(k, &own, &needs);
+        let (mut text, shadows) = refined.facade(k, &own, &needs);
+        if let Some(mods) = caller_bridges.get(&k) {
+            emit_caller_bridges(&mut text, mods);
+        }
+        if let Some(exports) = callee_bridges.get(&k) {
+            emit_callee_bridges(&mut text, exports);
+        }
         let base = root.join(crate::split::CRATES_DIR).join(&dir);
         refined.files.push((base.join("lib.rs"), header(text)));
         for (name, body) in shadows {
@@ -793,5 +827,283 @@ impl Refined {
         let (body, _) = self.facade(usize::MAX, &[], needs);
         text.push_str(&body);
         (text, dirs.into_iter().map(|k| self.crates[k].dir.clone()).collect())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BridgeFn {
+    name: String,
+    export: String,
+    params: Vec<(String, String)>,
+    ret: Option<String>,
+}
+
+/// Breaks multi-module dependency cycles (`comp.len() >= 3`) when a back-edge `i -> j` only calls
+/// simple public functions in `j` whose parameter/return types are primitive/std types. Removing
+/// such edges lets `j` stay in a higher layer while `i` drops to a lower crate; the two crates
+/// connect via `unsafe extern "Rust"` symbols resolved at final link time.
+fn break_function_cycles(
+    nodes: &[Node],
+    units: &[Unit],
+    deps: &mut [BTreeSet<usize>],
+    glue: &BTreeSet<(usize, usize)>,
+) -> Vec<(usize, usize, Vec<BridgeFn>)> {
+    let n = nodes.len();
+    let all: Vec<usize> = (0..n).collect();
+    let mut fn_cache: BTreeMap<usize, BTreeMap<String, BridgeFn>> = BTreeMap::new();
+    let mut bridged = Vec::new();
+
+    loop {
+        let comps = strongly_connected(&all, deps);
+        let mut best: Option<(usize, usize, usize, Vec<BridgeFn>)> = None;
+
+        for comp in &comps {
+            if comp.len() < 3 {
+                continue;
+            }
+            let in_comp: BTreeSet<usize> = comp.iter().copied().collect();
+            for &i in comp {
+                let targets: Vec<usize> = deps[i].iter().copied().collect();
+                for j in targets {
+                    if !in_comp.contains(&j) || glue.contains(&(i, j)) {
+                        continue;
+                    }
+                    if nodes[j].child.is_some() || nodes[j].root {
+                        continue;
+                    }
+                    let mod_name = &units[nodes[j].unit].name;
+                    let callee_fns = fn_cache
+                        .entry(j)
+                        .or_insert_with(|| bridgeable_fns(&nodes[j].text, mod_name));
+                    if callee_fns.is_empty() {
+                        continue;
+                    }
+                    let Some(fns) = edge_bridge(&nodes[i].text, mod_name, callee_fns) else {
+                        continue;
+                    };
+                    // Measure how many nodes are freed from this SCC if we cut `i -> j`.
+                    deps[i].remove(&j);
+                    let sub = strongly_connected(comp, deps);
+                    deps[i].insert(j);
+                    let max_sub = sub.iter().map(Vec::len).max().unwrap_or(comp.len());
+                    let freed = comp.len().saturating_sub(max_sub);
+                    if freed > 0 && best.as_ref().is_none_or(|(b, ..)| freed > *b) {
+                        best = Some((freed, i, j, fns));
+                    }
+                }
+            }
+        }
+
+        let Some((_, i, j, fns)) = best else { break };
+        deps[i].remove(&j);
+        bridged.push((i, j, fns));
+    }
+
+    bridged
+}
+
+fn edge_bridge(
+    caller_text: &str,
+    callee_mod: &str,
+    callee_fns: &BTreeMap<String, BridgeFn>,
+) -> Option<Vec<BridgeFn>> {
+    if caller_text.contains(&format!("crate::{callee_mod}::*")) {
+        return None;
+    }
+    let mut used = BTreeMap::new();
+    for path in paths_after(caller_text, "crate::") {
+        if path.first().map(String::as_str) != Some(callee_mod) {
+            continue;
+        }
+        if path.len() != 2 {
+            return None;
+        }
+        let item = &path[1];
+        let f = callee_fns.get(item)?;
+        used.insert(item.clone(), f.clone());
+    }
+    (!used.is_empty()).then(|| used.into_values().collect())
+}
+
+fn bridgeable_fns(source: &str, mod_name: &str) -> BTreeMap<String, BridgeFn> {
+    use quote::ToTokens;
+    let Ok(file) = syn::parse_file(source) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for item in file.items {
+        let syn::Item::Fn(f) = item else { continue };
+        if !matches!(f.vis, syn::Visibility::Public(_)) {
+            continue;
+        }
+        if f.sig.constness.is_some()
+            || f.sig.asyncness.is_some()
+            || !matches!(f.sig.safety, syn::Safety::Default)
+            || f.sig.abi.is_some()
+            || !f.sig.generics.params.is_empty()
+            || f.sig.variadic.is_some()
+        {
+            continue;
+        }
+        // Skip cfg-gated functions so the generated bridge never references a missing symbol.
+        if f.attrs.iter().any(|a| a.path().is_ident("cfg")) {
+            continue;
+        }
+        let mut params = Vec::new();
+        let mut ok = true;
+        for (idx, input) in f.sig.inputs.iter().enumerate() {
+            let syn::FnArg::Typed(pat_ty) = input else {
+                ok = false;
+                break;
+            };
+            if !is_safe_bridge_ty(&pat_ty.ty) {
+                ok = false;
+                break;
+            }
+            params.push((format!("__a{idx}"), pat_ty.ty.to_token_stream().to_string()));
+        }
+        if !ok {
+            continue;
+        }
+        let ret = match &f.sig.output {
+            syn::ReturnType::Default => None,
+            syn::ReturnType::Type(_, ty) => {
+                if !is_safe_bridge_ty(ty) {
+                    continue;
+                }
+                Some(ty.to_token_stream().to_string())
+            }
+        };
+        let name = f.sig.ident.to_string();
+        let export = format!("__yawn_bridge_{mod_name}_{name}");
+        out.insert(name.clone(), BridgeFn { name, export, params, ret });
+    }
+    out
+}
+
+fn is_safe_bridge_ty(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Tuple(t) => t.elems.iter().all(is_safe_bridge_ty),
+        syn::Type::Reference(r) => {
+            r.lifetime.is_none()
+                && r.mutability.is_none()
+                && matches!(&*r.elem, syn::Type::Path(p) if p.path.is_ident("str"))
+        }
+        syn::Type::Path(p) if p.qself.is_none() => {
+            let Some(seg) = p.path.segments.last() else { return false };
+            let ident = seg.ident.to_string();
+            match ident.as_str() {
+                "bool" | "char" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8"
+                | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" | "String" => {
+                    matches!(seg.arguments, syn::PathArguments::None)
+                }
+                "Option" | "Vec" => {
+                    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        ab.args.len() == 1
+                            && matches!(
+                                ab.args.first(),
+                                Some(syn::GenericArgument::Type(inner)) if is_safe_bridge_ty(inner)
+                            )
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn emit_caller_bridges(out: &mut String, mods: &BTreeMap<String, BTreeMap<String, BridgeFn>>) {
+    for (mod_name, fns) in mods {
+        out.push_str(&format!("#[doc(hidden)]\n#[allow(dead_code)]\npub mod {mod_name} {{\n"));
+        for f in fns.values() {
+            let sig_params: String =
+                f.params.iter().map(|(n, ty)| format!("{n}: {ty}")).collect::<Vec<_>>().join(", ");
+            let call_args: String =
+                f.params.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+            let ret = f.ret.as_deref().map(|r| format!(" -> {r}")).unwrap_or_default();
+            out.push_str(&format!(
+                "    pub fn {}({sig_params}){ret} {{\n        unsafe extern \"Rust\" {{ fn {}({sig_params}){ret}; }}\n        unsafe {{ {}({call_args}) }}\n    }}\n",
+                f.name, f.export, f.export
+            ));
+        }
+        out.push_str("}\n");
+    }
+}
+
+fn emit_callee_bridges(out: &mut String, exports: &BTreeMap<String, (String, BridgeFn)>) {
+    for (mod_name, f) in exports.values() {
+        let sig_params: String =
+            f.params.iter().map(|(n, ty)| format!("{n}: {ty}")).collect::<Vec<_>>().join(", ");
+        let call_args: String =
+            f.params.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+        let ret = f.ret.as_deref().map(|r| format!(" -> {r}")).unwrap_or_default();
+        out.push_str(&format!(
+            "#[doc(hidden)]\n#[unsafe(export_name = {:?})]\npub fn {}({sig_params}){ret} {{\n    crate::{mod_name}::{}({call_args})\n}}\n",
+            f.export, f.export, f.name
+        ));
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+
+    #[test]
+    fn breaks_function_only_back_edge_out_of_scc() {
+        let nodes = vec![
+            Node {
+                unit: 0,
+                child: None,
+                file: PathBuf::from("i18n.rs"),
+                text: "pub fn switch() { crate::store::keep_drafts(); }".into(),
+                root: false,
+            },
+            Node {
+                unit: 1,
+                child: None,
+                file: PathBuf::from("store.rs"),
+                text: "pub fn keep_drafts() {}\npub fn init() { crate::rpc::load(); }".into(),
+                root: false,
+            },
+            Node {
+                unit: 2,
+                child: None,
+                file: PathBuf::from("rpc.rs"),
+                text: "pub fn load() { crate::i18n::switch(); }".into(),
+                root: false,
+            },
+        ];
+        let units = vec![
+            Unit {
+                name: "i18n".into(),
+                attrs: String::new(),
+                file: PathBuf::from("i18n.rs"),
+                generated: false,
+            },
+            Unit {
+                name: "store".into(),
+                attrs: String::new(),
+                file: PathBuf::from("store.rs"),
+                generated: false,
+            },
+            Unit {
+                name: "rpc".into(),
+                attrs: String::new(),
+                file: PathBuf::from("rpc.rs"),
+                generated: false,
+            },
+        ];
+        let mut deps = vec![
+            BTreeSet::from([1]), // i18n -> store
+            BTreeSet::from([2]), // store -> rpc
+            BTreeSet::from([0]), // rpc -> i18n
+        ];
+        let bridged = break_function_cycles(&nodes, &units, &mut deps, &BTreeSet::new());
+        assert_eq!(bridged.len(), 1);
+        let comps = strongly_connected(&[0, 1, 2], &deps);
+        assert!(comps.iter().all(|c| c.len() == 1), "cycle should be completely broken: {comps:?}");
     }
 }
