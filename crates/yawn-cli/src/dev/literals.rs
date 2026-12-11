@@ -91,6 +91,7 @@ impl Snapshot {
         let mut out = Self::default();
         let mut stamps = HashMap::new();
         let mut old = std::mem::take(cache);
+        let mut to_parse: Vec<(PathBuf, (SystemTime, u64))> = Vec::new();
         for path in files {
             let meta = std::fs::metadata(&path).ok()?;
             let stamp = (meta.modified().ok()?, meta.len());
@@ -100,12 +101,50 @@ impl Snapshot {
             {
                 out.0.insert(path.clone(), code);
                 out.1.insert(path.clone(), server);
+                stamps.insert(path, stamp);
             } else {
-                let source = std::fs::read_to_string(&path).ok()?;
-                out.1.insert(path.clone(), server_form(&source)?);
-                out.0.insert(path.clone(), normalize(&source)?);
+                to_parse.push((path, stamp));
             }
-            stamps.insert(path, stamp);
+        }
+        if !to_parse.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(to_parse.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let parsed: std::sync::Mutex<
+                Option<Vec<(PathBuf, (SystemTime, u64), (String, Vec<(String, String)>), String)>>,
+            > = std::sync::Mutex::new(Some(Vec::with_capacity(to_parse.len())));
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((path, stamp)) = to_parse.get(i) else { break };
+                            let Some(source) = std::fs::read_to_string(path).ok() else {
+                                *parsed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                return;
+                            };
+                            let Some((norm, server)) = analyze(&source) else {
+                                *parsed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                return;
+                            };
+                            local.push((path.clone(), *stamp, norm, server));
+                        }
+                        if let Some(vec) = parsed.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                        {
+                            vec.extend(local);
+                        }
+                    });
+                }
+            });
+            let results = parsed.into_inner().unwrap_or_else(|e| e.into_inner())?;
+            for (path, stamp, norm, server) in results {
+                out.0.insert(path.clone(), norm);
+                out.1.insert(path.clone(), server);
+                stamps.insert(path, stamp);
+            }
         }
         *cache = Cache { snapshot: out.clone(), stamps };
         Some(out)
@@ -153,19 +192,28 @@ impl Snapshot {
     }
 }
 
-fn server_form(source: &str) -> Option<String> {
+fn analyze(source: &str) -> Option<((String, Vec<(String, String)>), String)> {
+    if !source.contains("__rt::") {
+        let s = source.to_string();
+        return Some(((s.clone(), Vec::new()), s));
+    }
     let mut file = syn::parse_file(source).ok()?;
-    Listeners.visit_file_mut(&mut file);
     let mut literals = Literals::default();
     literals.visit_file_mut(&mut file);
-    Some(file.into_token_stream().to_string())
+    let client = file.to_token_stream().to_string();
+    Listeners.visit_file_mut(&mut file);
+    let server = file.into_token_stream().to_string();
+    Some(((client, literals.0), server))
 }
 
+#[cfg(test)]
+fn server_form(source: &str) -> Option<String> {
+    Some(analyze(source)?.1)
+}
+
+#[cfg(test)]
 fn normalize(source: &str) -> Option<(String, Vec<(String, String)>)> {
-    let mut file = syn::parse_file(source).ok()?;
-    let mut literals = Literals::default();
-    literals.visit_file_mut(&mut file);
-    Some((file.into_token_stream().to_string(), literals.0))
+    Some(analyze(source)?.0)
 }
 
 pub fn write_server(dev_dir: &Path, values: &BTreeMap<String, String>) -> std::io::Result<()> {

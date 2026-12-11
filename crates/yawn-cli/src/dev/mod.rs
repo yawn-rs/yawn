@@ -59,6 +59,11 @@ enum Cmd {
     },
     /// `r` in the TUI
     Reload,
+    TailwindDone {
+        rev: u64,
+        tw: tailwind::Tailwind,
+        built: Result<tailwind::Built, String>,
+    },
     Stop,
 }
 
@@ -70,7 +75,20 @@ enum CargoMsg {
 struct Finished {
     run: std::io::Result<cargo::CargoRun>,
     wasm: Option<(PathBuf, bool)>,
-    exe: Option<PathBuf>,
+    exe: Option<(PathBuf, bool)>,
+}
+
+enum ClientStage {
+    Done(bool, Duration, Option<Duration>),
+    NeedsBindgen {
+        run_dur: Duration,
+        wasm_path: PathBuf,
+        out: PathBuf,
+        tool: wasm_bindgen::Tool,
+        demangle: bool,
+        remove_names: bool,
+        keep_linker_exports: bool,
+    },
 }
 
 struct CargoDone {
@@ -112,11 +130,14 @@ struct Dev {
     rx: Receiver<Cmd>,
     tx: Sender<Cmd>,
     build_kill: Arc<KillGroup>,
+    warm_kill: Arc<KillGroup>,
     server_kill: Arc<KillGroup>,
     stop: Arc<AtomicBool>,
     server: Option<ServerProc>,
     loading: Option<loading::Loading>,
     tailwind: Option<tailwind::Tailwind>,
+    tailwind_running: bool,
+    tailwind_pending: bool,
     r#gen: u64,
     server_exe: Option<PathBuf>,
     server_rebuilt: bool,
@@ -125,6 +146,10 @@ struct Dev {
     lanes: [Option<Arc<Mutex<replay::Lane>>>; 2],
     dynamic: Option<dynamic::Dynamic>,
     dropped_dynamic: bool,
+    retry_exports: bool,
+    needs_prewarm: bool,
+    needs_remember: bool,
+    prewarm_job: Option<std::thread::JoinHandle<dynamic::Dynamic>>,
     warmed: bool,
     rev: u64,
     pending: ChangeSet,
@@ -182,13 +207,20 @@ impl Dev {
             lanes,
             dynamic,
             dropped_dynamic: false,
+            retry_exports: false,
+            needs_prewarm: false,
+            needs_remember: false,
+            prewarm_job: None,
             warmed: false,
             build_kill: Arc::new(KillGroup::default()),
+            warm_kill: Arc::new(KillGroup::default()),
             server_kill: Arc::new(KillGroup::default()),
             stop: Arc::new(AtomicBool::new(false)),
             server: None,
             loading: None,
             tailwind: None,
+            tailwind_running: false,
+            tailwind_pending: false,
             r#gen: 0,
             server_exe: None,
             server_rebuilt: false,
@@ -230,10 +262,16 @@ impl Dev {
         let _dev = yawn_rsx::project::DevMark::new(&self.project.root);
         // Shutdown: abort a running build and wake the loop
         {
-            let (stop, kill, tx) = (self.stop.clone(), self.build_kill.clone(), self.tx.clone());
+            let (stop, kill, warm_kill, tx) = (
+                self.stop.clone(),
+                self.build_kill.clone(),
+                self.warm_kill.clone(),
+                self.tx.clone(),
+            );
             self.sink.shutdown().on_shutdown(move || {
                 stop.store(true, Ordering::SeqCst);
                 kill.kill();
+                warm_kill.kill();
                 let _ = tx.send(Cmd::Stop);
             });
         }
@@ -316,6 +354,31 @@ impl Dev {
                     );
                 }
             }
+            Cmd::TailwindDone { rev, tw, built } => {
+                self.tailwind_running = false;
+                if self.tailwind.is_none() {
+                    self.tailwind = Some(tw);
+                }
+                match built {
+                    Ok(b) => {
+                        self.log(
+                            Level::Info,
+                            "tailwind",
+                            format!("css built in {}", fmt_duration(b.duration)),
+                        );
+                        if b.changed {
+                            self.send_control(&format!("css {rev} {}", config::TAILWIND_URL));
+                        }
+                    }
+                    Err(e) => {
+                        self.log(Level::Error, "tailwind", &e);
+                    }
+                }
+                if self.tailwind_pending && !self.stopping() {
+                    self.tailwind_pending = false;
+                    self.spawn_tailwind_bg(self.rev);
+                }
+            }
             Cmd::Server { r#gen, line, err } if r#gen == self.r#gen => self.server_line(&line, err),
             Cmd::ServerExit { r#gen, status } if r#gen == self.r#gen => {
                 self.server = None;
@@ -369,7 +432,19 @@ impl Dev {
                         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
                     )
                 {
-                    let _ = raw_tx.send(ev.paths);
+                    let gone = ev
+                        .paths
+                        .iter()
+                        .any(|p| p.extension().is_some_and(|e| e == "rsx") && !p.exists());
+                    if gone {
+                        let tx = raw_tx.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(250));
+                            let _ = tx.send(ev.paths);
+                        });
+                    } else {
+                        let _ = raw_tx.send(ev.paths);
+                    }
                 }
             })?;
         let root = &self.project.root;
@@ -425,7 +500,32 @@ impl Dev {
         Ok(())
     }
 
+    fn spawn_tailwind_bg(&mut self, rev: u64) -> bool {
+        let Some(tw) = self.tailwind.take() else {
+            return false;
+        };
+        self.tailwind_running = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let built = tw.build();
+            let _ = tx.send(Cmd::TailwindDone { rev, tw, built });
+        });
+        true
+    }
+
+    fn join_prewarm(&mut self) {
+        if let Some(handle) = self.prewarm_job.take()
+            && let Ok(d) = handle.join()
+        {
+            self.dynamic = Some(d);
+        }
+    }
+
     fn cycle(&mut self, mut cs: ChangeSet) {
+        if !cs.initial {
+            self.warm_kill.kill();
+        }
+        self.join_prewarm();
         self.literal_patch = false;
         self.module_swap = false;
         self.cycle_saves = self.saves_seen.load(Ordering::SeqCst);
@@ -466,14 +566,34 @@ impl Dev {
                 Err(e) => self.log(Level::Error, "dev", e.to_string()),
             }
             self.tailwind = None;
+            self.tailwind_pending = false;
         }
         let mut ok = true;
         let mut errors = Vec::new();
         let mut tailwind_changed = false;
         let tailwind_due =
             self.project.config.tailwind.enabled && (cs.needs_tailwind() || cs.restart);
+        if tailwind_due && self.tailwind_running {
+            self.tailwind_pending = true;
+        }
+        let tailwind_due = tailwind_due && !self.tailwind_running;
+        if tailwind_due && cs.needs_build() && self.tailwind.is_none() {
+            let log = |m: &str| {
+                self.sink.log(Level::Info, "tailwind", m);
+            };
+            if let Ok(prepared) = tailwind::Tailwind::prepare(
+                &self.project.root,
+                &self.project.dist,
+                &self.project.config.tailwind,
+                &log,
+            ) {
+                self.tailwind = Some(prepared);
+            }
+        }
         let overlap =
             tailwind_due && cs.needs_build() && self.tailwind.is_some() && !self.superseded();
+        let bg_tailwind =
+            overlap && !cs.initial && !cs.server && !cs.restart && self.server.is_some();
         if tailwind_due && !overlap {
             match self.run_tailwind() {
                 Ok(changed) => tailwind_changed = changed,
@@ -490,7 +610,16 @@ impl Dev {
         if self.superseded() && cs.needs_build() {
             return self.carry_over(cs);
         }
-        if overlap {
+        if bg_tailwind {
+            self.spawn_tailwind_bg(rev);
+            ok = self.build(&cs, &mut errors);
+            if self.stopping() {
+                return;
+            }
+            if self.superseded() {
+                return self.carry_over(cs);
+            }
+        } else if overlap {
             let tw = self.tailwind.take().expect("checked above");
             self.progress(0, 0, "tailwind", true);
             let (built, build_ok) = std::thread::scope(|scope| {
@@ -548,6 +677,21 @@ impl Dev {
         }
         if self.server.is_none() && !self.start_server() {
             return;
+        }
+        if self.needs_prewarm || self.needs_remember {
+            let do_prewarm = std::mem::take(&mut self.needs_prewarm);
+            let do_remember = std::mem::take(&mut self.needs_remember);
+            if let Some(mut d) = self.dynamic.take() {
+                self.prewarm_job = Some(std::thread::spawn(move || {
+                    if do_remember {
+                        d.remember();
+                    }
+                    if do_prewarm {
+                        d.prewarm_native();
+                    }
+                    d
+                }));
+            }
         }
         if !server_changed {
             if self.literal_patch && !cs.asset {
@@ -644,24 +788,50 @@ impl Dev {
         let mut timings = Vec::new();
 
         let mut rsx_ok = true;
+        let mut fast_plain_used = false;
         if cs.client {
             let rsx_t = Instant::now();
-            rsx_ok = self.compile_rsx(errors, &mut counts);
-            if rsx_ok {
+            let fast_written = if !cs.initial && !cs.restart && !cs.server && !cs.manual {
+                let files: Vec<PathBuf> = cs.files.iter().cloned().collect();
+                rsx::refresh_plain(&self.project.root, &files)
+            } else {
+                None
+            };
+            if let Some(written) = fast_written {
+                fast_plain_used = true;
+                if written > 0 {
+                    self.log(Level::Debug, "rsx", format!("refreshed {written} mirrored file(s)"));
+                }
                 timings.push(format!("rsx {}", fmt_duration(rsx_t.elapsed())));
             } else {
-                ok = false;
+                rsx_ok = self.compile_rsx(errors, &mut counts);
+                if rsx_ok {
+                    timings.push(format!("rsx {}", fmt_duration(rsx_t.elapsed())));
+                } else {
+                    ok = false;
+                }
             }
         }
-        let snapshot = (cs.client && rsx_ok)
-            .then(|| {
-                literals::Snapshot::read(
+        let mut pending_snapshot = None;
+        let mut snapshot = None;
+        if cs.client && rsx_ok {
+            if cs.initial {
+                let root = self.project.root.clone();
+                let libs = self.project.libs.clone();
+                let mut cache = std::mem::take(&mut self.snapshot_cache);
+                pending_snapshot = Some(std::thread::spawn(move || {
+                    let t = Instant::now();
+                    let read = literals::Snapshot::read(&root, &libs, &mut cache);
+                    (read, cache, t.elapsed())
+                }));
+            } else {
+                snapshot = literals::Snapshot::read(
                     &self.project.root,
                     &self.project.libs,
                     &mut self.snapshot_cache,
-                )
-            })
-            .flatten();
+                );
+            }
+        }
         let patch = if !cs.initial
             && !cs.server
             && !cs.restart
@@ -700,7 +870,7 @@ impl Dev {
             }
         }
         self.server_rebuilt = need_server && !cs.server;
-        if (cs.initial || cs.restart || (cs.server && cs.client))
+        if (cs.restart || (!cs.initial && cs.server && cs.client))
             && let Some(d) = self.dynamic.as_mut()
         {
             d.reset_exports();
@@ -807,8 +977,35 @@ impl Dev {
                         .collect();
                     let dist = self.project.dist.clone();
                     let blocked = leaves.iter().any(|l| d.native_blocked(&l.dir));
+                    let body_only = leaves.iter().all(|l| !l.sig);
                     let side = |d: &mut dynamic::Dynamic| {
                         if overlay_wasm {
+                            if body_only && recs.iter().all(Option::is_some) {
+                                let mut out = Vec::new();
+                                let mut all_patched = true;
+                                for (leaf, rec) in leaves.iter().zip(&recs) {
+                                    let mut seen = Vec::new();
+                                    let r = if leaf.server_only {
+                                        Ok(())
+                                    } else {
+                                        d.build_side_patch_overlaid(
+                                            leaf,
+                                            rec.as_ref().expect("checked above"),
+                                            &dist,
+                                            &kill,
+                                            &mut |p| seen.push(p.clone()),
+                                        )
+                                    };
+                                    if r.is_err() {
+                                        all_patched = false;
+                                        break;
+                                    }
+                                    out.push((seen, r));
+                                }
+                                if all_patched {
+                                    return out;
+                                }
+                            }
                             let mut seen = Vec::new();
                             let r = match &wasm_map {
                                 Some(map) => {
@@ -890,6 +1087,30 @@ impl Dev {
                             let job = scope.spawn(|| {
                                 let mut out = Vec::new();
                                 if overlay_native {
+                                    if body_only && recs.iter().all(Option::is_some) {
+                                        let mut patched = Vec::new();
+                                        let mut all_patched = true;
+                                        for (leaf, rec) in leaves.iter().zip(&recs) {
+                                            let mut seen = Vec::new();
+                                            let r = patch::native_patch_with_overlay(
+                                                &root,
+                                                &dev_dir,
+                                                leaf,
+                                                rec.as_ref().expect("checked above"),
+                                                &nov,
+                                                &kill,
+                                                &mut |p| seen.push(p.clone()),
+                                            );
+                                            if r.is_err() {
+                                                all_patched = false;
+                                                break;
+                                            }
+                                            patched.push((seen, r));
+                                        }
+                                        if all_patched {
+                                            return patched;
+                                        }
+                                    }
                                     let mut seen = Vec::new();
                                     let r = match &native_map {
                                         Some(map) => dynamic::Dynamic::native_overlay_chain(
@@ -1038,7 +1259,86 @@ impl Dev {
                                                 )
                                             }
                                             None => {
-                                                d.link_native(leaf, &rlib, &self.project.dev_dir)
+                                                let krate = overlay::crate_name(&leaf.package);
+                                                let support_dir = self
+                                                    .project
+                                                    .dev_dir
+                                                    .join("native-patch-ov")
+                                                    .join(&leaf.dir);
+                                                let ov_rlib = overlay_native
+                                                    .then(|| nov.rlib(&krate))
+                                                    .flatten();
+                                                let r = if let Some(ov) = ov_rlib.as_deref()
+                                                    && let Some(dir) =
+                                                        overlay::prepare_native_support_dir(
+                                                            &rlib,
+                                                            ov,
+                                                            &support_dir,
+                                                        ) {
+                                                    d.link_native_parts(
+                                                        &leaf.dir,
+                                                        &[(rlib.clone(), false), (dir, true)],
+                                                        &self.project.dev_dir,
+                                                    )
+                                                } else {
+                                                    d.link_native(
+                                                        leaf,
+                                                        &rlib,
+                                                        &self.project.dev_dir,
+                                                    )
+                                                };
+                                                if overlay_native
+                                                    && matches!(
+                                                        r,
+                                                        Err(dynamic::SideError::Fallback(_))
+                                                    )
+                                                    && let Some(map) = &native_map
+                                                {
+                                                    let mut retry_seen = Vec::new();
+                                                    match dynamic::Dynamic::native_overlay_chain(
+                                                        &self.project.dev_dir,
+                                                        &nov,
+                                                        &own,
+                                                        map,
+                                                        &leaves,
+                                                        &kill,
+                                                        &mut |p| retry_seen.push(p.clone()),
+                                                    ) {
+                                                        Ok(list) => {
+                                                            let parts: Vec<(
+                                                                std::path::PathBuf,
+                                                                bool,
+                                                            )> = list
+                                                                .iter()
+                                                                .map(|(_, r, full)| {
+                                                                    (r.clone(), !full)
+                                                                })
+                                                                .collect();
+                                                            let key = list
+                                                                .iter()
+                                                                .filter(|(_, _, full)| *full)
+                                                                .filter_map(|(name, _, _)| {
+                                                                    leaves.iter().find(|l| {
+                                                                        overlay::crate_name(
+                                                                            &l.package,
+                                                                        ) == *name
+                                                                    })
+                                                                })
+                                                                .map(|l| l.dir.clone())
+                                                                .collect::<Vec<_>>()
+                                                                .join("+");
+                                                            batch_done = true;
+                                                            d.link_native_parts(
+                                                                &key,
+                                                                &parts,
+                                                                &self.project.dev_dir,
+                                                            )
+                                                        }
+                                                        Err(e) => Err(e),
+                                                    }
+                                                } else {
+                                                    r
+                                                }
                                             }
                                         };
                                         (seen, r)
@@ -1123,6 +1423,9 @@ impl Dev {
             self.dynamic = Some(d);
         }
         self.module_swap = sided;
+        if ok && sided && fast_plain_used && !need_server {
+            yawn_rsx::project::refresh_project_stamp(&self.project.root);
+        }
         let client = cs.client && rsx_ok && !patched && !sided;
         let server = need_server && !self.stopping();
         if client || server {
@@ -1141,6 +1444,12 @@ impl Dev {
                         || (e.contains("couldn't find file") && e.contains("crates/"))
                 })
             {
+                errors.truncate(mark);
+                counts = counts_before;
+                done = self.run_cargo(client, server, errors, &mut counts);
+            }
+            if self.retry_exports {
+                self.retry_exports = false;
                 errors.truncate(mark);
                 counts = counts_before;
                 done = self.run_cargo(client, server, errors, &mut counts);
@@ -1168,6 +1477,13 @@ impl Dev {
             if let Some(t) = done.server {
                 timings.push(format!("server cargo {}", fmt_duration(t)));
             }
+        }
+        if let Some(handle) = pending_snapshot.take()
+            && let Ok((read, cache, took)) = handle.join()
+        {
+            self.snapshot_cache = cache;
+            snapshot = read;
+            timings.push(format!("literals {} (background)", fmt_duration(took)));
         }
         if ok && server {
             if let Some(d) = self.dynamic.as_mut() {
@@ -1222,7 +1538,8 @@ impl Dev {
                     }
                 }
             }
-            dynamic::warm(self.project.dev_dir.clone(), jobs);
+            self.warm_kill.clear();
+            dynamic::warm(self.project.dev_dir.clone(), jobs, self.warm_kill.clone());
         }
         for line in huss_core::profile::take().iter().filter(|l| !l.contains(" native-rustc ")) {
             self.log(Level::Info, "profile", line.trim_start_matches("SIDE-PROF "));
@@ -1416,6 +1733,10 @@ impl Dev {
             &["rustc", "--bin", &package, "--config", "profile.dev.opt-level=0"],
             Some(SERVER_TARGET_DIR),
         );
+        if client && server && cargo_is_nightly() {
+            client_args.extend(["-Z".into(), "fine-grain-locking".into()]);
+            server_args.extend(["-Z".into(), "fine-grain-locking".into()]);
+        }
         if let Some(d) = &self.dynamic
             && let Some(arg) = d.server_link_arg()
         {
@@ -1462,7 +1783,7 @@ impl Dev {
                                     wasm = Some((f.clone(), a.fresh));
                                 }
                             } else if a.name == package {
-                                exe = a.executable.clone().or(exe.take());
+                                exe = a.executable.clone().map(|p| (p, a.fresh)).or(exe.take());
                             }
                             if let Some(l) = &lane
                                 && let Ok(mut l) = l.try_lock()
@@ -1507,6 +1828,12 @@ impl Dev {
             }
             drop(tx);
             let mut cut = false;
+            let mut pending_bindgen: Option<(
+                Duration,
+                PathBuf,
+                PathBuf,
+                std::thread::ScopedJoinHandle<'_, (Result<(), String>, Duration)>,
+            )> = None;
             loop {
                 // a newer save makes this build pointless: stop cargo, the next cycle starts at once
                 if !cut && self.superseded() {
@@ -1545,9 +1872,37 @@ impl Dev {
                     CargoMsg::Done(label, result) => {
                         let Finished { run, wasm, exe } = *result;
                         if label == "client" {
-                            let r = self.finish_client(run, wasm, errors, counts);
-                            done.ok &= r.0;
-                            done.client = Some(r);
+                            match self.prepare_client(run, wasm, errors, counts) {
+                                ClientStage::Done(ok, cargo_t, bg_t) => {
+                                    done.ok &= ok;
+                                    done.client = Some((ok, cargo_t, bg_t));
+                                }
+                                ClientStage::NeedsBindgen {
+                                    run_dur,
+                                    wasm_path,
+                                    out,
+                                    tool,
+                                    demangle,
+                                    remove_names,
+                                    keep_linker_exports,
+                                } => {
+                                    self.progress(0, 0, "client: wasm-bindgen", true);
+                                    let w = wasm_path.clone();
+                                    let o = out.clone();
+                                    let handle = scope.spawn(move || {
+                                        let t = Instant::now();
+                                        let opts = wasm_bindgen::Options {
+                                            out_name: CLIENT_BUNDLE,
+                                            demangle,
+                                            remove_names,
+                                            keep_linker_exports,
+                                        };
+                                        let r = wasm_bindgen::run(&tool, &w, &o, &opts);
+                                        (r, t.elapsed())
+                                    });
+                                    pending_bindgen = Some((run_dur, wasm_path, out, handle));
+                                }
+                            }
                         } else {
                             let r = self.finish_server(run, exe, errors, counts);
                             done.ok &= r.0;
@@ -1555,6 +1910,16 @@ impl Dev {
                         }
                     }
                 }
+            }
+            if let Some((run_dur, wasm_path, out, handle)) = pending_bindgen {
+                let (result, bg_dur) = handle.join().unwrap_or_else(|_| {
+                    (Err("wasm-bindgen thread panicked".into()), Duration::ZERO)
+                });
+                let r = self.finalize_client_bindgen(
+                    run_dur, bg_dur, result, &wasm_path, &out, errors, counts,
+                );
+                done.ok &= r.0;
+                done.client = Some(r);
             }
         });
         yawn_rsx::manifest::sync_lock_back(&root);
@@ -1569,25 +1934,37 @@ impl Dev {
         done
     }
 
-    fn finish_client(
+    fn prepare_client(
         &mut self,
         run: std::io::Result<cargo::CargoRun>,
         wasm: Option<(PathBuf, bool)>,
         errors: &mut Vec<String>,
         counts: &mut (u32, u32),
-    ) -> (bool, Duration, Option<Duration>) {
+    ) -> ClientStage {
         let run = match run {
             Ok(r) => r,
             Err(e) => {
                 errors.push(e.to_string());
                 self.log(Level::Error, "client", e.to_string());
-                return (false, Duration::ZERO, None);
+                return ClientStage::Done(false, Duration::ZERO, None);
             }
         };
         if self.stopping() || self.superseded() {
-            return (false, run.duration, None);
+            return ClientStage::Done(false, run.duration, None);
         }
         if !run.ok && run.errors == 0 && self.dynamic.is_some() {
+            if let Some(d) = self.dynamic.as_mut()
+                && d.exports_reused
+            {
+                d.reset_exports();
+                self.retry_exports = true;
+                self.log(
+                    Level::Debug,
+                    "client",
+                    "cached export list failed to link; resetting exports and retrying",
+                );
+                return ClientStage::Done(false, run.duration, None);
+            }
             let why = run.other.iter().rev().find(|l| !l.starts_with("warning")).cloned();
             self.log(
                 Level::Info,
@@ -1599,7 +1976,7 @@ impl Dev {
             );
             self.dynamic = None;
             self.dropped_dynamic = true;
-            return (false, run.duration, None);
+            return ClientStage::Done(false, run.duration, None);
         }
         if !run.ok {
             if run.errors == 0 {
@@ -1619,63 +1996,109 @@ impl Dev {
                     );
                 }
             }
-            return (false, run.duration, None);
+            return ClientStage::Done(false, run.duration, None);
         }
-        let Some((wasm_path, _)) = wasm else {
+        let Some((wasm_path, wasm_fresh)) = wasm else {
             let msg = "cargo built no wasm module: the project needs a library (src/lib.rs, or src/main.rsx)";
             errors.push(msg.into());
             self.log(Level::Error, "client", msg);
             counts.0 += 1;
-            return (false, run.duration, None);
+            return ClientStage::Done(false, run.duration, None);
         };
 
         let out = self.project.dist.join("pkg");
+        let bundle_current =
+            bundle_is_current(&wasm_path, &out.join(format!("{CLIENT_BUNDLE}_bg.wasm")));
         let mut relinked = false;
         if let Some(mut d) = self.dynamic.take() {
-            let kill = self.build_kill.clone();
-            let result = match self.lanes[0].as_ref() {
-                Some(lane) => {
-                    let mut lane = lane.lock().unwrap_or_else(|e| e.into_inner());
-                    let root = lane.recorded_root();
-                    d.refresh_exports(
-                        &mut |krate| lane.recorded(krate).map(|r| r.out_dir),
-                        root,
-                        &wasm_path,
-                        &kill,
-                    )
+            if wasm_fresh && d.exports_reused && bundle_current {
+                self.log(Level::Debug, "client", "exports unchanged (cached), skipping scan");
+            } else {
+                let kill = self.build_kill.clone();
+                let result = match self.lanes[0].as_ref() {
+                    Some(lane) => {
+                        let mut lane = lane.lock().unwrap_or_else(|e| e.into_inner());
+                        let root = lane.recorded_root();
+                        d.refresh_exports(
+                            &mut |krate| lane.recorded(krate).map(|r| r.out_dir),
+                            root,
+                            &wasm_path,
+                            &kill,
+                        )
+                    }
+                    None => Ok(false),
+                };
+                match result {
+                    Ok(r) => relinked = r,
+                    Err(e) => self.log(Level::Debug, "client", format!("exports: {e}")),
                 }
-                None => Ok(false),
-            };
-            match result {
-                Ok(r) => relinked = r,
-                Err(e) => self.log(Level::Debug, "client", format!("exports: {e}")),
-            }
-            for note in std::mem::take(&mut d.notes) {
-                self.log(Level::Warn, "client", note);
+                for note in std::mem::take(&mut d.notes) {
+                    self.log(Level::Warn, "client", note);
+                }
             }
             self.dynamic = Some(d);
         }
         // `fresh` isn't enough: another cargo may have built the wasm just before this run
-        if !relinked && bundle_is_current(&wasm_path, &out.join(format!("{CLIENT_BUNDLE}_bg.wasm")))
-        {
+        if !relinked && bundle_current {
             self.log(Level::Debug, "client", "wasm unchanged, skipping wasm-bindgen");
             if let Some(mut d) = self.dynamic.take() {
                 if !out.join("dyn").join("manifest.json").is_file() {
                     let _ = d.reset(&self.project.dist);
                 }
                 dynamic::patch_glue(&out);
-                d.remember();
+                self.needs_remember = true;
                 self.dynamic = Some(d);
             }
-            return (true, run.duration, None);
+            return ClientStage::Done(true, run.duration, None);
         }
-        self.progress(0, 0, "client: wasm-bindgen", true);
-        let t = Instant::now();
-        let result = self.bindgen(&wasm_path, &out);
+        if self.bindgen.is_none() {
+            let log = |m: &str| {
+                self.sink.log(Level::Info, "wasm-bindgen", m);
+            };
+            match wasm_bindgen::tool(&self.project.root, &log) {
+                Ok(tool) => self.bindgen = Some(tool),
+                Err(msg) => {
+                    errors.push(msg.clone());
+                    self.log(Level::Error, "wasm-bindgen", msg);
+                    counts.0 += 1;
+                    return ClientStage::Done(false, run.duration, None);
+                }
+            }
+        }
+        if let Err(e) = std::fs::create_dir_all(&out) {
+            let msg = format!("cannot create {}: {e}", out.display());
+            errors.push(msg.clone());
+            self.log(Level::Error, "wasm-bindgen", msg);
+            counts.0 += 1;
+            return ClientStage::Done(false, run.duration, None);
+        }
+        ClientStage::NeedsBindgen {
+            run_dur: run.duration,
+            wasm_path,
+            out,
+            tool: self.bindgen.as_ref().expect("just set").clone(),
+            demangle: !self.split_wasm(),
+            // YAWN_WASM_NAMES=1 keeps the name section
+            remove_names: !self.split_wasm() && std::env::var_os("YAWN_WASM_NAMES").is_none(),
+            keep_linker_exports: self.dynamic.is_some(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_client_bindgen(
+        &mut self,
+        run_dur: Duration,
+        bg_dur: Duration,
+        result: Result<(), String>,
+        wasm_path: &Path,
+        out: &Path,
+        errors: &mut Vec<String>,
+        counts: &mut (u32, u32),
+    ) -> (bool, Duration, Option<Duration>) {
         match result {
             Ok(()) => {
                 if let Some(mut d) = self.dynamic.take() {
-                    if !dynamic::patch_glue(&out) {
+                    if !dynamic::patch_glue(out) {
                         self.log(
                             Level::Info,
                             "client",
@@ -1685,7 +2108,7 @@ impl Dev {
                         if let Err(e) = d.reset(&self.project.dist) {
                             self.log(Level::Warn, "client", format!("dynamic modules: {e}"));
                         }
-                        d.remember();
+                        self.needs_remember = true;
                         self.dynamic = Some(d);
                     }
                 }
@@ -1693,15 +2116,15 @@ impl Dev {
                     let log = |m: &str| {
                         self.sink.log(Level::Info, "split", m);
                     };
-                    crate::split::apply(&out, &wasm_path, &log, true);
+                    crate::split::apply(out, wasm_path, &log, true);
                 }
-                (true, run.duration, Some(t.elapsed()))
+                (true, run_dur, Some(bg_dur))
             }
             Err(msg) => {
                 errors.push(msg.clone());
                 self.log(Level::Error, "wasm-bindgen", msg);
                 counts.0 += 1;
-                (false, run.duration, Some(t.elapsed()))
+                (false, run_dur, Some(bg_dur))
             }
         }
     }
@@ -1711,29 +2134,10 @@ impl Dev {
         std::env::var_os("YAWN_DEV_SPLIT").is_some_and(|v| v != "0")
     }
 
-    fn bindgen(&mut self, wasm: &std::path::Path, out: &std::path::Path) -> Result<(), String> {
-        if self.bindgen.is_none() {
-            let log = |m: &str| {
-                self.sink.log(Level::Info, "wasm-bindgen", m);
-            };
-            self.bindgen = Some(wasm_bindgen::tool(&self.project.root, &log)?);
-        }
-        std::fs::create_dir_all(out)
-            .map_err(|e| format!("cannot create {}: {e}", out.display()))?;
-        let options = wasm_bindgen::Options {
-            out_name: CLIENT_BUNDLE,
-            demangle: !self.split_wasm(),
-            // YAWN_WASM_NAMES=1 keeps the name section
-            remove_names: !self.split_wasm() && std::env::var_os("YAWN_WASM_NAMES").is_none(),
-            keep_linker_exports: self.dynamic.is_some(),
-        };
-        wasm_bindgen::run(self.bindgen.as_ref().expect("just set"), wasm, out, &options)
-    }
-
     fn finish_server(
         &mut self,
         run: std::io::Result<cargo::CargoRun>,
-        exe: Option<PathBuf>,
+        exe: Option<(PathBuf, bool)>,
         errors: &mut Vec<String>,
         counts: &mut (u32, u32),
     ) -> (bool, Duration) {
@@ -1751,6 +2155,18 @@ impl Dev {
         }
         if !run.ok || self.stopping() {
             if !run.ok && run.errors == 0 {
+                if let Some(d) = self.dynamic.as_mut()
+                    && d.exports_reused
+                {
+                    d.reset_exports();
+                    self.retry_exports = true;
+                    self.log(
+                        Level::Debug,
+                        "server",
+                        "cached export list failed to link; resetting exports and retrying",
+                    );
+                    return (false, run.duration);
+                }
                 for l in run.other.iter().filter(|l| !l.starts_with("warning")).take(6) {
                     errors.push(l.clone());
                     self.log(Level::Error, "server", l);
@@ -1760,9 +2176,17 @@ impl Dev {
             return (false, run.duration);
         }
         match exe {
-            Some(e) => {
+            Some((e, exe_fresh)) => {
                 if let Some(mut d) = self.dynamic.take() {
-                    if let Some(lane) = self.lanes[1].as_ref() {
+                    if exe_fresh && d.exports_reused {
+                        d.set_app_exe(&e);
+                        self.log(
+                            Level::Debug,
+                            "server",
+                            "exports unchanged (cached), skipping scan",
+                        );
+                        self.needs_prewarm = true;
+                    } else if let Some(lane) = self.lanes[1].as_ref() {
                         let mut lane = lane.lock().unwrap_or_else(|x| x.into_inner());
                         let bin = e
                             .file_stem()
@@ -1783,7 +2207,7 @@ impl Dev {
                             ),
                             Err(err) => self.log(Level::Debug, "server", format!("exports: {err}")),
                         }
-                        d.prewarm_native();
+                        self.needs_prewarm = true;
                     }
                     self.dynamic = Some(d);
                 }
@@ -1995,4 +2419,16 @@ impl Dev {
         };
         self.log(level, "server", line);
     }
+}
+
+fn cargo_is_nightly() -> bool {
+    static NIGHTLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NIGHTLY.get_or_init(|| {
+        std::process::Command::new("cargo")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|v| v.contains("nightly"))
+    })
 }

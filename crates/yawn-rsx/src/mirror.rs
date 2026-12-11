@@ -57,9 +57,11 @@ pub fn generated(root: &Path, text: String, unit: &str) -> String {
         .unwrap_or_else(|| root.join("src"));
     crate::hotfn::set_tag(&tag_for(root));
     crate::hotfn::PUBLICIZE.store(true, std::sync::atomic::Ordering::Relaxed);
-    let out = crate::hotfn::transform(&text, &dir, unit)
-        .or_else(|| crate::hotfn::statics_only(&text, unit))
-        .unwrap_or(text);
+    let out = publicize_wasm_thread_locals(
+        crate::hotfn::transform(&text, &dir, unit)
+            .or_else(|| crate::hotfn::statics_only(&text, unit))
+            .unwrap_or(text),
+    );
     if let Ok(mut c) = cache().lock() {
         c.insert(PathBuf::from(unit), (key, Some(out.clone())));
     }
@@ -167,7 +169,8 @@ fn transformed(root: &Path, file: &Path, tag: &str) -> Option<String> {
     let unit = file.strip_prefix(root.join("src")).ok()?.to_string_lossy().into_owned();
     crate::hotfn::set_tag(tag);
     crate::hotfn::PUBLICIZE.store(true, std::sync::atomic::Ordering::Relaxed);
-    let out = crate::hotfn::transform(&text, file.parent()?, &unit);
+    let out =
+        crate::hotfn::transform(&text, file.parent()?, &unit).map(publicize_wasm_thread_locals);
     if let Ok(mut c) = cache().lock() {
         c.insert(file.to_path_buf(), (key, out.clone()));
     }
@@ -236,4 +239,137 @@ pub fn write_all(root: &Path, keep: &mut Vec<PathBuf>) -> std::io::Result<usize>
         }
     }
     Ok(written)
+}
+
+/// Fast path for incremental edits that only touch existing mirrored `.rs` files (outside
+/// `src/api/`): updates their mirror files in place without re-scanning `.rsx` files or running
+/// `split::apply`. Returns `None` if a full `compile_project` is needed instead.
+pub fn refresh_plain(root: &Path, files: &[PathBuf]) -> Option<usize> {
+    if files.is_empty() || !active(root) {
+        return None;
+    }
+    let tag = tag_for(root);
+    let mut pending: Vec<(PathBuf, String, bool)> = Vec::with_capacity(files.len());
+    for rel in files {
+        if rel.extension().is_none_or(|e| e != "rs") || rel.starts_with("src/api") {
+            return None;
+        }
+        let abs = if rel.is_absolute() { rel.clone() } else { root.join(rel) };
+        if !abs.is_file() {
+            return None;
+        }
+        let to = mirrored(root, &abs)?;
+        if !to.is_file() {
+            return None;
+        }
+        let old = fs::read_to_string(&to).ok()?;
+        let new = transformed(root, &abs, &tag)?;
+        if mod_lines(&old) != mod_lines(&new) {
+            return None;
+        }
+        let changed = old != new;
+        pending.push((to, new, changed));
+    }
+    let mut written = 0;
+    for (to, text, changed) in pending {
+        if changed {
+            fs::write(&to, text).ok()?;
+            written += 1;
+        }
+    }
+    Some(written)
+}
+
+fn mod_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| {
+            l.starts_with("mod ")
+                || l.starts_with("pub mod ")
+                || l.starts_with("pub(crate) mod ")
+                || l.starts_with("#[path")
+        })
+        .collect()
+}
+
+/// `huss_transform` turns module-level `thread_local! { static X: ... }` into
+/// `#[cfg(target_arch = "wasm32")] thread_local! { static X: ... } #[cfg(not(target_arch = "wasm32"))] ... pub static X: ...`,
+/// leaving the `wasm32` `thread_local!` private so `wasm-patch` (`extern crate host; pub use host::*;`)
+/// cannot resolve `X`. Promote `static X:` to `pub static X:` inside the `wasm32` `thread_local!`
+/// whenever the native counterpart on the same line is `pub static X:`.
+fn publicize_wasm_thread_locals(text: String) -> String {
+    const MARK: &str = "#[cfg(target_arch = \"wasm32\")] thread_local! {";
+    const NATIVE: &str = "} #[cfg(not(target_arch = \"wasm32\"))]";
+    if !text.contains(MARK) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find(MARK) {
+        out.push_str(&rest[..start]);
+        let after_mark = &rest[start + MARK.len()..];
+        let Some(end) = after_mark.find(NATIVE) else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let body = &after_mark[..end];
+        let after_native = &after_mark[end + NATIVE.len()..];
+        let line_end = after_native.find('\n').unwrap_or(after_native.len());
+        let native_line = &after_native[..line_end];
+
+        let mut pub_names: Vec<&str> = Vec::new();
+        let mut scan = native_line;
+        while let Some(pos) = scan.find("pub static ") {
+            let after = &scan[pos + "pub static ".len()..];
+            let name_len = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            if name_len > 0 && after[name_len..].trim_start().starts_with(':') {
+                pub_names.push(&after[..name_len]);
+            }
+            scan = &after[name_len..];
+        }
+
+        out.push_str(MARK);
+        if pub_names.is_empty() {
+            out.push_str(body);
+        } else {
+            let mut fixed = body.to_string();
+            for name in pub_names {
+                let needle = format!("static {name}:");
+                let pub_needle = format!("pub static {name}:");
+                if !fixed.contains(&pub_needle) {
+                    fixed = fixed.replacen(&needle, &pub_needle, 1);
+                }
+            }
+            out.push_str(&fixed);
+        }
+        out.push_str(NATIVE);
+        rest = after_native;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publicizes_module_level_wasm_thread_locals_only() {
+        let input = "\
+#[cfg(target_arch = \"wasm32\")] thread_local! {
+    static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
+} #[cfg(not(target_arch = \"wasm32\"))] #[unsafe(export_name = \"x\")] pub static ACTIVE: DevLocal<i32> = DevLocal::new(|| 0);
+fn f() {
+    #[cfg(target_arch = \"wasm32\")] thread_local! {
+        static SEEN: RefCell<usize> = RefCell::new(0);
+    } #[cfg(not(target_arch = \"wasm32\"))] #[unsafe(export_name = \"y\")] static SEEN: DevLocal<usize> = DevLocal::new(|| 0);
+}
+";
+        let got = publicize_wasm_thread_locals(input.to_string());
+        assert!(got.contains("    pub static ACTIVE: RefCell"), "{got}");
+        assert!(got.contains("        static SEEN: RefCell"), "{got}");
+        assert!(!got.contains("pub static SEEN"), "{got}");
+    }
 }
