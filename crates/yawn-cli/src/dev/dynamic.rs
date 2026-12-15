@@ -1510,7 +1510,12 @@ impl Dynamic {
         if let Some(ov_rlib) = overlay.rlib(&krate) {
             parts.push((ov_rlib, true));
         }
-        self.finish_modules(&leaf.dir, &parts, &dep_dirs, SideEnv { dist, work: &work, lld: &lld, t0 })
+        self.finish_modules(
+            &leaf.dir,
+            &parts,
+            &dep_dirs,
+            SideEnv { dist, work: &work, lld: &lld, t0 },
+        )
     }
 
     /// The linking half of [`build_side`](Self::build_side): the module the page loads, made of the

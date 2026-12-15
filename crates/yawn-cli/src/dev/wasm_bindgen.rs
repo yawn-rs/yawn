@@ -115,7 +115,10 @@ pub fn run(tool: &Tool, wasm: &Path, out: &Path, opts: &Options) -> Result<(), S
                     .arg(wasm)
                     .arg(out)
                     .arg(opts.out_name)
-                    .args([opts.demangle, opts.remove_names, opts.keep_linker_exports].map(|b| if b { "1" } else { "0" }))
+                    .args(
+                        [opts.demangle, opts.remove_names, opts.keep_linker_exports]
+                            .map(|b| if b { "1" } else { "0" }),
+                    )
                     .stdin(std::process::Stdio::null())
                     .output()
                     .ok()
@@ -124,7 +127,10 @@ pub fn run(tool: &Tool, wasm: &Path, out: &Path, opts: &Options) -> Result<(), S
                 Some(o) if o.status.success() => Ok(()),
                 Some(o) => {
                     let text = String::from_utf8_lossy(&o.stderr);
-                    Err(format!("wasm-bindgen failed: {}", text.lines().next().unwrap_or("unknown error")))
+                    Err(format!(
+                        "wasm-bindgen failed: {}",
+                        text.lines().next().unwrap_or("unknown error")
+                    ))
                 }
                 None => run_in_process(wasm, out, opts),
             }

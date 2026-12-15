@@ -890,7 +890,7 @@ fn break_function_cycles(
                     if callee_fns.is_empty() {
                         continue;
                     }
-                    let Some(fns) = edge_bridge(&nodes[i].text, mod_name, &callee_fns) else {
+                    let Some(fns) = edge_bridge(&nodes[i].text, mod_name, callee_fns) else {
                         continue;
                     };
                     // Measure how many nodes are freed from this SCC if we cut `i -> j`.
@@ -996,7 +996,8 @@ fn bridgeable_fns_cached(
 }
 
 fn crate_paths_cached(text: &str) -> std::sync::Arc<Vec<Vec<String>>> {
-    type PathsMemo = std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<Vec<Vec<String>>>>>;
+    type PathsMemo =
+        std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<Vec<Vec<String>>>>>;
     static MEMO: std::sync::OnceLock<PathsMemo> = std::sync::OnceLock::new();
     let memo = MEMO.get_or_init(Default::default);
     let key = text_key(text);

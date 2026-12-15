@@ -62,7 +62,11 @@ export function streamClose(h) { h.closed = true; clearTimeout(h.timer); if (h.e
     }
 
     #[inline(never)]
-    fn open_dyn(url: &str, mut on_message: Box<dyn FnMut(String)>, mut on_state: Box<dyn FnMut(bool)>) {
+    fn open_dyn(
+        url: &str,
+        mut on_message: Box<dyn FnMut(String)>,
+        mut on_state: Box<dyn FnMut(bool)>,
+    ) {
         let owner = ambient::capture_owner();
         let callback = Closure::<dyn FnMut(String)>::new(move |text: String| {
             ambient::run_in_owner(owner, || batch(|| on_message(text)));

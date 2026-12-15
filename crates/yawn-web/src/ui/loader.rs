@@ -185,7 +185,9 @@ async fn in_request<F: Future>(cookies: String, headers: Vec<(String, String)>, 
     use axum::http::{HeaderName, HeaderValue, header::COOKIE};
     let mut parts = axum::http::Request::new(()).into_parts().0;
     for (k, v) in headers {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+        if let (Ok(name), Ok(value)) =
+            (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
+        {
             parts.headers.append(name, value);
         }
     }
@@ -198,7 +200,11 @@ async fn in_request<F: Future>(cookies: String, headers: Vec<(String, String)>, 
 }
 
 #[cfg(all(feature = "json", not(target_arch = "wasm32"), not(feature = "server")))]
-async fn in_request<F: Future>(_cookies: String, _headers: Vec<(String, String)>, f: F) -> F::Output {
+async fn in_request<F: Future>(
+    _cookies: String,
+    _headers: Vec<(String, String)>,
+    f: F,
+) -> F::Output {
     f.await
 }
 

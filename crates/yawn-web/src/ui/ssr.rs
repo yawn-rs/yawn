@@ -209,7 +209,12 @@ mod tests {
     #[test]
     fn renders_html_title_and_head_for_the_request() {
         let page = render(
-            Request { url: "/guilds".into(), locale: "en".into(), cookies: String::new(), headers: Vec::new() },
+            Request {
+                url: "/guilds".into(),
+                locale: "en".into(),
+                cookies: String::new(),
+                headers: Vec::new(),
+            },
             Hello,
         );
         assert_eq!(page.html, "<p>hi /guilds &amp; &lt;you&gt;</p>");

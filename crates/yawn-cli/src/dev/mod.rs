@@ -1015,7 +1015,8 @@ impl Dev {
                             return vec![(Vec::new(), Ok(()))];
                         }
                         if overlay_wasm {
-                            if (body_only || leaves.len() == 1) && recs.iter().all(Option::is_some) {
+                            if (body_only || leaves.len() == 1) && recs.iter().all(Option::is_some)
+                            {
                                 let mut out = Vec::new();
                                 let mut all_patched = true;
                                 for (leaf, rec) in leaves.iter().zip(&recs) {
@@ -1596,7 +1597,11 @@ impl Dev {
         }
         let (before, after) = memory::release();
         if std::env::var_os("YAWN_PROFILE").is_some() && before > 0 {
-            self.log(Level::Info, "profile", format!("memory {} MB -> {} MB", before / 1024, after / 1024));
+            self.log(
+                Level::Info,
+                "profile",
+                format!("memory {} MB -> {} MB", before / 1024, after / 1024),
+            );
         }
         if ok {
             self.log(
