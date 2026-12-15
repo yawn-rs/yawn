@@ -100,6 +100,16 @@ pub fn set_html(id: &str, html: &str, text: &str, selection: Option<Selection>, 
     let _ = (id, html, text, selection, focus);
 }
 
+pub fn place_caret_at(id: &str, x: f64, y: f64) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return glue::box_place_caret(id, x, y);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (id, x, y);
+        false
+    }
+}
+
 /// Makes a `<textarea>` as tall as its text, so it never scrolls inside itself
 pub fn autosize(id: &str) {
     #[cfg(target_arch = "wasm32")]

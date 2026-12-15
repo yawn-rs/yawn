@@ -16,6 +16,8 @@ pub mod editing {
         pub fn box_autosize(id: &str);
         #[wasm_bindgen(js_name = boxSetHtml)]
         pub fn box_set_html(id: &str, html: &str, a: i32, b: i32, focus: bool);
+        #[wasm_bindgen(js_name = boxPlaceCaret)]
+        pub fn box_place_caret(id: &str, x: f64, y: f64) -> bool;
         #[wasm_bindgen(js_name = holdTouchScroll)]
         pub fn hold_touch_scroll(on: bool);
         #[wasm_bindgen(js_name = releaseFocus)]

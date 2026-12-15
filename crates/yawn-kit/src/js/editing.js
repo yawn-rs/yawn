@@ -10,22 +10,45 @@ function pointOffset(e, node, off) {
   var r = document.createRange(); r.selectNodeContents(line); r.setEnd(node, off);
   return lineStart(e, lines(e).indexOf(line)) + r.toString().length;
 }
+function outsideChipPoint(editor, chip, after) {
+  var line = chip;
+  while (line && line.parentNode !== editor) line = line.parentNode;
+  if (line) {
+    var walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT), n, before = null, passed = false;
+    while ((n = walker.nextNode())) {
+      if (chip.contains(n)) { passed = true; continue; }
+      var other = n.parentElement && n.parentElement.closest('[contenteditable="false"], .wchip');
+      if (other && line.contains(other)) {
+        if (!passed) before = null;
+        else if (after) break;
+        continue;
+      }
+      if (!passed) before = n;
+      else if (after) return [n, 0];
+    }
+    if (!after && before) return [before, before.nodeValue.length];
+  }
+  var parent = chip.parentNode;
+  var idx = Array.prototype.indexOf.call(parent.childNodes, chip);
+  return [parent, after ? idx + 1 : idx];
+}
 function offsetPoint(e, offset) {
   var l = lines(e);
   for (var i = 0; i < l.length; i++) {
     var len = l[i].textContent.length;
     if (offset <= len || i === l.length - 1) {
       if (l[i].nodeType === 3) return [l[i], Math.min(offset, len)];
-      var left = Math.min(offset, len), walker = document.createTreeWalker(l[i], NodeFilter.SHOW_TEXT), n;
+      var left = Math.min(offset, len), walker = document.createTreeWalker(l[i], NodeFilter.SHOW_TEXT), n, lastFixed = null;
       while ((n = walker.nextNode())) {
-        var fixed = n.parentElement && n.parentElement.closest('[contenteditable="false"]');
+        var fixed = n.parentElement && n.parentElement.closest('[contenteditable="false"], .wchip');
         if (fixed && l[i].contains(fixed)) {
-          if (left === 0) return [fixed.parentNode, Array.prototype.indexOf.call(fixed.parentNode.childNodes, fixed)];
-          left -= n.nodeValue.length; if (left < 0) left = 0; continue;
+          if (left === 0) return outsideChipPoint(e, fixed, false);
+          left -= n.nodeValue.length; if (left < 0) left = 0; lastFixed = fixed; continue;
         }
-        if (left <= n.nodeValue.length) return [n, left]; left -= n.nodeValue.length;
+        if (left <= n.nodeValue.length) return [n, left]; left -= n.nodeValue.length; lastFixed = null;
       }
-      return [l[i], l[i].childNodes.length > 0 && l[i].lastChild.nodeName !== 'BR' ? l[i].childNodes.length : 0];
+      if (lastFixed) return outsideChipPoint(e, lastFixed, true);
+      return [l[i], l[i].childNodes.length > 0 ? (l[i].lastChild.nodeName === 'BR' ? l[i].childNodes.length - 1 : l[i].childNodes.length) : 0];
     }
     offset -= len + 1;
   }
@@ -60,7 +83,101 @@ export function boxAutosize(id) { var e = document.getElementById(id); if (!e ||
 export function boxSetHtml(id, html, a, b, focus) {
   var e = document.getElementById(id); if (!e) return;
   e.innerHTML = html;
-  if (a >= 0) { if (focus) e.focus({ preventScroll: true }); richSelect(e, a, b); }
+  if (a >= 0) { if (focus) e.focus({ preventScroll: true }); richSelect(e, a, b); lastCaret = { el: e, off: a }; }
+}
+export function boxPlaceCaret(id, x, y) {
+  var e = document.getElementById(id); if (!e) return false;
+  e.focus({ preventScroll: true });
+  var node = null, off = 0;
+  if (document.caretPositionFromPoint) {
+    var p = document.caretPositionFromPoint(x, y);
+    if (p && p.offsetNode && e.contains(p.offsetNode)) { node = p.offsetNode; off = p.offset; }
+  } else if (document.caretRangeFromPoint) {
+    var rg = document.caretRangeFromPoint(x, y);
+    if (rg && rg.startContainer && e.contains(rg.startContainer)) { node = rg.startContainer; off = rg.startOffset; }
+  }
+  if (!node) return false;
+  var chip = chipOf(e, node);
+  var pt = chip ? outsideChipPoint(e, chip, x >= (chip.getBoundingClientRect().left + chip.getBoundingClientRect().right) / 2) : [node, off];
+  var s = window.getSelection(), r = document.createRange();
+  r.setStart(pt[0], pt[1]); r.collapse(true);
+  s.removeAllRanges(); s.addRange(r);
+  lastCaret = { el: e, off: pointOffset(e, pt[0], pt[1]) };
+  return true;
+}
+var lastCaret = { el: null, off: 0 };
+function chipOf(editor, node) {
+  var el = node && (node.nodeType === 1 ? node : node.parentElement);
+  var chip = el && el.closest && el.closest('.wchip');
+  return chip && editor.contains(chip) ? chip : null;
+}
+function adjacentChip(editor, node, off, back) {
+  var chip = chipOf(editor, node);
+  if (chip) return chip;
+  if (node.nodeType === 3) {
+    if (back && off > 0) return null;
+    if (!back && off < node.nodeValue.length) return null;
+    var cur = node;
+    while (cur && cur !== editor) {
+      var sib = back ? cur.previousSibling : cur.nextSibling;
+      if (sib) {
+        var edge = sib;
+        while (edge && edge.nodeType === 1 && !edge.classList.contains('wchip')) edge = back ? edge.lastChild : edge.firstChild;
+        return edge && edge.nodeType === 1 && edge.classList.contains('wchip') ? edge : null;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  if (node.nodeType === 1) {
+    var child = back ? node.childNodes[off - 1] : node.childNodes[off];
+    if (child && child.nodeType === 1 && child.classList && child.classList.contains('wchip')) return child;
+  }
+  return null;
+}
+if (typeof document !== 'undefined' && !window.__yawnChipGuard) {
+  window.__yawnChipGuard = 1;
+  document.addEventListener('selectionchange', function () {
+    var s = window.getSelection();
+    if (!s || !s.rangeCount || !s.isCollapsed) return;
+    var node = s.anchorNode, el = node && (node.nodeType === 1 ? node : node.parentElement);
+    var editor = el && el.closest && el.closest('[contenteditable="true"]');
+    if (!editor || !rich(editor)) return;
+    var cur = pointOffset(editor, node, s.anchorOffset);
+    var chip = chipOf(editor, node);
+    if (!chip) { lastCaret = { el: editor, off: cur }; return; }
+    var parent = chip.parentNode, idx = Array.prototype.indexOf.call(parent.childNodes, chip);
+    var start = pointOffset(editor, parent, idx), end = start + chip.textContent.length;
+    var prev = lastCaret.el === editor ? lastCaret.off : cur;
+    var after = cur > prev ? true : (cur < prev ? false : (cur - start >= end - cur));
+    var pt = outsideChipPoint(editor, chip, after);
+    var r = document.createRange();
+    r.setStart(pt[0], pt[1]);
+    r.collapse(true);
+    s.removeAllRanges();
+    s.addRange(r);
+    lastCaret = { el: editor, off: after ? end : start };
+  });
+  document.addEventListener('beforeinput', function (ev) {
+    if (ev.inputType !== 'deleteContentBackward' && ev.inputType !== 'deleteContentForward') return;
+    var s = window.getSelection();
+    if (!s || !s.rangeCount || !s.isCollapsed) return;
+    var node = s.anchorNode, el = node && (node.nodeType === 1 ? node : node.parentElement);
+    var editor = el && el.closest && el.closest('[contenteditable="true"]');
+    if (!editor || !rich(editor)) return;
+    var chip = adjacentChip(editor, node, s.anchorOffset, ev.inputType === 'deleteContentBackward');
+    if (!chip) return;
+    ev.preventDefault();
+    var parent = chip.parentNode, idx = Array.prototype.indexOf.call(parent.childNodes, chip);
+    chip.remove();
+    var r = document.createRange();
+    r.setStart(parent, idx);
+    r.collapse(true);
+    s.removeAllRanges();
+    s.addRange(r);
+    lastCaret = { el: editor, off: pointOffset(editor, parent, idx) };
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+  });
 }
 export function caretRect(id) {
   var e = document.getElementById(id); if (!e) return new Float64Array(0);
