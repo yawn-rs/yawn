@@ -66,6 +66,10 @@ fn ident_at(s: &str) -> usize {
 /// The paths after every `marker` in `text` (`crate::` or `super::`), the items of a `{...}` group
 /// as paths of their own; a glob ends the path
 fn paths_after(text: &str, marker: &str) -> Vec<Vec<String>> {
+    memo_text(1, marker, text, || paths_after_raw(text, marker))
+}
+
+fn paths_after_raw(text: &str, marker: &str) -> Vec<Vec<String>> {
     fn tree(s: &str, prefix: &[String], out: &mut Vec<Vec<String>>) -> usize {
         let mut i = 0;
         let mut path = prefix.to_vec();
@@ -223,6 +227,10 @@ fn stateful(text: &str) -> bool {
 }
 
 pub(crate) fn defined_types(text: &str) -> Vec<String> {
+    memo_text(2, "", text, || defined_types_raw(text))
+}
+
+fn defined_types_raw(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for l in text.lines() {
         let t = l.trim_start();
@@ -245,6 +253,10 @@ pub(crate) fn defined_types(text: &str) -> Vec<String> {
 
 /// The identifiers of the header of every `impl`, and whether the impl is of a trait
 fn impl_headers(text: &str) -> Vec<(Vec<String>, bool)> {
+    memo_text(3, "", text, || impl_headers_raw(text))
+}
+
+fn impl_headers_raw(text: &str) -> Vec<(Vec<String>, bool)> {
     let mut out = Vec::new();
     for l in text.lines() {
         let t = l.trim_start();
@@ -850,7 +862,7 @@ fn break_function_cycles(
 ) -> Vec<(usize, usize, Vec<BridgeFn>)> {
     let n = nodes.len();
     let all: Vec<usize> = (0..n).collect();
-    let mut fn_cache: BTreeMap<usize, BTreeMap<String, BridgeFn>> = BTreeMap::new();
+    let mut fn_cache: BTreeMap<usize, std::sync::Arc<BTreeMap<String, BridgeFn>>> = BTreeMap::new();
     let mut bridged = Vec::new();
 
     loop {
@@ -874,11 +886,11 @@ fn break_function_cycles(
                     let mod_name = &units[nodes[j].unit].name;
                     let callee_fns = fn_cache
                         .entry(j)
-                        .or_insert_with(|| bridgeable_fns(&nodes[j].text, mod_name));
+                        .or_insert_with(|| bridgeable_fns_cached(&nodes[j].text, mod_name));
                     if callee_fns.is_empty() {
                         continue;
                     }
-                    let Some(fns) = edge_bridge(&nodes[i].text, mod_name, callee_fns) else {
+                    let Some(fns) = edge_bridge(&nodes[i].text, mod_name, &callee_fns) else {
                         continue;
                     };
                     // Measure how many nodes are freed from this SCC if we cut `i -> j`.
@@ -911,7 +923,7 @@ fn edge_bridge(
         return None;
     }
     let mut used = BTreeMap::new();
-    for path in paths_after(caller_text, "crate::") {
+    for path in crate_paths_cached(caller_text).iter() {
         if path.first().map(String::as_str) != Some(callee_mod) {
             continue;
         }
@@ -923,6 +935,81 @@ fn edge_bridge(
         used.insert(item.clone(), f.clone());
     }
     (!used.is_empty()).then(|| used.into_values().collect())
+}
+
+type AnyMemo = std::sync::Mutex<
+    std::collections::HashMap<(u64, u8, String), Box<dyn std::any::Any + Send + Sync>>,
+>;
+
+fn memo_text<V: Clone + Send + Sync + 'static>(
+    kind: u8,
+    extra: &str,
+    text: &str,
+    compute: impl FnOnce() -> V,
+) -> V {
+    static MEMO: std::sync::OnceLock<AnyMemo> = std::sync::OnceLock::new();
+    let memo = MEMO.get_or_init(Default::default);
+    let key = (text_key(text), kind, extra.to_string());
+    if let Ok(m) = memo.lock()
+        && let Some(found) = m.get(&key).and_then(|v| v.downcast_ref::<V>())
+    {
+        return found.clone();
+    }
+    let found = compute();
+    if let Ok(mut m) = memo.lock() {
+        if m.len() > 50_000 {
+            m.clear();
+        }
+        m.insert(key, Box::new(found.clone()));
+    }
+    found
+}
+
+fn text_key(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+type FnsMemo = std::sync::Mutex<
+    std::collections::HashMap<(u64, String), std::sync::Arc<BTreeMap<String, BridgeFn>>>,
+>;
+
+fn bridgeable_fns_cached(
+    source: &str,
+    mod_name: &str,
+) -> std::sync::Arc<BTreeMap<String, BridgeFn>> {
+    static MEMO: std::sync::OnceLock<FnsMemo> = std::sync::OnceLock::new();
+    let memo = MEMO.get_or_init(Default::default);
+    let key = (text_key(source), mod_name.to_string());
+    if let Ok(m) = memo.lock()
+        && let Some(found) = m.get(&key)
+    {
+        return found.clone();
+    }
+    let found = std::sync::Arc::new(bridgeable_fns(source, mod_name));
+    if let Ok(mut m) = memo.lock() {
+        m.insert(key, found.clone());
+    }
+    found
+}
+
+fn crate_paths_cached(text: &str) -> std::sync::Arc<Vec<Vec<String>>> {
+    type PathsMemo = std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<Vec<Vec<String>>>>>;
+    static MEMO: std::sync::OnceLock<PathsMemo> = std::sync::OnceLock::new();
+    let memo = MEMO.get_or_init(Default::default);
+    let key = text_key(text);
+    if let Ok(m) = memo.lock()
+        && let Some(found) = m.get(&key)
+    {
+        return found.clone();
+    }
+    let found = std::sync::Arc::new(paths_after(text, "crate::"));
+    if let Ok(mut m) = memo.lock() {
+        m.insert(key, found.clone());
+    }
+    found
 }
 
 fn bridgeable_fns(source: &str, mod_name: &str) -> BTreeMap<String, BridgeFn> {

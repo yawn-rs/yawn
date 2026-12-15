@@ -397,16 +397,19 @@ fn prepare_file(
     };
     let source_key = hash_of(source);
     let cached = compiled_files().lock().ok().and_then(|c| {
-        c.get(&abs).filter(|f| f.source == source_key && f.known == known_key).cloned()
+        c.get(&abs)
+            .filter(|f| f.source == source_key && f.known == known_key && f.mirror == mirror_on)
+            .cloned()
     });
-    let (rust, css, map_text, server_fns) = match cached {
+    let (mirrored, css, map_text, server_fns) = match cached {
         Some(f) => (f.rust, f.css, f.map, f.server_fns),
-        None => crate::compile_with(source, display, known).map(|c| {
+        None => {
+            let c = crate::compile_with(source, display, known)?;
             let map = SourceMap { source: display.to_string(), ..c.map }.to_text();
-            (c.rust, c.css, map, c.server_fns)
-        })?,
+            let mirrored = crate::mirror::generated(root, c.rust, &format!("rsx/{stem}"));
+            (mirrored, c.css, map, c.server_fns)
+        }
     };
-    let mirrored = crate::mirror::generated(root, rust.clone(), &format!("rsx/{stem}"));
     let wrote = write_if_changed(&rs_path, &mirrored)
         .and_then(|a| write_if_changed(&map_path, &map_text).map(|b| a || b))
         .map_err(|e| e.to_string());
@@ -423,7 +426,7 @@ fn prepare_file(
                 source: source_key,
                 known: known_key,
                 mirror: mirror_on,
-                rust,
+                rust: mirrored,
                 css: css.clone(),
                 map: map_text,
                 server_fns,
@@ -654,6 +657,38 @@ pub fn app_packages(root: &Path) -> Vec<String> {
 
 /// [`compile_project`] with the split decided by the caller: `yawn build` passes `false` (one
 /// crate, see `split`)
+type Checkpoint = *mut (dyn FnMut() + 'static);
+
+thread_local! {
+    static CHECKPOINT: std::cell::Cell<Option<Checkpoint>> = const { std::cell::Cell::new(None) };
+}
+
+struct CheckpointGuard;
+
+impl Drop for CheckpointGuard {
+    fn drop(&mut self) {
+        CHECKPOINT.with(|c| c.set(None));
+    }
+}
+
+pub fn compile_project_checkpoint(
+    root: &Path,
+    after_files: &mut dyn FnMut(),
+) -> Result<Report, Vec<FileDiagnostic>> {
+    let erased: Checkpoint = unsafe {
+        std::mem::transmute::<*mut (dyn FnMut() + '_), Checkpoint>(after_files as *mut _)
+    };
+    CHECKPOINT.with(|c| c.set(Some(erased)));
+    let _guard = CheckpointGuard;
+    compile_project(root)
+}
+
+fn checkpoint() {
+    if let Some(cp) = CHECKPOINT.with(|c| c.get()) {
+        unsafe { (*cp)() }
+    }
+}
+
 pub fn compile_project_with(root: &Path, split: bool) -> Result<Report, Vec<FileDiagnostic>> {
     let dynamic = split && dynamic_enabled(root);
     let mirror = dynamic && crate::mirror::enabled(root);
@@ -1035,6 +1070,9 @@ fn compile_own(
             let _ = crate::manifest::write(root, router, &[]);
         }
         return Err(errors);
+    }
+    if root == config {
+        checkpoint();
     }
 
     if !has_entry {

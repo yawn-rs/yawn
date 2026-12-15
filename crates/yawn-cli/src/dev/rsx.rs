@@ -7,6 +7,13 @@ pub fn compile(root: &Path) -> Result<Report, Vec<FileDiagnostic>> {
     project::compile_project(root)
 }
 
+pub fn compile_with_checkpoint(
+    root: &Path,
+    after_files: &mut dyn FnMut(),
+) -> Result<Report, Vec<FileDiagnostic>> {
+    project::compile_project_checkpoint(root, after_files)
+}
+
 /// Fast incremental mirror refresh when only existing mirrored `.rs` files changed
 pub fn refresh_plain(root: &Path, files: &[PathBuf]) -> Option<usize> {
     yawn_rsx::mirror::refresh_plain(root, files)

@@ -62,7 +62,9 @@ pub fn generated(root: &Path, text: String, unit: &str) -> String {
             .or_else(|| crate::hotfn::statics_only(&text, unit))
             .unwrap_or(text),
     );
-    if let Ok(mut c) = cache().lock() {
+    if !unit.starts_with("rsx/")
+        && let Ok(mut c) = cache().lock()
+    {
         c.insert(PathBuf::from(unit), (key, Some(out.clone())));
     }
     out
