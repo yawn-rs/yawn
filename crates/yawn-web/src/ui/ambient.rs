@@ -90,6 +90,10 @@ pub fn is_mounted() -> bool {
         })
 }
 
+pub fn runtime_id() -> Option<u32> {
+    if is_mounted() { Some(run(|| with(|rt| rt.id()))) } else { None }
+}
+
 /// [`run`] for what may outlive the page: a timer, a listener or a request answered after the
 /// application was replaced or dropped (a hot reload does that)
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

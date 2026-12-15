@@ -20,7 +20,7 @@ pub(crate) mod template;
 pub(crate) mod timer;
 mod view;
 
-pub use ambient::{is_active, is_mounted, run};
+pub use ambient::{is_active, is_mounted, run, runtime_id};
 pub use attrs::Attrs;
 pub use backend::{Backend, Event, FileRef, Handler, ListenerId, NodeId, Rect, RectSource};
 #[cfg(any(feature = "server", feature = "json"))]

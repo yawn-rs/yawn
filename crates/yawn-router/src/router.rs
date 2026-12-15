@@ -141,7 +141,11 @@ impl State {
         for (key, preload) in pending_chunks {
             let (aimed, names, remaining, finish) =
                 (aimed.clone(), names.clone(), remaining.clone(), finish.clone());
+            let born = ui::runtime_id();
             yawn::dom::split_load(key, move || {
+                if ui::runtime_id() != born {
+                    return;
+                }
                 ui::run(|| {
                     if let Some(preload) = preload {
                         let mut out = names.borrow_mut();
@@ -164,7 +168,11 @@ impl State {
 
     fn go(&self, f: impl FnOnce() + 'static) {
         let pushing = self.pushing.clone();
+        let born = ui::runtime_id();
         let f = move || {
+            if ui::runtime_id() != born {
+                return;
+            }
             pushing.set(true);
             f();
             pushing.set(false);
@@ -206,6 +214,7 @@ impl Component for Router {
 pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
     let base = routes.base.clone();
     let transitions = routes.transitions;
+    let raw = history.clone();
     let history: Rc<dyn History> =
         if base.is_empty() { history } else { Rc::new(BaseHistory::new(history, &base)) };
     let arena = Rc::new(routes.compile());
@@ -213,15 +222,35 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
     let alive = Rc::new(Cell::new(true));
     let pushing = Rc::new(Cell::new(false));
     {
-        let (alive, history, pushing) = (alive.clone(), history.clone(), pushing.clone());
+        let (alive, history, raw, pushing, base_check) =
+            (alive.clone(), history.clone(), raw, pushing.clone(), base.clone());
         let h = history.clone();
         h.subscribe(Box::new(move || {
             if alive.get() {
+                #[cfg(target_arch = "wasm32")]
+                if !pushing.get() && !base_check.is_empty() {
+                    let raw_loc = raw.current();
+                    let in_base = raw_loc.path == base_check
+                        || raw_loc
+                            .path
+                            .strip_prefix(&base_check)
+                            .is_some_and(|r| r.starts_with('/'));
+                    if !in_base {
+                        yawn::dom::assign_url(&raw_loc.url());
+                        return;
+                    }
+                }
+                let _ = (&raw, &base_check);
                 let now = history.current();
                 // changes come from outside the runtime too (back button)
                 #[cfg(target_arch = "wasm32")]
                 if transitions && !pushing.get() {
-                    return yawn::dom::with_view_transition(move || ui::run(|| location.set(now)));
+                    let (alive, born) = (alive.clone(), ui::runtime_id());
+                    return yawn::dom::with_view_transition(move || {
+                        if alive.get() && ui::runtime_id() == born {
+                            ui::run(|| location.set(now));
+                        }
+                    });
                 }
                 let _ = &pushing;
                 ui::run(|| location.set(now));
