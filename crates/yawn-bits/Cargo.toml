@@ -10,7 +10,7 @@ categories.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-yawn-bits-derive = { path = "../yawn-bits-derive", version = "0.2.0" }
+yawn-bits-derive = { path = "../yawn-bits-derive", version = "0.2.1" }
 serde = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 

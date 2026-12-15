@@ -3364,7 +3364,7 @@ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yawn-bits"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3373,11 +3373,11 @@ dependencies = [
 
 [[package]]
 name = "yawn-bits-derive"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "yawn-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "brotli",
  "clap",
@@ -3399,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "yawn-kit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "wasm-bindgen",
  "yawn-web",
@@ -3407,7 +3407,7 @@ dependencies = [
 
 [[package]]
 name = "yawn-lsp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "lsp-server",
@@ -3420,11 +3420,11 @@ dependencies = [
 
 [[package]]
 name = "yawn-reactivity"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "yawn-router"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "wasm-bindgen",
  "yawn-web",
@@ -3432,7 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "yawn-rsx"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "huss-transform",
  "proc-macro2",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "yawn-rsx-tests"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "yawn-rsx",
  "yawn-web",
@@ -3451,7 +3451,7 @@ dependencies = [
 
 [[package]]
 name = "yawn-split"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rustc-demangle",
  "walrus 0.28.0",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "yawn-web"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "form_urlencoded",
