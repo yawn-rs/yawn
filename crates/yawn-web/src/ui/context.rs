@@ -101,7 +101,7 @@ where
 pub(crate) enum CacheEntry {
     Text(String),
     #[cfg_attr(not(feature = "json"), allow(dead_code))]
-    Value(Rc<dyn Any>),
+    Value(Rc<dyn Any>, Rc<[u8]>),
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -109,7 +109,7 @@ impl CacheEntry {
     fn as_text(&self) -> Option<&str> {
         match self {
             CacheEntry::Text(s) => Some(s),
-            CacheEntry::Value(_) => None,
+            CacheEntry::Value(_, _) => None,
         }
     }
 }
@@ -151,6 +151,7 @@ pub(crate) fn register_fetcher(name: &str, fetcher: Fetcher) {
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static PRELOADED: RefCell<HashMap<String, (Option<Option<CacheEntry>>, i64)>> = RefCell::new(HashMap::new());
+    static SNAPSHOT: RefCell<HashMap<String, CacheEntry>> = RefCell::new(HashMap::new());
     static WAITERS: RefCell<Vec<Waiter>> = const { RefCell::new(Vec::new()) };
     static LIVE: RefCell<HashMap<String, Live>> = RefCell::new(HashMap::new());
     static URLS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
@@ -197,10 +198,21 @@ fn current(age: i64) -> bool {
 }
 
 /// Lets go of the signals the mounted resources hold: they belong to a runtime that is going away,
-/// and a text that arrives later must not try to reach them
 pub(crate) fn forget_live() {
     #[cfg(target_arch = "wasm32")]
-    LIVE.with(|l| l.borrow_mut().clear());
+    {
+        LIVE.with(|l| l.borrow_mut().clear());
+        SNAPSHOT.with(|s| {
+            PRELOADED.with(|p| {
+                let mut pre = p.borrow_mut();
+                for (name, entry) in s.borrow().iter() {
+                    if !matches!(pre.get(name), Some((Some(Some(_)), _))) {
+                        pre.insert(name.clone(), (Some(Some(entry.clone())), 0));
+                    }
+                }
+            });
+        });
+    }
 }
 
 /// Forgets every downloaded text, so the next navigation that needs one fetches it again and waits
@@ -254,6 +266,7 @@ async fn fetch_entry(url: String) -> Option<CacheEntry> {
 #[cfg(target_arch = "wasm32")]
 fn remember(name: &str, entry: CacheEntry) {
     let at = crate::browser::platform::now_millis();
+    SNAPSHOT.with(|s| s.borrow_mut().insert(name.to_string(), entry.clone()));
     PRELOADED.with(|p| p.borrow_mut().insert(name.to_string(), (Some(Some(entry)), at)));
 }
 
@@ -345,7 +358,12 @@ fn refresh(name: &str, url: &str) {
             remember(&name, entry.clone());
             publish(&name, &entry);
         } else {
-            PRELOADED.with(|p| p.borrow_mut().remove(&name));
+            PRELOADED.with(|p| {
+                let mut map = p.borrow_mut();
+                if matches!(map.get(&name), Some((None, _))) {
+                    map.remove(&name);
+                }
+            });
         }
         settle();
     });

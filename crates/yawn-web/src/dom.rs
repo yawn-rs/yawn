@@ -268,8 +268,6 @@ extern "C" {
     fn new() -> Result<Headers, JsValue>;
     #[wasm_bindgen(method, js_name = set, catch)]
     fn set(this: &Headers, name: &str, value: &str) -> Result<(), JsValue>;
-    #[wasm_bindgen(method, js_name = forEach)]
-    fn for_each(this: &Headers, callback: &Closure<dyn FnMut(String, String)>);
 
     #[wasm_bindgen(js_name = AbortController)]
     #[derive(Clone)]
@@ -596,13 +594,12 @@ pub async fn fetch_bytes(req: FetchRequest<'_>) -> Result<FetchResponse, FetchEr
             PromiseFuture::new(&res.array_buffer().map_err(|e| FetchError::Network(message(&e)))?)
                 .await
                 .map_err(|e| FetchError::Network(message(&e)))?;
-        let collected = Rc::new(RefCell::new(Vec::new()));
-        let sink = collected.clone();
-        let each = Closure::<dyn FnMut(String, String)>::new(move |value, name| {
-            sink.borrow_mut().push((name, value))
-        });
-        res.headers().for_each(&each);
-        let headers = collected.take();
+        let mut headers = Vec::new();
+        for pair in headers_text(&res.headers()).split('\u{001e}') {
+            if let Some((name, value)) = pair.split_once('\u{001f}') {
+                headers.push((name.to_string(), value.to_string()));
+            }
+        }
         Ok(FetchResponse { status: res.status(), headers, body: copy_of(&Bytes::new(&buffer)) })
     }
     .await;
@@ -610,6 +607,17 @@ pub async fn fetch_bytes(req: FetchRequest<'_>) -> Result<FetchResponse, FetchEr
         clear_timeout(t);
     }
     result
+}
+
+#[wasm_bindgen(inline_js = r#"
+export function headers_text(h) {
+  const out = [];
+  h.forEach((v, k) => out.push(k + '\x1f' + v));
+  return out.join('\x1e');
+}
+"#)]
+extern "C" {
+    fn headers_text(h: &Headers) -> String;
 }
 
 #[wasm_bindgen(inline_js = r#"

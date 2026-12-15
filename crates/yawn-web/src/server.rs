@@ -612,6 +612,10 @@ async fn shell(State(s): State<Shared>, uri: Uri, headers: HeaderMap) -> Respons
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default()
                     .to_string(),
+                headers: headers
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+                    .collect(),
             };
             let render = render.clone();
             let dev = s.hub.is_some();

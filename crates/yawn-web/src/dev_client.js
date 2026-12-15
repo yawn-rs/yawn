@@ -143,7 +143,7 @@
         fetch(wasm, {cache: 'no-store'}).then(function (r) { if (!r.ok) throw new Error('Cannot load updated WASM'); return r.arrayBuffer(); }).then(function (bytes) { return WebAssembly.compile(bytes); }),
         fetch('/__yawn/literals.json?v=' + rev, {cache: 'no-store'}).then(function (r) { if (!r.ok) throw new Error('Cannot load dev literals'); return r.json(); }),
         Promise.all(Array.from(page.querySelectorAll('link[data-yawn-boot]'), async function (link) {
-          var r = await fetch(link.getAttribute('href'));
+          var r = await fetch(link.getAttribute('href'), {cache: 'no-store'});
           if (!r.ok) throw new Error('Cannot load startup data');
           return [link.dataset.yawnBoot, await r.text()];
         }))

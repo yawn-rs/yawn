@@ -100,7 +100,10 @@ where
                 let call = call.clone();
                 Box::pin(async move {
                     match call().await {
-                        Ok(Ok(value)) => Some(context::CacheEntry::Value(Rc::new(value))),
+                        Ok(Ok(value)) => {
+                            let bytes: Rc<[u8]> = yawn_bits::to_vec(&value).into();
+                            Some(context::CacheEntry::Value(Rc::new(value), bytes))
+                        }
                         _ => None,
                     }
                 })
@@ -115,9 +118,11 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     {
         let server = move || {
-            let cookies = super::ssr::request().map(|r| r.cookies).unwrap_or_default();
+            let req = super::ssr::request();
+            let cookies = req.as_ref().map(|r| r.cookies.clone()).unwrap_or_default();
+            let headers = req.map(|r| r.headers).unwrap_or_default();
             let call = call.clone();
-            in_request(cookies, async move { to_text(call().await) })
+            in_request(cookies, headers, async move { to_text(call().await) })
         };
         Loader {
             source: Source::new(name.clone(), format!("fn:{name}"), server),
@@ -175,19 +180,25 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Runs `f` as the request that is being rendered, so a server function called while rendering can
-/// read its session
 #[cfg(all(feature = "json", feature = "server", not(target_arch = "wasm32")))]
-async fn in_request<F: Future>(cookies: String, f: F) -> F::Output {
-    use axum::http::{HeaderValue, header::COOKIE};
+async fn in_request<F: Future>(cookies: String, headers: Vec<(String, String)>, f: F) -> F::Output {
+    use axum::http::{HeaderName, HeaderValue, header::COOKIE};
     let mut parts = axum::http::Request::new(()).into_parts().0;
-    if let Ok(value) = HeaderValue::from_str(&cookies) {
-        parts.headers.insert(COOKIE, value);
+    for (k, v) in headers {
+        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+            parts.headers.append(name, value);
+        }
+    }
+    if !cookies.is_empty() && !parts.headers.contains_key(COOKIE) {
+        if let Ok(value) = HeaderValue::from_str(&cookies) {
+            parts.headers.insert(COOKIE, value);
+        }
     }
     crate::fns::with_request(parts, f).await
 }
 
 #[cfg(all(feature = "json", not(target_arch = "wasm32"), not(feature = "server")))]
-async fn in_request<F: Future>(_cookies: String, f: F) -> F::Output {
+async fn in_request<F: Future>(_cookies: String, _headers: Vec<(String, String)>, f: F) -> F::Output {
     f.await
 }
 
@@ -197,7 +208,9 @@ fn decode_entry<T: yawn_bits::Bits + Clone + 'static>(
     entry: Option<context::CacheEntry>,
 ) -> Option<T> {
     match entry? {
-        context::CacheEntry::Value(v) => v.downcast_ref::<T>().cloned(),
+        context::CacheEntry::Value(v, bytes) => {
+            v.downcast_ref::<T>().cloned().or_else(|| yawn_bits::from_slice::<T>(&bytes).ok())
+        }
         context::CacheEntry::Text(s) => from_bits_text::<T>(Some(s)),
     }
 }
