@@ -100,6 +100,7 @@ pub struct Dynamic {
     blocked: BTreeSet<String>,
     seen: std::collections::HashMap<PathBuf, ((std::time::SystemTime, u64), BTreeSet<String>)>,
     snapshot: Option<Snapshot>,
+    plan_checkpoint: Option<(Option<Snapshot>, Sigs, Items)>,
     version: u64,
     lld: Option<PathBuf>,
     native: Native,
@@ -126,7 +127,7 @@ pub struct Dynamic {
     >,
     pub overlay: Arc<Overlay>,
     pub native_overlay: Arc<Overlay>,
-    side_exports: BTreeSet<String>,
+    side_exports: BTreeMap<String, BTreeSet<String>>,
     /// Export lists were loaded from the previous dev session rather than reset to empty
     pub exports_reused: bool,
 }
@@ -389,6 +390,12 @@ enum Impact {
     Full(String),
 }
 
+fn is_component_struct(text: &str, name: &str) -> bool {
+    text.contains(&format!("impl ::yawn::ui::Component for {name} "))
+        || text.contains(&format!("impl ::yawn::ui::Component for {name}\n"))
+        || text.contains(&format!("impl ::yawn::ui::Component for {name}{{"))
+}
+
 fn assess_skeleton_change(
     path: &Path,
     now_text: &str,
@@ -504,6 +511,12 @@ fn assess_skeleton_change(
                     other_path.display()
                 ));
             }
+            if item.modified && is_component_struct(now_text, &item.name) {
+                if !directly || reexporter_paths.contains(other_path) {
+                    used_via_reexport = true;
+                }
+                continue;
+            }
             return Impact::Full(format!(
                 "{} changed `{}`, which {} uses",
                 path.display(),
@@ -595,6 +608,7 @@ impl Dynamic {
             notes: Vec::new(),
             runtime_seen: Default::default(),
             snapshot: None,
+            plan_checkpoint: None,
             version: 0,
             lld: None,
             native: Native::new(),
@@ -606,7 +620,7 @@ impl Dynamic {
             scan_cache: Default::default(),
             overlay: Overlay::new(dev_dir.join("overlay-wasm")),
             native_overlay: Overlay::new(dev_dir.join("overlay-native")),
-            side_exports: BTreeSet::new(),
+            side_exports: BTreeMap::new(),
             exports_reused: false,
         };
         d.overlay.clear();
@@ -922,18 +936,33 @@ impl Dynamic {
         self.views = views;
         self.items = items;
         self.snapshot = Some(snapshot);
+        self.plan_checkpoint = None;
         self.sigs = sigs;
     }
 
     /// Compares the generated code with what the app (or the last side module) was built from
+    pub fn commit_plan(&mut self) {
+        self.plan_checkpoint = None;
+    }
+
+    pub fn rollback_plan(&mut self) {
+        if let Some((snapshot, sigs, items)) = self.plan_checkpoint.take() {
+            self.snapshot = snapshot;
+            self.sigs = sigs;
+            self.items = items;
+        }
+    }
+
     pub fn plan(&mut self) -> Plan {
         let (next, next_sigs, next_items) = self.scan();
         let prev_sigs = std::mem::replace(&mut self.sigs, next_sigs.clone());
         let prev_items = std::mem::replace(&mut self.items, next_items.clone());
         let mut additive: BTreeSet<PathBuf> = BTreeSet::new();
         let Some(prev) = self.snapshot.replace(next.clone()) else {
+            self.plan_checkpoint = None;
             return Plan::Full("no baseline".into());
         };
+        self.plan_checkpoint = Some((Some(prev.clone()), prev_sigs.clone(), prev_items.clone()));
         let mut changed = Vec::new();
         let mut dependents: BTreeSet<PathBuf> = BTreeSet::new();
         let mut fresh: Vec<PathBuf> = Vec::new();
@@ -1476,7 +1505,12 @@ impl Dynamic {
             kill,
             on,
         )?;
-        self.finish_side(leaf, &rlib, &dep_dirs, SideEnv { dist, work: &work, lld: &lld, t0 })
+        let krate = super::overlay::crate_name(&leaf.package);
+        let mut parts = vec![(rlib, false)];
+        if let Some(ov_rlib) = overlay.rlib(&krate) {
+            parts.push((ov_rlib, true));
+        }
+        self.finish_modules(&leaf.dir, &parts, &dep_dirs, SideEnv { dist, work: &work, lld: &lld, t0 })
     }
 
     /// The linking half of [`build_side`](Self::build_side): the module the page loads, made of the
@@ -1597,11 +1631,13 @@ impl Dynamic {
                 {
                     continue;
                 }
+                let in_other_side =
+                    self.side_exports.iter().any(|(k, ex)| k != key && ex.contains(n));
                 if m == "GOT.func" || m == "GOT.mem" {
-                    if own.contains(n) || main.contains(n) || self.side_exports.contains(n) {
+                    if own.contains(n) || main.contains(n) || in_other_side {
                         continue;
                     }
-                } else if m == "env" && (main.contains(n) || self.side_exports.contains(n)) {
+                } else if m == "env" && (main.contains(n) || in_other_side) {
                     continue;
                 }
                 missing.push((m.clone(), n.clone()));
@@ -1639,7 +1675,7 @@ impl Dynamic {
         if prof {
             huss_core::profile::push(format!("SIDE-PROF {} checks {:?}", key, t0.elapsed()));
         }
-        self.side_exports.extend(own.iter().cloned());
+        self.side_exports.insert(key.to_string(), own);
         let dir = self.dyn_dir(dist);
         std::fs::create_dir_all(&dir).map_err(|e| fallback(&e.to_string()))?;
         std::fs::write(dir.join(&file), &bytes).map_err(|e| fallback(&e.to_string()))?;
@@ -2177,20 +2213,10 @@ impl Dynamic {
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some((rlib, stamp, leaf_dir)) = to_scan.get(i) else { break };
-                        let data = match std::fs::read(rlib) {
-                            Ok(d) => d,
-                            Err(e) => {
-                                let mut g = err.lock().unwrap_or_else(|x| x.into_inner());
-                                if g.is_none() {
-                                    *g = Some(e);
-                                }
-                                return;
-                            }
-                        };
                         let (mut defined, mut undefined, mut writable) =
                             (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
                         let mut blocked = None;
-                        for (_, obj) in ar_objects(&data) {
+                        let read = huss_core::elf::ar_each_object(rlib, |_, obj| {
                             let scan = if elf { elf_scan(obj) } else { wasm_scan(obj) };
                             if let Some(scan) = scan {
                                 if elf && scan.unshareable {
@@ -2206,6 +2232,13 @@ impl Dynamic {
                                 undefined.extend(scan.undefined);
                                 writable.extend(scan.writable);
                             }
+                        });
+                        if let Err(e) = read {
+                            let mut g = err.lock().unwrap_or_else(|x| x.into_inner());
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            return;
                         }
                         let mut set: BTreeSet<String> =
                             undefined.difference(&defined).cloned().collect();
@@ -2562,12 +2595,8 @@ fn export_args(
             text.push_str(&format!("--export-if-defined={n}\n"));
             continue;
         }
-        // the allocator's entry points are in every app, and only demanded ones are kept by the linker
-        let guessed = runtime.contains(n) && !learned.contains(n) && !n.contains("___rustc");
-        text.push_str(&format!(
-            "--undefined={n}\n{}={n}\n",
-            if guessed { "--export-if-defined" } else { "--export" }
-        ));
+        let _ = runtime.contains(n);
+        text.push_str(&format!("--undefined={n}\n--export-if-defined={n}\n"));
     }
     text
 }

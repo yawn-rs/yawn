@@ -351,10 +351,12 @@ fn overlaid(
             let p = Path::new(path);
             let stem = p.file_stem().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             let file = overlay.join(format!("{stem}{SUFFIX}.rmeta"));
-            out.push("--extern".to_string());
-            out.push(format!("{name}={}", file.display()));
-            i += 2;
-            continue;
+            if file.exists() {
+                out.push("--extern".to_string());
+                out.push(format!("{name}={}", file.display()));
+                i += 2;
+                continue;
+            }
         }
         out.push(argv[i].clone());
         i += 1;
@@ -382,9 +384,57 @@ pub fn run(
 ) -> Result<Vec<(String, PathBuf, bool)>, SideError> {
     let fallback = |why: &str| SideError::Fallback(why.to_string());
     let deps = deps_of(b.recs, b.scope);
-    let sigs = b.overlay.sigs();
+    let mut sigs = b.overlay.sigs();
+    let mut touches_sigs = sigs.clone();
+    loop {
+        let before = touches_sigs.len();
+        for (c, ds) in &deps {
+            if !touches_sigs.contains(c) && ds.iter().any(|d| touches_sigs.contains(d)) {
+                touches_sigs.insert(c.clone());
+            }
+        }
+        if touches_sigs.len() == before {
+            break;
+        }
+    }
+    let mut dirty: BTreeSet<String> = full.iter().cloned().collect();
+    loop {
+        let before = dirty.len();
+        for (c, ds) in &deps {
+            if !dirty.contains(c) && ds.iter().any(|d| dirty.contains(d)) {
+                dirty.insert(c.clone());
+            }
+        }
+        if dirty.len() == before {
+            break;
+        }
+    }
+    let mut needed: BTreeSet<String> = full.iter().cloned().collect();
+    let mut seen_up: BTreeSet<String> = full.iter().cloned().collect();
+    let mut queue: Vec<String> = full.to_vec();
+    let mut extra_sigs: Vec<String> = Vec::new();
+    while let Some(cur) = queue.pop() {
+        if let Some(ds) = deps.get(&cur) {
+            for d in ds {
+                if !touches_sigs.contains(d) {
+                    continue;
+                }
+                if sigs.insert(d.clone()) {
+                    extra_sigs.push(d.clone());
+                }
+                if b.overlay.rlib(d).is_none() || dirty.contains(d) {
+                    needed.insert(d.clone());
+                }
+                if seen_up.insert(d.clone()) {
+                    queue.push(d.clone());
+                }
+            }
+        }
+    }
+    if !extra_sigs.is_empty() {
+        b.overlay.add(extra_sigs);
+    }
     let sigs = &sigs;
-    let needed: BTreeSet<String> = full.iter().cloned().collect();
     let mut memo = BTreeMap::new();
     let mut levels: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for n in &needed {
@@ -422,9 +472,13 @@ pub fn run(
         }
         let mut mismatch = false;
         for (name, ok, seen) in ran {
+            let is_overlay_err = |msg: &str| {
+                msg.contains("different versions of crate")
+                    || (msg.contains("can't find crate for") && msg.contains("yawn_split_"))
+            };
             let diag_mismatch = seen.iter().any(|p| match p {
-                Parsed::Diagnostic(d) => d.message.contains("two different versions of crate"),
-                Parsed::Other(s) => s.contains("two different versions of crate"),
+                Parsed::Diagnostic(d) => is_overlay_err(&d.message),
+                Parsed::Other(s) => is_overlay_err(s),
                 _ => false,
             });
             if diag_mismatch {

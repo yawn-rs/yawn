@@ -1,6 +1,7 @@
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 use syn::visit_mut::{self, VisitMut};
 
@@ -55,8 +56,10 @@ impl VisitMut for Literals {
     }
 }
 
+type Normalized = Arc<(String, Vec<(String, String)>)>;
+
 #[derive(Default, Clone)]
-pub struct Snapshot(BTreeMap<PathBuf, (String, Vec<(String, String)>)>, BTreeMap<PathBuf, String>);
+pub struct Snapshot(BTreeMap<PathBuf, Normalized>, BTreeMap<PathBuf, Arc<String>>);
 
 /// What the last [`Snapshot::read`] saw, so the next one parses only the files that changed
 #[derive(Default)]
@@ -141,8 +144,8 @@ impl Snapshot {
             });
             let results = parsed.into_inner().unwrap_or_else(|e| e.into_inner())?;
             for (path, stamp, norm, server) in results {
-                out.0.insert(path.clone(), norm);
-                out.1.insert(path.clone(), server);
+                out.0.insert(path.clone(), Arc::new(norm));
+                out.1.insert(path.clone(), Arc::new(server));
                 stamps.insert(path, stamp);
             }
         }
@@ -165,8 +168,9 @@ impl Snapshot {
         }
         let mut replacements = BTreeMap::new();
         let mut unchanged = BTreeSet::new();
-        for (path, (code, values)) in &self.0 {
-            let (next_code, next_values) = next.0.get(path)?;
+        for (path, current) in &self.0 {
+            let (code, values) = &**current;
+            let (next_code, next_values) = &**next.0.get(path)?;
             let same =
                 if server { self.1.get(path)? == next.1.get(path)? } else { code == next_code };
             if !same || values.len() != next_values.len() {
@@ -236,8 +240,8 @@ mod tests {
     use super::*;
     fn snapshot(source: &str) -> Snapshot {
         Snapshot(
-            BTreeMap::from([(PathBuf::from("a.rs"), normalize(source).unwrap())]),
-            BTreeMap::from([(PathBuf::from("a.rs"), server_form(source).unwrap())]),
+            BTreeMap::from([(PathBuf::from("a.rs"), Arc::new(normalize(source).unwrap()))]),
+            BTreeMap::from([(PathBuf::from("a.rs"), Arc::new(server_form(source).unwrap()))]),
         )
     }
     #[test]

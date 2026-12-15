@@ -4,6 +4,7 @@ pub mod dynamic;
 pub mod fetch;
 mod literals;
 pub mod loading;
+pub mod memory;
 pub mod overlay;
 mod patch;
 pub mod project;
@@ -163,6 +164,7 @@ struct Dev {
     bindgen: Option<wasm_bindgen::Tool>,
     literal_baseline: Option<literals::Snapshot>,
     literal_patch: bool,
+    early_patched: Option<u64>,
     /// The last build only made modules the open page can load
     module_swap: bool,
     _watcher: Option<RecommendedWatcher>,
@@ -241,6 +243,7 @@ impl Dev {
             bindgen: None,
             literal_baseline: None,
             literal_patch: false,
+            early_patched: None,
             module_swap: false,
             _watcher: None,
         }
@@ -258,8 +261,23 @@ impl Dev {
         self.saves_seen.load(Ordering::SeqCst) != self.cycle_saves
     }
 
+    fn sweep_truncated_artifacts(&self) {
+        let mut removed = 0usize;
+        for dir in [CLIENT_TARGET_DIR, SERVER_TARGET_DIR] {
+            removed += remove_truncated_rlibs(&self.project.root.join(dir));
+        }
+        if removed > 0 {
+            self.log(
+                Level::Warn,
+                "dev",
+                format!("removed {removed} truncated build artifacts left by an interrupted build"),
+            );
+        }
+    }
+
     fn run(&mut self) {
         let _dev = yawn_rsx::project::DevMark::new(&self.project.root);
+        memory::tune();
         // Shutdown: abort a running build and wake the loop
         {
             let (stop, kill, warm_kill, tx) = (
@@ -315,6 +333,7 @@ impl Dev {
             self.log(Level::Error, "watch", format!("cannot watch files: {e}"));
             return;
         }
+        self.sweep_truncated_artifacts();
         self.cycle(ChangeSet::initial());
 
         while !self.stopping() {
@@ -527,6 +546,7 @@ impl Dev {
         }
         self.join_prewarm();
         self.literal_patch = false;
+        self.early_patched = None;
         self.module_swap = false;
         self.cycle_saves = self.saves_seen.load(Ordering::SeqCst);
         if !self.carry.is_empty() {
@@ -587,7 +607,7 @@ impl Dev {
                 &self.project.config.tailwind,
                 &log,
             ) {
-                self.tailwind = Some(prepared);
+                self.tailwind = Some(prepared.watching());
             }
         }
         let overlap =
@@ -694,7 +714,7 @@ impl Dev {
             }
         }
         if !server_changed {
-            if self.literal_patch && !cs.asset {
+            if self.literal_patch && !cs.asset && cs.data.is_empty() {
                 for href in &cs.css {
                     self.send_control(&format!("css {rev} {href}"));
                 }
@@ -704,7 +724,9 @@ impl Dev {
                 if tailwind_changed {
                     self.send_control(&format!("css {rev} {}", config::TAILWIND_URL));
                 }
-                self.send_control(&format!("patch {rev}"));
+                if self.early_patched != Some(rev) {
+                    self.send_control(&format!("patch {rev}"));
+                }
             } else if cs.needs_reload() {
                 for path in &cs.data {
                     self.send_control(&format!(
@@ -712,7 +734,7 @@ impl Dev {
                         yawn::protocol::escape_line(&path.to_string_lossy())
                     ));
                 }
-                if self.module_swap && !cs.asset {
+                if self.module_swap && !cs.asset && cs.data.is_empty() {
                     for href in &cs.css {
                         self.send_control(&format!("css {rev} {href}"));
                     }
@@ -755,7 +777,7 @@ impl Dev {
                 &self.project.config.tailwind,
                 &log,
             )?;
-            self.tailwind = Some(prepared);
+            self.tailwind = Some(prepared.watching());
         }
         let built = self.tailwind.as_ref().expect("just set").build()?;
         self.log(Level::Info, "tailwind", format!("css built in {}", fmt_duration(built.duration)));
@@ -804,7 +826,15 @@ impl Dev {
                 }
                 timings.push(format!("rsx {}", fmt_duration(rsx_t.elapsed())));
             } else {
-                rsx_ok = self.compile_rsx(errors, &mut counts);
+                let early = !cs.initial
+                    && !cs.restart
+                    && !cs.server
+                    && !cs.manual
+                    && !cs.asset
+                    && cs.data.is_empty()
+                    && !cs.files.is_empty()
+                    && cs.files.iter().all(|p| p.extension().is_some_and(|e| e == "rsx"));
+                rsx_ok = self.compile_rsx(errors, &mut counts, early);
                 if rsx_ok {
                     timings.push(format!("rsx {}", fmt_duration(rsx_t.elapsed())));
                 } else {
@@ -890,9 +920,11 @@ impl Dev {
         {
             match d.plan() {
                 dynamic::Plan::Nothing => {
+                    d.commit_plan();
                     self.log(Level::Debug, "client", "hot swap: no generated code changed");
                 }
                 dynamic::Plan::Full(why) => {
+                    d.rollback_plan();
                     self.log(Level::Debug, "client", format!("full build: {why}"));
                     d.reset_exports();
                 }
@@ -979,8 +1011,11 @@ impl Dev {
                     let blocked = leaves.iter().any(|l| d.native_blocked(&l.dir));
                     let body_only = leaves.iter().all(|l| !l.sig);
                     let side = |d: &mut dynamic::Dynamic| {
+                        if leaves.iter().all(|l| l.server_only) {
+                            return vec![(Vec::new(), Ok(()))];
+                        }
                         if overlay_wasm {
-                            if body_only && recs.iter().all(Option::is_some) {
+                            if (body_only || leaves.len() == 1) && recs.iter().all(Option::is_some) {
                                 let mut out = Vec::new();
                                 let mut all_patched = true;
                                 for (leaf, rec) in leaves.iter().zip(&recs) {
@@ -1087,7 +1122,9 @@ impl Dev {
                             let job = scope.spawn(|| {
                                 let mut out = Vec::new();
                                 if overlay_native {
-                                    if body_only && recs.iter().all(Option::is_some) {
+                                    if (body_only || leaves.len() == 1)
+                                        && recs.iter().all(Option::is_some)
+                                    {
                                         let mut patched = Vec::new();
                                         let mut all_patched = true;
                                         for (leaf, rec) in leaves.iter().zip(&recs) {
@@ -1212,12 +1249,16 @@ impl Dev {
                     };
                     let mut all = true;
                     for (seen, r) in results {
-                        for p in &seen {
-                            self.report(p, errors, &mut counts, "client");
-                        }
                         match r {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                for p in &seen {
+                                    self.report(p, errors, &mut counts, "client");
+                                }
+                            }
                             Err(dynamic::SideError::Failed) => {
+                                for p in &seen {
+                                    self.report(p, errors, &mut counts, "client");
+                                }
                                 self.report_plain(&seen, errors, &mut counts, "client");
                                 ok = false;
                                 sided = true;
@@ -1376,12 +1417,16 @@ impl Dev {
                                         (seen, r)
                                     }
                                 };
-                                for p in &seen {
-                                    self.report(p, errors, &mut counts, "server");
-                                }
                                 match r {
-                                    Ok(()) => {}
+                                    Ok(()) => {
+                                        for p in &seen {
+                                            self.report(p, errors, &mut counts, "server");
+                                        }
+                                    }
                                     Err(dynamic::SideError::Failed) => {
+                                        for p in &seen {
+                                            self.report(p, errors, &mut counts, "server");
+                                        }
                                         self.report_plain(&seen, errors, &mut counts, "server");
                                         ok = false;
                                         done = false;
@@ -1417,6 +1462,11 @@ impl Dev {
                             let _ = literals::write(&self.project.dev_dir, &Default::default());
                             self.literal_baseline = Some(next);
                         }
+                    }
+                    if all && ok && !self.superseded() {
+                        d.commit_plan();
+                    } else {
+                        d.rollback_plan();
                     }
                 }
             }
@@ -1544,6 +1594,10 @@ impl Dev {
         for line in huss_core::profile::take().iter().filter(|l| !l.contains(" native-rustc ")) {
             self.log(Level::Info, "profile", line.trim_start_matches("SIDE-PROF "));
         }
+        let (before, after) = memory::release();
+        if std::env::var_os("YAWN_PROFILE").is_some() && before > 0 {
+            self.log(Level::Info, "profile", format!("memory {} MB -> {} MB", before / 1024, after / 1024));
+        }
         if ok {
             self.log(
                 Level::Info,
@@ -1576,7 +1630,7 @@ impl Dev {
             return false;
         }
         let (mut errors, mut counts) = (Vec::new(), (0u32, 0u32));
-        if !self.compile_rsx(&mut errors, &mut counts) {
+        if !self.compile_rsx(&mut errors, &mut counts, false) {
             return false;
         }
         let mirrors =
@@ -1586,9 +1640,47 @@ impl Dev {
             .all(|f| f.strip_prefix("src").is_ok_and(|under| mirrors.join(under).is_file()))
     }
 
-    fn compile_rsx(&mut self, errors: &mut Vec<String>, counts: &mut (u32, u32)) -> bool {
+    fn compile_rsx(
+        &mut self,
+        errors: &mut Vec<String>,
+        counts: &mut (u32, u32),
+        early: bool,
+    ) -> bool {
         yawn_rsx::project::DevMark::refresh(&self.project.root);
-        match rsx::compile(&self.project.root) {
+        let rsx_result = if early
+            && self.server.is_some()
+            && let (Some(base), Some(server_base)) =
+                (self.literal_baseline.as_ref(), self.server_baseline.as_ref())
+        {
+            let (root, libs, dev_dir) =
+                (&self.project.root, &self.project.libs, &self.project.dev_dir);
+            let (cache, server, rev) = (&mut self.snapshot_cache, &self.server, self.rev);
+            let mut sent = false;
+            let mut after_files = || {
+                let Some(next) = literals::Snapshot::read(root, libs, cache) else { return };
+                let Some(values) = base.replacements(&next) else { return };
+                let Some(server_values) = server_base.server_replacements(&next) else { return };
+                if literals::write_server(dev_dir, &server_values).is_err()
+                    || literals::write(dev_dir, &values).is_err()
+                {
+                    return;
+                }
+                if let Some(sp) = server
+                    && let Some(stdin) = sp.stdin.borrow_mut().as_mut()
+                    && writeln!(stdin, "patch {rev}").and_then(|_| stdin.flush()).is_ok()
+                {
+                    sent = true;
+                }
+            };
+            let result = rsx::compile_with_checkpoint(root, &mut after_files);
+            if sent {
+                self.early_patched = Some(rev);
+            }
+            result
+        } else {
+            rsx::compile(&self.project.root)
+        };
+        match rsx_result {
             Ok(report) => {
                 if report.written > 0 {
                     self.log(
@@ -2431,4 +2523,45 @@ fn cargo_is_nightly() -> bool {
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .is_some_and(|v| v.contains("nightly"))
     })
+}
+
+fn remove_truncated_rlibs(target: &Path) -> usize {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let path = e.path();
+            let Ok(ty) = e.file_type() else { continue };
+            if ty.is_dir() {
+                walk(&path, out);
+            } else if ty.is_file()
+                && path.extension().is_some_and(|x| x == "rlib")
+                && e.metadata().is_ok_and(|m| m.len() == 0)
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(target, &mut found);
+    for f in &found {
+        let _ = std::fs::remove_file(f);
+        let Some(stem) = f.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Some(hash) = stem.rsplit('-').next() else { continue };
+        let mut profile = f.parent();
+        while let Some(p) = profile {
+            let fp = p.join(".fingerprint");
+            if fp.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&fp) {
+                    for e in entries.flatten() {
+                        if e.file_name().to_string_lossy().ends_with(&format!("-{hash}")) {
+                            let _ = std::fs::remove_dir_all(e.path());
+                        }
+                    }
+                }
+                break;
+            }
+            profile = p.parent();
+        }
+    }
+    found.len()
 }

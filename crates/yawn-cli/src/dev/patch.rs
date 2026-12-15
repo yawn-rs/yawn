@@ -235,12 +235,33 @@ fn source(lib_rs: &str, krate: &str, files: &[PathBuf]) -> Option<String> {
             .chain(module.iter().cloned())
             .collect::<Vec<_>>()
             .join("::");
-        node.text.push_str(
-            &parts
-                .replace("{HOME}", &path)
-                .replace("::core::module_path!()", &format!("{home:?}"))
-                .replace("module_path!()", &format!("{home:?}")),
-        );
+        let home_lit = format!("{home:?}");
+        let mut patched = parts
+            .replace("{HOME}", &path)
+            .replace(":: core :: module_path ! ()", &home_lit)
+            .replace("::core::module_path!()", &home_lit)
+            .replace("module_path ! ()", &home_lit)
+            .replace("module_path!()", &home_lit);
+        let mut extra_calls = String::new();
+        let mut scan = patched.as_str();
+        while let Some(at) = scan.find("pub fn __patch_") {
+            let after = &scan[at + 7..];
+            if let Some(end) = after.find('(') {
+                let fn_name = after[..end].trim();
+                if fn_name.ends_with("___yawn_register") {
+                    extra_calls.push_str(fn_name);
+                    extra_calls.push_str("(); ");
+                }
+            }
+            scan = &scan[at + 7..];
+        }
+        if !extra_calls.is_empty()
+            && let Some(pos) = patched.find("pub extern \"C\" fn __yawn_register_fns_")
+            && let Some(brace) = patched[pos..].find('{')
+        {
+            patched.insert_str(pos + brace + 1, &format!("\n{extra_calls}"));
+        }
+        node.text.push_str(&patched);
     }
     let mut out = String::from("#![allow(warnings)]\n");
     out.push_str(&format!("extern crate {krate} as host;\npub use host::*;\n"));

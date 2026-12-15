@@ -62,32 +62,72 @@ pub fn tool(root: &Path, log: &dyn Fn(&str)) -> Result<Tool, String> {
     resolve(root, log).map(Tool::Exe)
 }
 
+const CHILD_ARG: &str = "__wasm_bindgen";
+
+fn run_in_process(wasm: &Path, out: &Path, opts: &Options) -> Result<(), String> {
+    let (wasm, out) = (wasm.to_path_buf(), out.to_path_buf());
+    let (name, demangle, remove) = (opts.out_name.to_string(), opts.demangle, opts.remove_names);
+    let keep = opts.keep_linker_exports;
+    std::panic::catch_unwind(move || -> Result<(), String> {
+        let mut b = wasm_bindgen_cli_support::Bindgen::new();
+        b.input_path(&wasm)
+            .typescript(false)
+            .demangle(demangle)
+            .omit_default_module_path(false)
+            .remove_name_section(remove)
+            .keep_lld_exports(keep)
+            .out_name(&name);
+        b.web(true).map_err(|e| e.to_string())?;
+        b.generate(&out).map_err(|e| format!("{e:#}"))
+    })
+    .map_err(|_| "wasm-bindgen panicked".to_string())?
+    .map_err(|e| format!("wasm-bindgen failed: {}", e.lines().next().unwrap_or("unknown error")))
+}
+
+pub fn child() -> Option<std::process::ExitCode> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) != Some(CHILD_ARG) || args.len() != 8 {
+        return None;
+    }
+    let flag = |i: usize| args[i] == "1";
+    let opts = Options {
+        out_name: &args[4],
+        demangle: flag(5),
+        remove_names: flag(6),
+        keep_linker_exports: flag(7),
+    };
+    match run_in_process(Path::new(&args[2]), Path::new(&args[3]), &opts) {
+        Ok(()) => Some(std::process::ExitCode::SUCCESS),
+        Err(e) => {
+            eprintln!("{e}");
+            Some(std::process::ExitCode::FAILURE)
+        }
+    }
+}
+
 /// Writes `<out_name>.js` and `<out_name>_bg.wasm` into `out`
 pub fn run(tool: &Tool, wasm: &Path, out: &Path, opts: &Options) -> Result<(), String> {
     match tool {
         Tool::BuiltIn => {
-            let (wasm, out) = (wasm.to_path_buf(), out.to_path_buf());
-            let (name, demangle, remove) =
-                (opts.out_name.to_string(), opts.demangle, opts.remove_names);
-            let keep = opts.keep_linker_exports;
-            // a bug in the library must not take the whole `yawn dev` down
-            std::panic::catch_unwind(move || -> Result<(), String> {
-                let mut b = wasm_bindgen_cli_support::Bindgen::new();
-                b.input_path(&wasm)
-                    .typescript(false)
-                    .demangle(demangle)
-                    // the CLI's default: `init()` without an argument finds `<name>_bg.wasm`
-                    .omit_default_module_path(false)
-                    .remove_name_section(remove)
-                    .keep_lld_exports(keep)
-                    .out_name(&name);
-                b.web(true).map_err(|e| e.to_string())?;
-                b.generate(&out).map_err(|e| format!("{e:#}"))
-            })
-            .map_err(|_| "wasm-bindgen panicked".to_string())?
-            .map_err(|e| {
-                format!("wasm-bindgen failed: {}", e.lines().next().unwrap_or("unknown error"))
-            })
+            let spawned = std::env::current_exe().ok().and_then(|exe| {
+                Command::new(exe)
+                    .arg(CHILD_ARG)
+                    .arg(wasm)
+                    .arg(out)
+                    .arg(opts.out_name)
+                    .args([opts.demangle, opts.remove_names, opts.keep_linker_exports].map(|b| if b { "1" } else { "0" }))
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .ok()
+            });
+            match spawned {
+                Some(o) if o.status.success() => Ok(()),
+                Some(o) => {
+                    let text = String::from_utf8_lossy(&o.stderr);
+                    Err(format!("wasm-bindgen failed: {}", text.lines().next().unwrap_or("unknown error")))
+                }
+                None => run_in_process(wasm, out, opts),
+            }
         }
         Tool::Exe(exe) => {
             let mut cmd = Command::new(exe);
