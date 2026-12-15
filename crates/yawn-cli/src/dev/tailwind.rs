@@ -1,6 +1,8 @@
 use super::fetch;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::io::BufRead;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use yawn::config::{TAILWIND_FILE, TailwindSection};
 
@@ -15,6 +17,172 @@ pub struct Tailwind {
     input: PathBuf,
     output: PathBuf,
     root: PathBuf,
+    watching: bool,
+    watch: Mutex<Option<Arc<Watch>>>,
+    seen: Mutex<Option<u64>>,
+    spawned_once: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct WatchState {
+    done: u64,
+    consumed: u64,
+    started: bool,
+    last_done: Option<Instant>,
+    errors: Vec<String>,
+    exited: bool,
+}
+
+const IDLE: Duration = Duration::from_secs(90);
+
+struct Watch {
+    state: Arc<(Mutex<WatchState>, Condvar)>,
+    child: Arc<Mutex<Child>>,
+    last_used: Arc<Mutex<Instant>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    _stdin: ChildStdin,
+}
+
+fn stop_child(child: &Mutex<Child>) {
+    if let Ok(mut c) = child.lock() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop_child(&self.child);
+    }
+}
+
+fn content_hash(path: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let bytes = std::fs::read(path).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    Some(h.finish())
+}
+
+impl Watch {
+    fn spawn(bin: &Path, input: &Path, output: &Path, root: &Path) -> Option<Watch> {
+        let mut child = Command::new(bin)
+            .current_dir(root)
+            .arg("-i")
+            .arg(input)
+            .arg("-o")
+            .arg(output)
+            .arg("--watch")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let state: Arc<(Mutex<WatchState>, Condvar)> = Default::default();
+        let readers: Vec<Box<dyn std::io::Read + Send>> =
+            vec![Box::new(child.stdout.take()?), Box::new(child.stderr.take()?)];
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(readers.len()));
+        for r in readers {
+            let (state, live) = (state.clone(), live.clone());
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(r).lines().map_while(Result::ok) {
+                    let (lock, cv) = &*state;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let text = super::cargo::strip_ansi(&line);
+                    let text = text.trim();
+                    if text.starts_with("Done in") {
+                        st.done += 1;
+                        if !st.started {
+                            st.started = true;
+                            st.consumed = st.done;
+                        }
+                        st.last_done = Some(Instant::now());
+                        st.errors.clear();
+                    } else if !text.is_empty() && !text.starts_with('≈') && st.errors.len() < 40 {
+                        st.errors.push(text.to_string());
+                    }
+                    cv.notify_all();
+                }
+                if live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    let (lock, cv) = &*state;
+                    lock.lock().unwrap_or_else(|e| e.into_inner()).exited = true;
+                    cv.notify_all();
+                }
+            });
+        }
+        let child = Arc::new(Mutex::new(child));
+        let last_used = Arc::new(Mutex::new(Instant::now()));
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (child, last_used, stopped, state) =
+                (child.clone(), last_used.clone(), stopped.clone(), state.clone());
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    let idle = last_used.lock().map(|t| t.elapsed()).unwrap_or_default();
+                    if idle >= IDLE {
+                        stop_child(&child);
+                        let (lock, cv) = &*state;
+                        lock.lock().unwrap_or_else(|e| e.into_inner()).exited = true;
+                        cv.notify_all();
+                        return;
+                    }
+                }
+            });
+        }
+        Some(Watch { state, child, last_used, stopped, _stdin: stdin })
+    }
+
+    fn started(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.state;
+        let deadline = Instant::now() + timeout;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.started && !st.exited {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            st = cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        st.started
+    }
+
+    fn settle(&self, first_wait: Duration, quiet: Duration) -> Result<bool, String> {
+        let (lock, cv) = &*self.state;
+        let deadline = Instant::now() + first_wait;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.exited {
+                return Err("tailwindcss exited".to_string());
+            }
+            let wait = if st.done > st.consumed {
+                let since = st.last_done.map_or(quiet, |t| t.elapsed());
+                if since >= quiet {
+                    st.consumed = st.done;
+                    return Ok(true);
+                }
+                quiet - since
+            } else {
+                if !st.errors.is_empty() {
+                    let text = st.errors.join("\n");
+                    st.errors.clear();
+                    return Err(text);
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok(false);
+                }
+                left
+            };
+            st = cv.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
 }
 
 /// What a successful run did
@@ -140,6 +308,10 @@ impl Tailwind {
             input,
             output: dist.join(TAILWIND_FILE),
             root: root.to_path_buf(),
+            watching: false,
+            watch: Mutex::new(None),
+            seen: Mutex::new(None),
+            spawned_once: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -149,7 +321,55 @@ impl Tailwind {
         self
     }
 
+    pub fn watching(mut self) -> Self {
+        self.watching = true;
+        self
+    }
+
+    fn build_watched(&self) -> Option<Result<Built, String>> {
+        let t = Instant::now();
+        let mut slot = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+        let revive = slot.is_none() && self.spawned_once.load(std::sync::atomic::Ordering::SeqCst);
+        if slot.is_none() {
+            std::fs::create_dir_all(self.output.parent()?).ok()?;
+            *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = content_hash(&self.output);
+            *slot = Some(Arc::new(Watch::spawn(&self.bin, &self.input, &self.output, &self.root)?));
+            self.spawned_once.store(true, std::sync::atomic::Ordering::SeqCst);
+            if revive {
+                return None;
+            }
+        }
+        let watch = slot.as_ref()?.clone();
+        drop(slot);
+        *watch.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        if !watch.started(Duration::from_secs(120)) {
+            *self.watch.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return None;
+        }
+        let (wait, quiet) = (Duration::from_millis(300), Duration::from_millis(40));
+        match watch.settle(wait, quiet) {
+            Err(e) if e == "tailwindcss exited" => {
+                *self.watch.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.build_watched()
+            }
+            Err(e) => Some(Err(e)),
+            Ok(_) => {
+                let now = content_hash(&self.output);
+                let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+                let changed = *seen != now;
+                *seen = now;
+                Some(Ok(Built { duration: t.elapsed(), changed }))
+            }
+        }
+    }
+
     pub fn build(&self) -> Result<Built, String> {
+        if self.watching
+            && !self.minify
+            && let Some(built) = self.build_watched()
+        {
+            return built;
+        }
         let before = std::fs::read(&self.output).ok();
         std::fs::create_dir_all(self.output.parent().expect("has parent"))
             .map_err(|e| e.to_string())?;
