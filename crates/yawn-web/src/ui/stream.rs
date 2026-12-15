@@ -61,11 +61,8 @@ export function streamClose(h) { h.closed = true; clearTimeout(h.timer); if (h.e
         fn stream_close(source: &JsValue);
     }
 
-    pub fn open(
-        url: &str,
-        mut on_message: impl FnMut(String) + 'static,
-        mut on_state: impl FnMut(bool) + 'static,
-    ) {
+    #[inline(never)]
+    fn open_dyn(url: &str, mut on_message: Box<dyn FnMut(String)>, mut on_state: Box<dyn FnMut(bool)>) {
         let owner = ambient::capture_owner();
         let callback = Closure::<dyn FnMut(String)>::new(move |text: String| {
             ambient::run_in_owner(owner, || batch(|| on_message(text)));
@@ -79,5 +76,13 @@ export function streamClose(h) { h.closed = true; clearTimeout(h.timer); if (h.e
             crate::task::defer_drop(callback);
             crate::task::defer_drop(state);
         });
+    }
+
+    pub fn open(
+        url: &str,
+        on_message: impl FnMut(String) + 'static,
+        on_state: impl FnMut(bool) + 'static,
+    ) {
+        open_dyn(url, Box::new(on_message), Box::new(on_state));
     }
 }

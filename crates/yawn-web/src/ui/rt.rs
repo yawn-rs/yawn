@@ -359,6 +359,37 @@ fn show_dyn(
     switch_dyn(cond, Box::new(move |on| if on { then.call() } else { otherwise.call() }))
 }
 
+pub fn dyn_view(build: impl FnMut() -> View + 'static) -> View {
+    dyn_view_dyn(Box::new(build))
+}
+
+#[inline(never)]
+fn dyn_view_dyn(mut build: Box<dyn Call<View>>) -> View {
+    let start = comment();
+    let end = comment();
+    let initial: Rc<RefCell<Vec<NodeId>>> = Rc::default();
+    let first_nodes = initial.clone();
+    let mut first = true;
+    effect(move || {
+        let nodes = in_region(|| build.call()).into_nodes();
+        if first {
+            first = false;
+            *first_nodes.borrow_mut() = nodes;
+        } else {
+            with_backend(|b| {
+                b.remove_between(start, end);
+                for n in nodes {
+                    b.insert_before(end, n);
+                }
+            });
+        }
+    });
+    let mut nodes = vec![start];
+    nodes.append(&mut initial.borrow_mut());
+    nodes.push(end);
+    View::Many(nodes)
+}
+
 /// A region that's rebuilt when `key` changes: `build(key)` runs once per distinct value, the
 /// previous build's effects, listeners and nodes are disposed first
 pub fn switch<K: PartialEq + Clone + 'static>(

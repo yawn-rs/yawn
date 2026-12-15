@@ -597,7 +597,8 @@ pub fn start_with<C: Component + 'static>(make: impl FnMut() -> C + 'static) {
     host.set_text_content(None);
     let mut backend = WebBackend::new();
     let id = backend.adopt(host);
-    crate::ui::mount(Box::new(backend), id, build());
+    let root = build();
+    crate::ui::mount(Box::new(backend), id, root);
 }
 
 /// Declares the client entry point: `yawn::client!(counter::Counter);` mounts the component (built
