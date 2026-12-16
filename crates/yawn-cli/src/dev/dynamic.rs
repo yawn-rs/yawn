@@ -2121,7 +2121,11 @@ impl Dynamic {
             return Ok(false);
         }
         let name = exe.file_name().ok_or_else(|| std::io::Error::other("no file name"))?;
-        relink_copy(&bin.out_dir.join(name), exe)?;
+        let mut linked = bin.out_dir.join(name);
+        if !linked.exists() {
+            linked = bin.out_dir.join(name.to_string_lossy().replace('-', "_"));
+        }
+        relink_copy(&linked, exe)?;
         self.server_exports = wanted;
         self.save_exports_stamp();
         Ok(true)
@@ -2270,6 +2274,9 @@ impl Dynamic {
 }
 
 fn relink_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !src.exists() {
+        return Err(std::io::Error::other(format!("{} was not built", src.display())));
+    }
     let _ = std::fs::remove_file(dst);
     std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ()))
 }

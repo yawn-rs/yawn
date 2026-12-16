@@ -79,6 +79,11 @@ fn build_client(root: &Path, project: &Project, pkg: &Path) -> Result<(), CliErr
             .collect()
     };
     args.extend(profile.iter().map(String::as_str));
+    if std::fs::read_to_string(root.join(yawn_rsx::manifest::MANIFEST))
+        .is_ok_and(|m| m.contains("yawn-link-trap"))
+    {
+        args.extend(["--features", "yawn-link-trap"]);
+    }
     let tail: &[&str] = if std::env::var_os("YAWN_NO_SPLIT").is_some() {
         &[]
     } else {
@@ -115,11 +120,164 @@ fn build_client(root: &Path, project: &Project, pkg: &Path) -> Result<(), CliErr
     Ok(())
 }
 
+pub(crate) fn scan_objects() -> bool {
+    !cfg!(target_os = "linux") || std::env::var_os("YAWN_SCAN_OBJECTS").is_some()
+}
+
+pub(crate) fn relocs_flags() -> String {
+    let base = std::env::var("RUSTFLAGS").unwrap_or_default();
+    let extra = if scan_objects() { "-C save-temps" } else { "-C link-arg=-Wl,--emit-relocs" };
+    format!("{base} {extra}").trim().to_string()
+}
+
+fn objects_of(exe: &Path) -> Vec<PathBuf> {
+    let Some(parent) = exe.parent() else { return Vec::new() };
+    let mut found = Vec::new();
+    if let Ok(crates) = std::fs::read_dir(parent.join("build")) {
+        for krate in crates.flatten() {
+            let Ok(units) = std::fs::read_dir(krate.path()) else { continue };
+            for unit in units.flatten() {
+                let Ok(files) = std::fs::read_dir(unit.path().join("out")) else { continue };
+                found.extend(files.flatten().map(|f| f.path()).filter(|p| {
+                    let name = p.to_string_lossy();
+                    name.ends_with(".rcgu.o") && !name.contains("build_script_build")
+                }));
+            }
+        }
+    }
+    if let Ok(files) = std::fs::read_dir(parent.join("deps")) {
+        found.extend(
+            files.flatten().map(|f| f.path()).filter(|p| p.to_string_lossy().ends_with(".rcgu.o")),
+        );
+    }
+    found
+}
+
+type Stamp = (std::time::SystemTime, u64);
+
+fn cached_graph(
+    path: &Path,
+    object: bool,
+) -> Option<std::sync::Arc<Result<yawn_taint::scan_native::Graph, String>>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<
+        Mutex<HashMap<PathBuf, (Stamp, Arc<Result<yawn_taint::scan_native::Graph, String>>)>>,
+    > = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = (meta.modified().ok()?, meta.len());
+    let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
+    if let Some((seen, graph)) = cache.get(path)
+        && *seen == stamp
+    {
+        return Some(graph.clone());
+    }
+    let id = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut h);
+        h.finish()
+    };
+    let graph = Arc::new(std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
+        if object {
+            yawn_taint::scan_native::read_object(id, &b)
+        } else {
+            yawn_taint::scan_native::read(id, &b)
+        }
+    }));
+    cache.insert(path.to_path_buf(), (stamp, graph.clone()));
+    Some(graph)
+}
+
+pub fn server_trap(exe: &Path, libs: &[PathBuf]) -> Option<String> {
+    let mut graphs = Vec::new();
+    if scan_objects() {
+        for path in objects_of(exe).iter().chain(libs) {
+            graphs.push(cached_graph(path, true)?);
+        }
+    } else {
+        for path in std::iter::once(exe).chain(libs.iter().map(PathBuf::as_path)) {
+            graphs.push(cached_graph(path, false)?);
+        }
+    }
+    let mut views = Vec::new();
+    for g in &graphs {
+        match g.as_ref() {
+            Ok(g) => views.push(g),
+            Err(e) => {
+                eprintln!("warning: browser-only code in the server build was not checked: {e}");
+                return None;
+            }
+        }
+    }
+    let report = match yawn_taint::scan_native::scan_graphs(&views) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("warning: browser-only code in the server build was not checked: {e}");
+            return None;
+        }
+    };
+    let hit = report.traps.first()?;
+    Some(format!(
+        "reached through:\n  {}\ncall it from an event handler or `spawn_local`, or pick the side with `server_or`",
+        hit.trace.join("\n  -> ")
+    ))
+}
+
 fn build_server(root: &Path, project: &Project) -> Result<PathBuf, CliError> {
-    cargo(root, &["build", "--release", "--bin", &project.package], "target", "server build", &[])?;
+    let mut args = vec!["build", "--release", "--bin", &project.package];
+    if std::fs::read_to_string(root.join(yawn_rsx::manifest::MANIFEST))
+        .is_ok_and(|m| m.contains("yawn-link-trap"))
+    {
+        args.extend(["--features", "yawn-link-trap"]);
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.env("RUSTFLAGS", relocs_flags())
+        .args(cargo_args(root, &args, "target"))
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| CliError::new(format!("cannot run cargo: {e}")))?;
+    let mut captured = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(&mut err);
+        let mut raw = Vec::new();
+        while reader.read_until(b'\n', &mut raw).unwrap_or(0) > 0 {
+            let line = String::from_utf8_lossy(&raw).into_owned();
+            eprint!("{line}");
+            captured.push_str(&line);
+            raw.clear();
+        }
+    }
+    let status = child.wait().map_err(|e| CliError::new(format!("cannot run cargo: {e}")))?;
+    yawn_rsx::manifest::sync_lock_back(root);
+    if !status.success() {
+        let mut e = CliError::new(format!("server build failed ({status})"));
+        if captured.contains("__yawn_client_only_trap") {
+            let mut who: Vec<String> = captured
+                .lines()
+                .filter(|l| l.contains("in function") || l.contains(">>> referenced by"))
+                .map(|l| l.trim().to_string())
+                .collect();
+            who.dedup();
+            who.truncate(8);
+            e = CliError::new("browser-only code is reachable from the server build")
+                .hint(format!(
+                    "call it from an event handler or `spawn_local`, or pick the side with `server_or`\n{}",
+                    who.join("\n")
+                ));
+        }
+        return Err(e);
+    }
     let exe = root.join("target/release").join(&project.package);
     if !exe.is_file() {
         return Err(CliError::new(format!("cargo built no {}", exe.display())));
+    }
+    if let Some(message) = server_trap(&exe, &[]) {
+        return Err(
+            CliError::new("browser-only code is reachable from the server build").hint(message)
+        );
     }
     Ok(exe)
 }
@@ -172,6 +330,33 @@ pub fn run(args: &BuildArgs) -> Result<ExitCode, CliError> {
         let server = build_server(&root, &project);
         (client.join().unwrap_or_else(|_| Err(CliError::new("client build panicked"))), server)
     });
+    let mut client = client;
+    let mut server_build = server_build;
+    let mut healed = 0;
+    let mut unmarked = false;
+    while (client.is_err() || server_build.is_err())
+        && healed < 4
+        && (crate::heal::attempt(&root)
+            || client
+                .as_ref()
+                .err()
+                .is_some_and(|e| crate::heal::unmark(&root, &e.message, &mut unmarked)))
+    {
+        healed += 1;
+        step("code for the other side found in a build; marking it and retrying");
+        if let Err(diags) = rsx::compile_whole(&root) {
+            for d in &diags {
+                eprintln!("{}", rsx::locate(d).rendered);
+            }
+            return Err(CliError::new(format!("{} error(s) in .rsx files", diags.len())));
+        }
+        if client.is_err() {
+            client = build_client(&root, &project, &pkg);
+        }
+        if server_build.is_err() {
+            server_build = build_server(&root, &project);
+        }
+    }
     client?;
     let exe = server_build?;
 

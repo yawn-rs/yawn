@@ -13,6 +13,7 @@ use std::sync::Mutex;
 pub const DIR: &str = "_src";
 
 struct State {
+    taint: Option<yawn_taint::rewrite::Taint>,
     root: PathBuf,
     /// Names a library's code apart from the application's (see `hotfn::set_tag`)
     tag: String,
@@ -34,12 +35,46 @@ fn cache() -> &'static Mutex<Cache> {
 
 /// Whether the compile in progress for `root` makes a mirror
 pub fn active(root: &Path) -> bool {
-    state().lock().is_ok_and(|s| s.get(root).is_some_and(|s| s.on))
+    state().lock().is_ok_and(|s| s.get(root).is_some_and(|s| s.on || s.taint.is_some()))
+}
+
+fn flags_for(root: &Path) -> (bool, Option<yawn_taint::rewrite::Taint>) {
+    state()
+        .lock()
+        .ok()
+        .and_then(|s| s.get(root).map(|s| (s.on, s.taint.clone())))
+        .unwrap_or((false, None))
+}
+
+pub fn taint_signature(root: &Path) -> String {
+    flags_for(root)
+        .1
+        .map(|t| t.crates.into_iter().collect::<Vec<_>>().join(","))
+        .unwrap_or_default()
+}
+
+pub fn taint_state(root: &Path) -> u64 {
+    taint_sig(&flags_for(root).1)
+}
+
+fn taint_text(taint: &Option<yawn_taint::rewrite::Taint>, text: &str) -> Option<String> {
+    let t = taint.as_ref()?;
+    let out = yawn_taint::rewrite::transform(text, t)?;
+    (out.text != text).then_some(out.text)
+}
+
+fn taint_sig(taint: &Option<yawn_taint::rewrite::Taint>) -> u64 {
+    taint.as_ref().map_or(0, |t| hash(&format!("{t:?}")))
 }
 
 /// Generated code, with what a mirror does to the statics of plain modules
 pub fn generated(root: &Path, text: String, unit: &str) -> String {
     if !active(root) {
+        return text;
+    }
+    let (hot, taint) = flags_for(root);
+    let text = taint_text(&taint, &text).unwrap_or(text);
+    if !hot {
         return text;
     }
     let key = hash(&text);
@@ -108,10 +143,22 @@ pub fn begin(root: &Path, on: bool, config: &Path) {
         .and_then(|t| t.get("dev")?.get("split_lines")?.as_integer())
         .map_or(2000, |n| n.max(0) as usize);
     crate::split_nodes::MAX_LINES.store(lines, std::sync::atomic::Ordering::Relaxed);
+    let taint = yawn_taint::deps::taint_for(
+        &fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default(),
+        &fs::read_to_string(config.join("Yawn.toml")).unwrap_or_default(),
+    )
+    .map(|mut t| {
+        t.force = yawn_taint::heal::load(config);
+        if let Some(c) = t.client.as_mut() {
+            c.force = yawn_taint::heal::load_client(config);
+        }
+        t
+    });
     if let Ok(mut s) = state().lock() {
         s.insert(
             root.to_path_buf(),
             State {
+                taint,
                 root: root.to_path_buf(),
                 tag: tag_of(root, config),
                 on,
@@ -159,9 +206,17 @@ fn hash(text: &str) -> u64 {
     std::hash::Hasher::finish(&h)
 }
 
-fn transformed(root: &Path, file: &Path, tag: &str) -> Option<String> {
-    let text = fs::read_to_string(file).ok()?;
-    let key = hash(&text);
+fn transformed(
+    root: &Path,
+    file: &Path,
+    tag: &str,
+    hot: bool,
+    taint: &Option<yawn_taint::rewrite::Taint>,
+) -> Option<String> {
+    let original = fs::read_to_string(file).ok()?;
+    let text = taint_text(taint, &original).unwrap_or_else(|| original.clone());
+    let changed = text != original;
+    let key = hash(&text) ^ taint_sig(taint) ^ (hot as u64);
     if let Ok(c) = cache().lock()
         && let Some((k, out)) = c.get(file)
         && *k == key
@@ -171,22 +226,76 @@ fn transformed(root: &Path, file: &Path, tag: &str) -> Option<String> {
     let unit = file.strip_prefix(root.join("src")).ok()?.to_string_lossy().into_owned();
     crate::hotfn::set_tag(tag);
     crate::hotfn::PUBLICIZE.store(true, std::sync::atomic::Ordering::Relaxed);
-    let out =
-        crate::hotfn::transform(&text, file.parent()?, &unit).map(publicize_wasm_thread_locals);
+    let out = if hot {
+        crate::hotfn::transform(&text, file.parent()?, &unit)
+            .map(publicize_wasm_thread_locals)
+            .or_else(|| changed.then(|| text.clone()))
+    } else {
+        changed.then(|| text.clone())
+    };
+    let out = out.map(|t| absolute_includes(&t, file.parent().unwrap_or(file)));
     if let Ok(mut c) = cache().lock() {
         c.insert(file.to_path_buf(), (key, out.clone()));
     }
     out
 }
 
+fn absolute_includes(text: &str, dir: &Path) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = ["include_str!", "include_bytes!", "include!"]
+        .iter()
+        .filter_map(|m| rest.find(m).map(|i| (i, m.len())))
+        .min_by_key(|(i, _)| *i)
+    {
+        let (i, len) = at;
+        let (head, tail) = rest.split_at(i + len);
+        out.push_str(head);
+        let after = tail.trim_start();
+        let Some(inner) = after.strip_prefix('(').map(str::trim_start) else {
+            rest = tail;
+            continue;
+        };
+        let inner = match inner.strip_prefix("concat!") {
+            Some(c) => c.trim_start().strip_prefix('(').map_or(inner, str::trim_start),
+            None => inner,
+        };
+        let Some(lit) = inner.strip_prefix('"') else {
+            rest = tail;
+            continue;
+        };
+        let Some(end) = lit.find('"') else {
+            rest = tail;
+            continue;
+        };
+        let path = &lit[..end];
+        let skipped = tail.len() - inner.len();
+        if Path::new(path).is_absolute() || path.contains('\\') {
+            rest = tail;
+            continue;
+        }
+        out.push_str(&tail[..skipped]);
+        out.push('"');
+        out.push_str(&dir.join(path).to_string_lossy());
+        rest = &lit[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The file the generated code should name for the source file `file`: its mirror, or itself
 pub fn redirect(file: &Path) -> PathBuf {
     let Ok(mut guard) = state().lock() else { return file.to_path_buf() };
-    let Some(st) = guard.values_mut().filter(|s| s.on).find(|s| file.starts_with(&s.root)) else {
+    let Some(st) = guard
+        .values_mut()
+        .filter(|s| s.on || s.taint.is_some())
+        .find(|s| file.starts_with(&s.root))
+    else {
         return file.to_path_buf();
     };
     let root = st.root.clone();
     let tag = st.tag.clone();
+    let (hot, taint) = (st.on, st.taint.clone());
     if file.strip_prefix(root.join("src")).is_err() {
         return file.to_path_buf();
     }
@@ -205,16 +314,26 @@ pub fn redirect(file: &Path) -> PathBuf {
         rs_files(&dir, &mut files);
         let mut done = Vec::new();
         let mut ok = true;
+        let mut any = false;
         for f in files {
-            match transformed(&root, &f, &tag) {
-                Some(text) => done.push((f, text)),
+            match transformed(&root, &f, &tag, hot, &taint) {
+                Some(text) => {
+                    any = true;
+                    done.push((f, text));
+                }
+                None if !hot => {
+                    if let Ok(text) = fs::read_to_string(&f) {
+                        let text = absolute_includes(&text, f.parent().unwrap_or(&f));
+                        done.push((f, text));
+                    }
+                }
                 None => {
                     ok = false;
                     break;
                 }
             }
         }
-        st.trees.insert(key.clone(), ok.then_some(done));
+        st.trees.insert(key.clone(), (ok && (hot || any)).then_some(done));
     }
     match st.trees.get(&key) {
         Some(Some(_)) => mirrored(&root, file).unwrap_or_else(|| file.to_path_buf()),
@@ -225,7 +344,7 @@ pub fn redirect(file: &Path) -> PathBuf {
 /// Writes every mirror decided on since [`begin`]; the files it wrote go into `keep`
 pub fn write_all(root: &Path, keep: &mut Vec<PathBuf>) -> std::io::Result<usize> {
     let Ok(guard) = state().lock() else { return Ok(0) };
-    let Some(st) = guard.get(root).filter(|s| s.on) else { return Ok(0) };
+    let Some(st) = guard.get(root).filter(|s| s.on || s.taint.is_some()) else { return Ok(0) };
     let mut written = 0;
     for files in st.trees.values().flatten() {
         for (file, text) in files {
@@ -251,6 +370,7 @@ pub fn refresh_plain(root: &Path, files: &[PathBuf]) -> Option<usize> {
         return None;
     }
     let tag = tag_for(root);
+    let (hot, taint) = flags_for(root);
     let mut pending: Vec<(PathBuf, String, bool)> = Vec::with_capacity(files.len());
     for rel in files {
         if rel.extension().is_none_or(|e| e != "rs") || rel.starts_with("src/api") {
@@ -265,7 +385,7 @@ pub fn refresh_plain(root: &Path, files: &[PathBuf]) -> Option<usize> {
             return None;
         }
         let old = fs::read_to_string(&to).ok()?;
-        let new = transformed(root, &abs, &tag)?;
+        let new = transformed(root, &abs, &tag, hot, &taint)?;
         if mod_lines(&old) != mod_lines(&new) {
             return None;
         }

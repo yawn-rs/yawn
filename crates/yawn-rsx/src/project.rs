@@ -368,6 +368,7 @@ fn prepare_file(
     known: &crate::codegen::Registry,
     known_key: u64,
 ) -> Result<Prepared, Diagnostic> {
+    let known_key = known_key ^ crate::mirror::taint_state(root);
     let abs = root.join(display);
     let mirror_on = crate::mirror::active(root);
     let rs_path = out.join(format!("{stem}.rs"));
@@ -746,6 +747,7 @@ fn project_fingerprint(root: &Path, split: bool, dynamic: bool, mirror: bool) ->
         r.hash(&mut h);
         file_stamp(&r.join("Cargo.toml")).hash(&mut h);
         file_stamp(&r.join("Yawn.toml")).hash(&mut h);
+        file_stamp(&root.join(yawn_taint::heal::CACHE)).hash(&mut h);
         hash_dir(&r.join("src"), &mut h);
     }
     format!("# {:016x}", h.finish())

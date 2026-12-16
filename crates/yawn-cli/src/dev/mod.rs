@@ -159,6 +159,7 @@ struct Dev {
     carry: ChangeSet,
     build_id: u32,
     last_progress: std::cell::Cell<Option<Instant>>,
+    held: std::cell::RefCell<Option<Vec<LogEvent>>>,
     saves: HashMap<u64, Instant>,
     last_error: Option<String>,
     bindgen: Option<wasm_bindgen::Tool>,
@@ -238,6 +239,7 @@ impl Dev {
             carry: ChangeSet::default(),
             build_id: 0,
             last_progress: std::cell::Cell::new(None),
+            held: std::cell::RefCell::new(None),
             saves: HashMap::new(),
             last_error: None,
             bindgen: None,
@@ -1483,6 +1485,10 @@ impl Dev {
             self.progress(0, 0, "cargo", true);
             let mark = errors.len();
             let counts_before = counts;
+            let heals = client && self.project.root.join(yawn_rsx::manifest::MANIFEST).is_file();
+            if heals {
+                *self.held.borrow_mut() = Some(Vec::new());
+            }
             let mut done = match early.take() {
                 Some(done) if !client => done,
                 _ => self.run_cargo(client, server, errors, &mut counts),
@@ -1498,6 +1504,39 @@ impl Dev {
                 errors.truncate(mark);
                 counts = counts_before;
                 done = self.run_cargo(client, server, errors, &mut counts);
+            }
+            let mut healed = 0;
+            let mut unmarked = false;
+            while !done.ok
+                && client
+                && healed < 4
+                && !self.superseded()
+                && errors.len() > mark
+                && (crate::heal::attempt(&self.project.root)
+                    || errors[mark..]
+                        .iter()
+                        .any(|e| crate::heal::unmark(&self.project.root, e, &mut unmarked)))
+            {
+                healed += 1;
+                self.log(
+                    Level::Info,
+                    "taint",
+                    "found server-only code in the browser build; marking it and building again",
+                );
+                let _ = rsx::compile_whole(&self.project.root);
+                errors.truncate(mark);
+                counts = counts_before;
+                if let Some(held) = self.held.borrow_mut().as_mut() {
+                    held.clear();
+                }
+                done = self.run_cargo(client, server, errors, &mut counts);
+            }
+            if let Some(held) = self.held.borrow_mut().take()
+                && !done.ok
+            {
+                for ev in held {
+                    self.sink.send(Event::Log(ev));
+                }
             }
             if self.retry_exports {
                 self.retry_exports = false;
@@ -1535,6 +1574,57 @@ impl Dev {
             self.snapshot_cache = cache;
             snapshot = read;
             timings.push(format!("literals {} (background)", fmt_duration(took)));
+        }
+        if crate::build::scan_objects() {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                self.sink.log(
+                    Level::Warn,
+                    "server",
+                    "browser-only code in the server build is checked by `yawn build` only on this system",
+                );
+            }
+        }
+        if ok
+            && !crate::build::scan_objects()
+            && self.project.root.join(yawn_rsx::manifest::MANIFEST).is_file()
+        {
+            let exe =
+                self.project.root.join(SERVER_TARGET_DIR).join("debug").join(&self.project.package);
+            let mut newest: std::collections::BTreeMap<String, (u64, PathBuf)> = Default::default();
+            if let Ok(dir) = std::fs::read_dir(self.project.dev_dir.join("native")) {
+                for entry in dir.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let Some(stem) = name.strip_suffix(".so") else { continue };
+                    let Some((key, version)) = stem.rsplit_once('.') else { continue };
+                    let Ok(version) = version.parse::<u64>() else { continue };
+                    if newest.get(key).is_none_or(|(v, _)| *v < version) {
+                        newest.insert(key.to_string(), (version, entry.path()));
+                    }
+                }
+            }
+            let libs: Vec<PathBuf> = newest.into_values().map(|(_, p)| p).collect();
+            let scan_started = Instant::now();
+            let found = crate::build::server_trap(&exe, &libs);
+            self.sink.log(
+                Level::Debug,
+                "server",
+                format!(
+                    "native scan of {} file(s) took {}",
+                    libs.len() + 1,
+                    fmt_duration(scan_started.elapsed())
+                ),
+            );
+            if let Some(hit) = found {
+                self.sink.log(
+                    Level::Error,
+                    "server",
+                    format!("browser-only code is reachable from the server build\n{hit}"),
+                );
+                errors.push(format!("browser-only code is reachable from the server build\n{hit}"));
+                ok = false;
+            }
         }
         if ok && server {
             if let Some(d) = self.dynamic.as_mut() {
@@ -1782,7 +1872,13 @@ impl Dev {
                 } else {
                     counts.1 += 1;
                 }
-                self.sink.send(Event::Log(ev));
+                if d.level == Level::Error
+                    && let Some(held) = self.held.borrow_mut().as_mut()
+                {
+                    held.push(ev);
+                } else {
+                    self.sink.send(Event::Log(ev));
+                }
             }
             Parsed::Compiling(name) => {
                 self.log(Level::Debug, "cargo", format!("compiling {name}"));
@@ -1830,6 +1926,11 @@ impl Dev {
             &["rustc", "--bin", &package, "--config", "profile.dev.opt-level=0"],
             Some(SERVER_TARGET_DIR),
         );
+        let link_trap = std::fs::read_to_string(root.join(yawn_rsx::manifest::MANIFEST))
+            .is_ok_and(|m| m.contains("yawn-link-trap"));
+        if link_trap {
+            server_args.extend(["--features".into(), "yawn-link-trap".into()]);
+        }
         if client && server && cargo_is_nightly() {
             client_args.extend(["-Z".into(), "fine-grain-locking".into()]);
             server_args.extend(["-Z".into(), "fine-grain-locking".into()]);
@@ -1838,6 +1939,12 @@ impl Dev {
             && let Some(arg) = d.server_link_arg()
         {
             server_args.extend(["--".into(), arg]);
+        }
+        if link_trap && cfg!(target_os = "linux") && !crate::build::scan_objects() {
+            if !server_args.iter().any(|a| a == "--") {
+                server_args.push("--".into());
+            }
+            server_args.push("-Clink-arg=-Wl,--emit-relocs".into());
         }
         // The name section is over half the module and wasm-bindgen would drop it anyway
         let split = self.split_wasm();
