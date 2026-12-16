@@ -1,0 +1,10 @@
+[package]
+name = "yawn-assets"
+version.workspace = true
+edition.workspace = true
+description = "The asset type and the manifest of hashed file names shared by the Yawn runtime and the Yawn CLI"
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true

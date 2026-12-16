@@ -121,6 +121,17 @@ display_child!(
     String, &str, char, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64
 );
 
+impl IntoChild for yawn_assets::Asset {
+    fn into_child(self) -> Child {
+        Child::Text(self.url())
+    }
+}
+impl AttrValue for yawn_assets::Asset {
+    fn attr_value(self) -> Option<String> {
+        Some(self.url())
+    }
+}
+
 impl IntoChild for bool {
     fn into_child(self) -> Child {
         Child::Text(self.to_string())
