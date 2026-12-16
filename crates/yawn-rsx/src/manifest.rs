@@ -277,6 +277,7 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 pub fn write(root: &Path, router: bool, members: &[Member]) -> Result<bool, String> {
     let user = fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|e| format!("cannot read Cargo.toml: {e}"))?;
+    let user = crate::vendor::rewrite(root, &user);
     let taint = yawn_taint::deps::Settings::read(
         &fs::read_to_string(root.join("Yawn.toml")).unwrap_or_default(),
     );
@@ -332,6 +333,8 @@ pub fn sync_lock_back(root: &Path) {
     let (own, r#gen) = (root.join("Cargo.lock"), root.join(LOCK));
     if let Ok(new) = fs::read_to_string(&r#gen) {
         let new = strip_members(&new);
+        let libs = crate::vendor::libs(root);
+        let new = crate::vendor::restore_lock(&new, &crate::vendor::known_lock(root, &own), &libs);
         if fs::read_to_string(&own).ok().as_deref() != Some(new.as_str()) {
             let _ = fs::write(&own, new);
         }
