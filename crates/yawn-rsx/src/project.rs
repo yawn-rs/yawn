@@ -617,10 +617,20 @@ fn path_dependencies_of(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Library crates of the project: path dependencies in its `Cargo.toml` whose directory is a Yawn
-/// project of its own (it has a `Yawn.toml`)
+/// Library crates of the project: dependencies in its `Cargo.toml` that are Yawn projects of their
+/// own (they have a `Yawn.toml`). Those from a registry or a git repository are copies in
+/// `.yawn/libs/` (see [`crate::vendor`]).
 pub fn libraries(root: &Path) -> Vec<PathBuf> {
-    path_dependencies_of(root).into_iter().filter(|dir| dir.join("Yawn.toml").is_file()).collect()
+    let mut out: Vec<PathBuf> = path_dependencies_of(root)
+        .into_iter()
+        .filter(|dir| dir.join("Yawn.toml").is_file())
+        .collect();
+    for lib in crate::vendor::libs(root) {
+        if !out.contains(&lib.dir) {
+            out.push(lib.dir);
+        }
+    }
+    out
 }
 
 /// The crates the project is built from besides itself and its component libraries: path

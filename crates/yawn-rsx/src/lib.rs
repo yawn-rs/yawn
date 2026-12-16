@@ -35,6 +35,7 @@ pub mod scope;
 pub mod sourcemap;
 pub mod split;
 pub mod split_nodes;
+pub mod vendor;
 
 pub use diag::Diagnostic;
 pub use sourcemap::SourceMap;
