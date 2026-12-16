@@ -1,0 +1,20 @@
+[package]
+name = "yawn-taint"
+version.workspace = true
+edition.workspace = true
+description = "Lets one crate hold server and client code without cfg: rewrites the wasm build so server-only items keep their names and signatures but trap"
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "3", default-features = false, features = ["full", "parsing", "printing", "clone-impls", "visit-mut", "extra-traits"] }
+quote = "1"
+toml = "1.2"
+serde_json = "1"
+wasmparser = "0.245"
+object = { version = "0.39", default-features = false, features = ["read", "std", "elf"] }
+rustc-demangle = "0.1"

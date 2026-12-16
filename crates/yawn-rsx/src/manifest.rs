@@ -84,7 +84,21 @@ pub const MEMBER_PREFIX: &str = "yawn-split-";
 /// [`generate`] for a project whose modules were split into the crates `members`: the root package
 /// uses all of them
 pub fn generate_split(user: &str, router: bool, members: &[Member]) -> Result<String, String> {
-    let (mut t, name) = base_table(user, router, "../")?;
+    generate_split_with(
+        user,
+        router,
+        members,
+        &yawn_taint::deps::Settings { enabled: true, ..Default::default() },
+    )
+}
+
+pub fn generate_split_with(
+    user: &str,
+    router: bool,
+    members: &[Member],
+    taint: &yawn_taint::deps::Settings,
+) -> Result<String, String> {
+    let (mut t, name) = base_table(user, router, "../", taint)?;
     for m in members {
         let mut dep = Table::new();
         dep.insert("path".into(), Value::String(format!("crates/{}", m.dir)));
@@ -100,7 +114,21 @@ pub fn generate_split(user: &str, router: bool, members: &[Member]) -> Result<St
 /// The manifest of the member crate `member`: the project's dependencies, a library, and the crates
 /// it uses
 pub fn generate_member(user: &str, router: bool, member: &Member) -> Result<String, String> {
-    let (mut t, name) = base_table(user, router, "../../../")?;
+    generate_member_with(
+        user,
+        router,
+        member,
+        &yawn_taint::deps::Settings { enabled: true, ..Default::default() },
+    )
+}
+
+pub fn generate_member_with(
+    user: &str,
+    router: bool,
+    member: &Member,
+    taint: &yawn_taint::deps::Settings,
+) -> Result<String, String> {
+    let (mut t, name) = base_table(user, router, "../../../", taint)?;
     let pkg = member_package(&name, &member.dir);
     if let Some(p) = t.get_mut("package").and_then(Value::as_table_mut) {
         p.insert("name".into(), Value::String(pkg));
@@ -143,8 +171,18 @@ fn sources_target(t: &mut Table, path: &str, bin: Option<Value>) {
     }
 }
 
-fn base_table(user: &str, router: bool, up: &str) -> Result<(Table, String), String> {
+fn base_table(
+    user: &str,
+    router: bool,
+    up: &str,
+    taint: &yawn_taint::deps::Settings,
+) -> Result<(Table, String), String> {
     let mut t: Table = user.parse().map_err(|e: toml::de::Error| format!("Cargo.toml: {e}"))?;
+    if taint.enabled {
+        let c = yawn_taint::deps::classify(user, taint);
+        yawn_taint::deps::move_to_server_target(&mut t, &c.packages);
+        yawn_taint::deps::move_to_client_target(&mut t, &c.client_packages);
+    }
     let name = t
         .get("package")
         .and_then(|p| p.get("name"))
@@ -190,7 +228,26 @@ fn base_table(user: &str, router: bool, up: &str) -> Result<(Table, String), Str
     Ok((t, name))
 }
 
+fn link_trap_feature(t: &mut Table) {
+    let key = ["dependencies"].iter().find_map(|k| {
+        t.get(*k)?.as_table()?.iter().find_map(|(key, v)| {
+            let package = v.as_table().and_then(|d| d.get("package")).and_then(Value::as_str);
+            (package.unwrap_or(key) == "yawn-web").then(|| key.clone())
+        })
+    });
+    if let Some(key) = key {
+        let features = t.entry("features").or_insert_with(|| Value::Table(Table::new()));
+        if let Some(features) = features.as_table_mut() {
+            features.insert(
+                "yawn-link-trap".into(),
+                Value::Array(vec![Value::String(format!("{key}/link-trap"))]),
+            );
+        }
+    }
+}
+
 fn finish_root(t: &mut Table, name: &str) {
+    link_trap_feature(t);
     let mut lib = Table::new();
     lib.insert("name".into(), LIB_NAME.into());
     lib.insert("path".into(), "client.rs".into());
@@ -220,7 +277,10 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 pub fn write(root: &Path, router: bool, members: &[Member]) -> Result<bool, String> {
     let user = fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|e| format!("cannot read Cargo.toml: {e}"))?;
-    let text = generate_split(&user, router, members)?;
+    let taint = yawn_taint::deps::Settings::read(
+        &fs::read_to_string(root.join("Yawn.toml")).unwrap_or_default(),
+    );
+    let text = generate_split_with(&user, router, members, &taint)?;
     let path = root.join(MANIFEST);
     fs::create_dir_all(root.join(".yawn")).map_err(|e| e.to_string())?;
     let mut changed = fs::read_to_string(&path).map_or(true, |old| old != text);
@@ -228,7 +288,7 @@ pub fn write(root: &Path, router: bool, members: &[Member]) -> Result<bool, Stri
         write_atomic(&path, &text).map_err(|e| format!("cannot write {MANIFEST}: {e}"))?;
     }
     for m in members {
-        let text = generate_member(&user, router, m)?;
+        let text = generate_member_with(&user, router, m, &taint)?;
         let path = root.join(".yawn/crates").join(&m.dir).join("Cargo.toml");
         if fs::read_to_string(&path).map_or(true, |old| old != text) {
             fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
