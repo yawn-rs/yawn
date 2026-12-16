@@ -9,6 +9,9 @@ pub enum Kind {
     /// A page; the string is its pattern relative to the folder (`""`, `"/about"`, `"/:id"`,
     /// `"/*"`)
     Page(String),
+    /// `not_found.rsx`: the page for the paths nothing else matches, which the server answers with
+    /// status 404
+    NotFound,
     Layout,
 }
 
@@ -106,7 +109,7 @@ pub fn analyze(stem: &str, component: &str) -> Result<Route, String> {
     let kind = match *file {
         "layout" => Kind::Layout,
         "index" => Kind::Page(String::new()),
-        "not_found" => Kind::Page("/*".into()),
+        "not_found" => Kind::NotFound,
         _ => Kind::Page(format!("/{}", seg.unwrap_or_default())),
     };
     Ok(Route { module, kind, dirs: segs, component: component.to_string(), preload: false })
@@ -115,7 +118,7 @@ pub fn analyze(stem: &str, component: &str) -> Result<Route, String> {
 #[derive(Default)]
 struct Dir {
     layout: Option<(String, Option<String>)>,
-    pages: Vec<(String, String, Option<String>)>,
+    pages: Vec<(String, String, Option<String>, bool)>,
     dirs: BTreeMap<String, (Option<String>, Dir)>,
 }
 
@@ -129,6 +132,52 @@ pub fn declares_preload(source: &str) -> bool {
         let l = l.trim_start();
         l.strip_prefix("pub fn preload").is_some_and(|rest| rest.trim_start().starts_with('('))
     })
+}
+
+const KEYWORDS: [&str; 52] = [
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
+    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+    "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen",
+];
+
+/// The `url` function of the page in the route file `stem` (`routes/articles/[slug]`): it builds
+/// the address from the parameters of the path, which are its arguments in the order they have in
+/// the path. Empty for a file that is not a page, and when the file has a `url` of its own.
+pub fn url_fn(stem: &str, source: &str) -> String {
+    if source.contains("fn url(") || source.contains("fn url<") {
+        return String::new();
+    }
+    let Ok(route) = analyze(stem, "_") else { return String::new() };
+    let Kind::Page(page) = route.kind else { return String::new() };
+    let mut segments = route.dirs;
+    segments.extend(page.split('/').filter(|s| !s.is_empty()).map(str::to_string));
+    let mut args: Vec<String> = Vec::new();
+    for segment in &segments {
+        let Some(name) = segment.strip_prefix([':', '*']) else { continue };
+        let mut ident: String =
+            name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        if ident.is_empty() || ident.starts_with(|c: char| c.is_ascii_digit()) {
+            ident.insert(0, '_');
+        }
+        if KEYWORDS.contains(&ident.as_str()) || args.contains(&ident) {
+            ident.push('_');
+        }
+        while args.contains(&ident) {
+            ident.push('_');
+        }
+        args.push(ident);
+    }
+    let pattern = format!("/{}", segments.join("/"));
+    let params: Vec<String> =
+        args.iter().map(|a| format!("{a}: impl ::core::fmt::Display")).collect();
+    let values: Vec<String> = args.iter().map(|a| format!("{a}.to_string()")).collect();
+    format!(
+        "\n/// The address of this page\npub fn url({}) -> ::yawn::url::Url {{\n    ::yawn::url::Url::pattern({pattern:?}, [{}])\n}}\n",
+        params.join(", "),
+        values.join(", ")
+    )
 }
 
 /// The `table()` function for these route files, placed in the `routes` module
@@ -146,13 +195,22 @@ pub fn table(routes: &[Route]) -> String {
         let preload = r.preload.then(|| format!("crate::{}::preload", r.module.join("::")));
         match &r.kind {
             Kind::Layout => dir.layout = Some((path_of(&r.module, &r.component), preload)),
-            Kind::Page(p) => dir.pages.push((p.clone(), path_of(&r.module, &r.component), preload)),
+            Kind::Page(p) => {
+                dir.pages.push((p.clone(), path_of(&r.module, &r.component), preload, false))
+            }
+            Kind::NotFound => {
+                dir.pages.push(("/*".into(), path_of(&r.module, &r.component), preload, true))
+            }
         }
     }
     fn scope(d: &Dir, prefix: &str, indent: usize, out: &mut String) {
         let pad = "    ".repeat(indent);
-        for (pattern, comp, preload) in &d.pages {
-            out.push_str(&format!("{pad}.at::<{comp}>({:?})\n", format!("{prefix}{pattern}")));
+        for (pattern, comp, preload, missing) in &d.pages {
+            let method = if *missing { "not_found_at" } else { "at" };
+            out.push_str(&format!(
+                "{pad}.{method}::<{comp}>({:?})\n",
+                format!("{prefix}{pattern}")
+            ));
             if let Some(f) = preload {
                 out.push_str(&format!("{pad}.preload({f})\n"));
             }
@@ -199,6 +257,35 @@ mod tests {
     }
 
     #[test]
+    fn a_page_gets_a_url_function_with_the_parameters_of_its_path() {
+        let url = |stem: &str| url_fn(stem, "component X() { view { <p /> } }");
+        assert!(url("routes/login").contains("pub fn url() -> ::yawn::url::Url"));
+        assert!(
+            url("routes/login").contains("Url::pattern(\"/login\", [])"),
+            "{}",
+            url("routes/login")
+        );
+        let a = url("routes/articles/[slug]");
+        assert!(a.contains("pub fn url(slug: impl ::core::fmt::Display)"), "{a}");
+        assert!(a.contains("pattern(\"/articles/:slug\", [slug.to_string()])"), "{a}");
+        let u = url("routes/[user]/posts/[id]");
+        assert!(
+            u.contains("url(user: impl ::core::fmt::Display, id: impl ::core::fmt::Display)"),
+            "{u}"
+        );
+        assert!(url("routes/docs/[...path]").contains("\"/docs/*path\""));
+        assert!(url("routes/index").contains("pattern(\"/\", [])"));
+        assert!(url("routes/(app)/dashboard").contains("\"/dashboard\""));
+        assert!(
+            url("routes/[type]/[type]").contains("url(type_: impl"),
+            "{}",
+            url("routes/[type]/[type]")
+        );
+        assert_eq!((url("routes/layout"), url("routes/not_found")), (String::new(), String::new()));
+        assert_eq!(url_fn("routes/login", "pub fn url() -> String { String::new() }"), "");
+    }
+
+    #[test]
     fn maps_files_to_patterns() {
         assert_eq!(r("routes/index").kind, Kind::Page(String::new()));
         assert_eq!(r("routes/about").kind, Kind::Page("/about".into()));
@@ -210,7 +297,7 @@ mod tests {
             ("routes::users::param_id", &Kind::Page("/:id".into()), &["users".to_string()][..])
         );
         assert_eq!(r("routes/docs/[...path]").kind, Kind::Page("/*path".into()));
-        assert_eq!(r("routes/not_found").kind, Kind::Page("/*".into()));
+        assert_eq!(r("routes/not_found").kind, Kind::NotFound);
         assert_eq!(r("routes/(app)/layout").kind, Kind::Layout);
         assert_eq!(r("routes/(app)/layout").dirs, Vec::<String>::new());
         assert_eq!(r("routes/[a]/[b]/x").dirs, [":a", ":b"]);
@@ -250,7 +337,7 @@ mod tests {
         let t = table(&routes);
         assert!(t.contains(".layout::<crate::routes::layout::Shell>(\"\", |r| r"), "{t}");
         assert!(t.contains(".at::<crate::routes::index::Home>(\"\")"), "{t}");
-        assert!(t.contains(".at::<crate::routes::not_found::Missing>(\"/*\")"), "{t}");
+        assert!(t.contains(".not_found_at::<crate::routes::not_found::Missing>(\"/*\")"), "{t}");
         assert!(t.contains(".at::<crate::routes::users::index::Users>(\"/users\")"), "{t}");
         assert!(t.contains(".at::<crate::routes::users::param_id::User>(\"/users/:id\")"), "{t}");
         assert!(

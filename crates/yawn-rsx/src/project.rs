@@ -425,7 +425,13 @@ fn prepare_file(
     let (mirrored, css, map_text, server_fns) = match cached {
         Some(f) => (f.rust, f.css, f.map, f.server_fns),
         None => {
-            let c = crate::compile_with(source, display, known)?;
+            let mut c = crate::compile_with(source, display, known)?;
+            if let Some(route) = display.strip_prefix("src/").and_then(|d| d.strip_suffix(".rsx"))
+                && route.starts_with("routes/")
+                && folders_enabled(root)
+            {
+                c.rust.push_str(&crate::routes::url_fn(route, source));
+            }
             let map = SourceMap { source: display.to_string(), ..c.map }.to_text();
             let mirrored = crate::mirror::generated(root, c.rust, &format!("rsx/{stem}"));
             (mirrored, c.css, map, c.server_fns)
