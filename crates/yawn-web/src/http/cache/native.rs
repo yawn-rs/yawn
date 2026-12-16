@@ -84,9 +84,29 @@ impl Store {
     }
 }
 
+type Observer = Box<dyn Fn(&str, bool) + Send + Sync>;
+
+fn observers() -> &'static Mutex<Vec<Observer>> {
+    static OBSERVERS: OnceLock<Mutex<Vec<Observer>>> = OnceLock::new();
+    OBSERVERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Calls `f(tag, expired)` whenever [`revalidate_tag`] (`expired` is false) or [`expire_tag`] (true)
+/// is called, so that what is kept somewhere else than in this cache can follow
+pub fn observe_tags(f: impl Fn(&str, bool) + Send + Sync + 'static) {
+    observers().lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+}
+
+fn notify(tag: &str, expired: bool) {
+    for f in observers().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        f(tag, expired);
+    }
+}
+
 /// The next request for an answer with this tag gets the old answer at once, and a new one is
 /// fetched in the background. Reaches only the cache of this process.
 pub fn revalidate_tag(tag: &str) {
+    notify(tag, false);
     for e in store().entries.values_mut() {
         if e.tags.iter().any(|t| t == tag) {
             e.outdated = true;
@@ -97,6 +117,7 @@ pub fn revalidate_tag(tag: &str) {
 /// The next request for an answer with this tag waits for a new one. Reaches only the cache of this
 /// process.
 pub fn expire_tag(tag: &str) {
+    notify(tag, true);
     let mut s = store();
     let keys: Vec<String> = s
         .entries
@@ -291,7 +312,7 @@ pub(in super::super) async fn send(req: RequestBuilder) -> Result<Response, Erro
 #[cfg(test)]
 mod tests {
     use super::super::super::*;
-    use super::{Entry, Store, expire_tag, revalidate_tag};
+    use super::{Entry, Store, expire_tag, observe_tags, revalidate_tag};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -432,6 +453,21 @@ mod tests {
             assert_eq!(res.status(), 500);
         }
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn observers_are_told_of_the_tags_that_are_revalidated_and_expired() {
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = heard.clone();
+        observe_tags(move |tag, expired| {
+            if tag == "observed-tag" {
+                seen.lock().unwrap().push(expired);
+            }
+        });
+        revalidate_tag("observed-tag");
+        expire_tag("observed-tag");
+        revalidate_tag("another-tag");
+        assert_eq!(*heard.lock().unwrap(), [false, true]);
     }
 
     #[test]

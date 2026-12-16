@@ -19,6 +19,42 @@ pub struct ProjectConfig {
     pub build: BuildSection,
     pub router: RouterSection,
     pub tailwind: TailwindSection,
+    pub images: ImagesSection,
+}
+
+/// `[images]`: what the `yawn-image` endpoint may fetch and send
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImagesSection {
+    /// Patterns of the URLs of images that live elsewhere: `https://cms.example/wp-content/**`
+    pub remote: Vec<String>,
+    /// The widths an image may be asked for
+    pub widths: Option<Vec<u32>>,
+    /// What the server may send, the first one the browser accepts wins
+    pub formats: Option<Vec<String>>,
+    /// Quality of the encoded images, 1 to 100
+    pub quality: Option<Quality>,
+    /// How long an image is fresh at least: `"4h"`
+    pub min_ttl: Option<String>,
+    /// The most the images kept on disk may take: `"1GiB"`
+    pub cache_size: Option<String>,
+}
+
+/// One quality, or the list of them an image may be asked for (the first is the default)
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum Quality {
+    One(u8),
+    Many(Vec<u8>),
+}
+
+impl Quality {
+    pub fn list(&self) -> Vec<u8> {
+        match self {
+            Quality::One(q) => vec![*q],
+            Quality::Many(qs) => qs.clone(),
+        }
+    }
 }
 
 /// `[tailwind]`: build Tailwind CSS from the project's `.rsx` files and link it in the page
@@ -236,6 +272,19 @@ pub fn resolve_port(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_images_section_takes_one_quality_or_a_list() {
+        let c = ProjectConfig::parse(
+            "[images]\nremote=[\"https://cms.example/**\"]\nwidths=[320,640]\nformats=[\"webp\"]\nquality=60\nmin_ttl=\"4h\"\ncache_size=\"1GiB\"",
+        )
+        .unwrap();
+        assert_eq!(c.images.quality, Some(Quality::One(60)));
+        assert_eq!(c.images.widths, Some(vec![320, 640]));
+        let c = ProjectConfig::parse("[images]\nquality=[50,75]").unwrap();
+        assert_eq!(c.images.quality.unwrap().list(), [50, 75]);
+        assert!(ProjectConfig::parse("[images]\nwidth=[1]").is_err());
+    }
 
     #[test]
     fn port_priority_cli_env_config_default() {

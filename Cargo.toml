@@ -2,7 +2,7 @@
 resolver = "2"
 members = ["crates/*"]
 # Research projects and examples are independent workspaces (own Cargo.lock and profiles).
-exclude = ["bench", "examples"]
+exclude = ["bench", "examples", "crates/yawn-image"]
 
 [workspace.package]
 version = "0.2.1"

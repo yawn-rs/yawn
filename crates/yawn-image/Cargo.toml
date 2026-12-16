@@ -1,0 +1,39 @@
+[package]
+name = "yawn-image"
+version = "0.2.1"
+edition = "2024"
+description = "An <Image> component for Yawn that serves resized images in the format the browser accepts"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/yawn-rs/yawn"
+keywords = ["web", "framework", "wasm", "images", "rsx"]
+categories = ["web-programming", "wasm", "multimedia::images"]
+rust-version = "1.91"
+
+[features]
+# AVIF output (`formats = ["avif", "webp"]` in `Yawn.toml`); the encoder takes a while to build
+avif = ["dep:ravif", "dep:rgb"]
+
+[dependencies]
+yawn-web = { path = "../yawn-web", version = "0.2.1", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+yawn-web = { path = "../yawn-web", version = "0.2.1", default-features = false, features = ["server", "http"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+fast_image_resize = "5"
+webp = { version = "0.3", default-features = false }
+ravif = { version = "0.11", optional = true, default-features = false }
+rgb = { version = "0.8", optional = true }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "sync", "rt", "time"] }
+base64 = "0.22"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.129"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+
+[workspace]
