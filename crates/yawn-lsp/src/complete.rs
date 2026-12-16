@@ -396,3 +396,54 @@ mod tests {
         assert!(prop_items(&t, 3, 3, &[]).is_empty());
     }
 }
+
+/// Where the path starts when `offset` is inside the quotes of `asset("...")`
+pub fn asset_path_start(src: &str, offset: usize) -> Option<usize> {
+    let line = src[..offset].rfind('\n').map_or(0, |n| n + 1);
+    let before = &src[line..offset];
+    let at = before.rfind("asset(")?;
+    if before[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    {
+        return None;
+    }
+    let inside = before[at + "asset(".len()..].trim_start().strip_prefix('"')?;
+    if inside.contains('"') {
+        return None;
+    }
+    Some(offset - inside.len())
+}
+
+/// The files of the assets directory, to complete the path of `asset("...")`
+pub fn asset_items(text: &Text, start: usize, offset: usize, files: &[String]) -> Vec<Value> {
+    files
+        .iter()
+        .map(|f| {
+            let mut it = item(text, start, offset, f, KIND_FILE, served(f), f.clone());
+            it["insertTextFormat"] = json!(1);
+            it
+        })
+        .collect()
+}
+
+fn served(file: &str) -> Option<String> {
+    yawn_rsx::assets::served_as(file)
+}
+
+const KIND_FILE: u32 = 17;
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    #[test]
+    fn the_path_of_an_asset_call_is_completed() {
+        let src = "<img src={asset(\"ic";
+        assert_eq!(asset_path_start(src, src.len()), Some(src.len() - 2));
+        let closed = "<img src={asset(\"a.png\")} alt=\"x";
+        assert_eq!(asset_path_start(closed, closed.len()), None);
+        let method = "x.asset(\"a";
+        assert_eq!(asset_path_start(method, method.len()), None);
+        let empty = "asset(\"";
+        assert_eq!(asset_path_start(empty, empty.len()), Some(empty.len()));
+    }
+}

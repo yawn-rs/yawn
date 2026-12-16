@@ -452,6 +452,21 @@ impl Server {
         if self.rsx_range_request(&uri, &r) {
             return;
         }
+        if r.method == "textDocument/completion"
+            && let Some(pos) = r
+                .params
+                .get("position")
+                .and_then(|p| serde_json::from_value::<Position>(p.clone()).ok())
+            && let Some(doc) = self.docs.get(&uri)
+            && let Some(root) = doc.root.clone()
+        {
+            let offset = doc.text.offset(pos);
+            if let Some(start) = complete::asset_path_start(&doc.text.s, offset) {
+                let files = yawn_rsx::assets::nameable(&root);
+                let items = complete::asset_items(&doc.text, start, offset, &files);
+                return self.respond(r.id, json!({"isIncomplete": false, "items": items}));
+            }
+        }
         let mut after_dot = false;
         if r.method == "textDocument/completion" {
             let at = r
