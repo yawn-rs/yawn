@@ -764,6 +764,9 @@ fn check_project_stamp(root: &Path, stamp_path: &Path, fp: &str) -> Option<Repor
     {
         return None;
     }
+    if root.join("src").join(ENTRY).is_file() && !crate::assets::check(root).is_empty() {
+        return None;
+    }
     let text = fs::read_to_string(stamp_path).ok()?;
     let mut lines = text.lines();
     if lines.next()? != fp {
@@ -937,6 +940,7 @@ fn compile_own(
                             errors.push(problem(&path, message));
                         }
                     }
+                    errors.extend(crate::assets::check(root));
                     router = folders && sources.iter().any(|s| s.starts_with("routes/"));
                     for old in
                         ["src/lib.rs", "src/main.rs", "src/.yawn-client.rs", "src/.yawn-server.rs"]
