@@ -1,0 +1,4 @@
+crates/yawn-lsp/web/dist/web.cjs linguist-generated=true
+editors/tree-sitter-rsx/src/parser.c linguist-generated=true
+editors/tree-sitter-rsx/src/grammar.json linguist-generated=true
+editors/tree-sitter-rsx/src/node-types.json linguist-generated=true
