@@ -175,7 +175,9 @@ fn navigating_from_code_uses_the_navigator() {
             let nav = use_navigate();
             let mut f = Frag::new();
             let b = rt::element("button");
-            rt::listen(b, "click", move || nav.push("/users/9"));
+            rt::listen(b, "click", move || {
+                nav.push(yawn::url::Url::new("/users/9").query("tab", "x"));
+            });
             rt::add(&mut f, b);
             f.finish()
         }
@@ -196,7 +198,7 @@ fn navigating_from_code_uses_the_navigator() {
     let h = Rc::new(MemoryHistory::new("/"));
     let app = mock::mount(Page(h.clone()));
     app.click(app.find("button"));
-    assert_eq!(app.text(app.find("p.user")), "user 9 tab ");
+    assert_eq!(app.text(app.find("p.user")), "user 9 tab x");
 }
 
 #[test]
@@ -343,4 +345,64 @@ fn parameters_come_in_the_order_of_the_address() {
     let app = mock::mount(Valued(Rc::new(MemoryHistory::new("/g/7/settings"))));
     assert_eq!(app.text(app.find("h2")), "7");
     assert_eq!(app.text(app.find("p")), "7-settings");
+}
+
+#[derive(Default)]
+struct Gone;
+impl Component for Gone {
+    fn render(self) -> View {
+        yawn::ui::ssr::status(410);
+        tag("p", "gone")
+    }
+}
+
+struct Served(Routes);
+impl Component for Served {
+    fn render(self) -> View {
+        yawn_router::Router { routes: self.0 }.render()
+    }
+}
+
+fn served(routes: Routes, url: &str) -> yawn::ui::ssr::Page {
+    yawn::ui::ssr::render(
+        yawn::ui::ssr::Request { url: url.into(), ..Default::default() },
+        Served(routes),
+    )
+}
+
+#[test]
+fn the_server_answers_404_for_the_not_found_page_and_for_no_page_at_all() {
+    assert_eq!(served(routes(), "/").status, None);
+    assert_eq!(served(routes(), "/users/4").status, None);
+    assert_eq!(served(routes(), "/zzz").status, Some(404));
+    let bare = || Routes::new().at::<Home>("/");
+    assert_eq!(served(bare(), "/").status, None);
+    assert_eq!(served(bare(), "/zzz").status, Some(404));
+    let catch_all = Routes::new().at::<Home>("/").at::<Missing>("/docs/*rest");
+    assert_eq!(
+        served(catch_all, "/docs/a/b").status,
+        None,
+        "a catch-all page of its own is a page"
+    );
+}
+
+#[test]
+fn a_not_found_page_may_answer_with_another_status() {
+    let routes = Routes::new().at::<Home>("/").not_found::<Gone>();
+    assert_eq!(served(routes, "/old").status, Some(410));
+}
+
+#[test]
+fn a_redirect_goes_to_the_base_the_routes_are_served_under() {
+    #[derive(Default)]
+    struct Away;
+    impl Component for Away {
+        fn render(self) -> View {
+            yawn::ui::ssr::redirect("/home");
+            View::empty()
+        }
+    }
+    let routes = Routes::new().base("/pl").at::<Away>("/away").at::<Home>("/home");
+    let page = served(routes, "/pl/away");
+    assert_eq!((page.status, page.location.as_deref()), (Some(302), Some("/pl/home")));
 }

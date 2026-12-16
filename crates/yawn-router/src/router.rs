@@ -290,6 +290,10 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
         // the server: what the matched routes need is asked for before any of them is built
         let chain = ui::untracked(st_matched_chain);
         let arena = state().arena.clone();
+        yawn::ui::ssr::set_base(&state().base);
+        if chain.last().is_none_or(|id| arena.nodes[*id].missing) {
+            yawn::ui::ssr::status(404);
+        }
         let keys: Vec<&str> = chain.iter().map(|id| arena.nodes[*id].key).collect();
         yawn::ui::head::meta("yawn-routes", &keys.join("|"));
         let aimed = Target { params: Params(state().matched), query: Query(state().location) };
@@ -393,8 +397,9 @@ impl Component for Link {
 pub struct Navigator;
 
 impl Navigator {
-    /// Goes to `url` (`/users/3?tab=posts`) and adds a history entry
-    pub fn push(&self, url: &str) {
+    /// Goes to `url` (`/users/3?tab=posts`, or a [`Url`](yawn::url::Url)) and adds a history entry
+    pub fn push(&self, url: impl AsRef<str>) {
+        let url = url.as_ref();
         let st = state();
         let ticket = st.nav.get() + 1;
         st.nav.set(ticket);
@@ -418,7 +423,8 @@ impl Navigator {
     /// With `Some(ms)` it waits that long first and gives up if another delayed prefetch or a navigation
     /// came in the meantime, so only the last of a quick run of calls (the pointer passing over a
     /// list of links) reaches the server
-    pub fn prefetch(&self, url: &str, delay_ms: Option<i32>) {
+    pub fn prefetch(&self, url: impl AsRef<str>, delay_ms: Option<i32>) {
+        let url = url.as_ref();
         #[cfg(target_arch = "wasm32")]
         let st = state();
         #[cfg(target_arch = "wasm32")]
@@ -442,8 +448,8 @@ impl Navigator {
     }
 
     /// Goes to `url` in place of the current history entry
-    pub fn replace(&self, url: &str) {
-        state().history.replace(url);
+    pub fn replace(&self, url: impl AsRef<str>) {
+        state().history.replace(url.as_ref());
     }
 
     /// Goes one entry back in the history, like the browser's back button
