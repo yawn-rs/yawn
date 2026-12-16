@@ -479,7 +479,12 @@ mod tests {
         assert!(git(&lib, &["init", "-q"]));
         assert!(git(&lib, &["add", "."]));
         assert!(git(&lib, &["commit", "-q", "-m", "lib"]));
-        let url = format!("file://{}", lib.display());
+        let path = crate::project::slashed(&lib);
+        let url = if path.starts_with('/') {
+            format!("file://{path}")
+        } else {
+            format!("file:///{path}")
+        };
         fs::write(
             app.join("Cargo.toml"),
             format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ngitlib = {{ git = \"{url}\" }}\n"),
@@ -491,6 +496,9 @@ mod tests {
             "use gitlib::Card;\n\ncomponent App() {\n    view { <Card title=\"hi\" /> }\n}\n",
         )
         .unwrap();
+        if let Err(e) = find(&app) {
+            panic!("{e}");
+        }
         let libs = crate::project::libraries(&app);
         assert_eq!(libs.len(), 1, "{libs:?}");
         let copy = &libs[0];
