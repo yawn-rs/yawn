@@ -11,21 +11,23 @@ pub fn property(property: &str, content: &str) {
 }
 
 /// `<link rel="..." href="...">`, once for each distinct pair
-pub fn link(rel: &str, href: &str) {
-    let href = crate::assets::for_attr(href);
+pub fn link(rel: &str, href: impl std::fmt::Display) {
+    let href = href.to_string();
+    let href = crate::assets::for_attr(&href);
     with_backend(|b| b.head_tag("link", &[("rel", rel), ("href", &href)]));
 }
 
 /// `<link rel="stylesheet" href="...">`, added once however many components ask for it: a component
 /// that needs a stylesheet or web fonts only on the pages where it is drawn requests them here
-pub fn stylesheet(href: &str) {
+pub fn stylesheet(href: impl std::fmt::Display) {
     link("stylesheet", href);
 }
 
 /// Asks the browser to fetch a font file now, before the stylesheet that uses it has been read and
 /// a glyph needs it
-pub fn preload_font(href: &str) {
-    let url = crate::assets::for_attr(href);
+pub fn preload_font(href: impl std::fmt::Display) {
+    let href = href.to_string();
+    let url = crate::assets::for_attr(&href);
     with_backend(|b| {
         b.head_tag(
             "link",

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use yawn::assets::{MANIFEST_FILE, Manifest, content_hash, hashed_name};
@@ -7,15 +7,65 @@ use yawn::assets::{MANIFEST_FILE, Manifest, content_hash, hashed_name};
 pub struct Inputs<'a> {
     /// The project's assets directory, served at `/assets`
     pub assets: &'a Path,
+    /// The stylesheets compiled from the Sass files of `assets`, served at `/assets` too
+    pub compiled: &'a Path,
+    /// The project's `public/`: copied as it is into the root of `out`
+    pub public: &'a Path,
+    /// URLs of assets that nothing refers to and that are left out
+    pub unused: &'a BTreeSet<String>,
     /// Compiled client and generated CSS: `app.js`, `app_bg.wasm`, `tailwind.css`, `rsx.css`
     pub pkg: &'a Path,
     /// Where the result goes (`public`)
     pub out: &'a Path,
 }
 
-struct Entry {
-    url: String,
-    source: PathBuf,
+pub struct Entry {
+    pub url: String,
+    pub source: PathBuf,
+}
+
+/// The files `/assets` is made of: the assets directory without the Sass sources, and the
+/// stylesheets compiled from them
+pub fn entries(assets: &Path, compiled: &Path) -> std::io::Result<Vec<Entry>> {
+    let mut all = Vec::new();
+    if assets.is_dir() {
+        walk(assets, "/assets", &mut all)?;
+        all.retain(|e| !e.url.ends_with(".scss"));
+    }
+    if compiled.is_dir() {
+        walk(compiled, "/assets", &mut all)?;
+    }
+    Ok(all)
+}
+
+/// `public/` as it is, into the root of `out`; what the build writes there itself may not be
+/// overwritten
+fn copy_public(public: &Path, out: &Path) -> std::io::Result<()> {
+    if !public.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(public)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), "assets" | "pkg") || name == MANIFEST_FILE {
+            return Err(std::io::Error::other(format!(
+                "public/{name} collides with what the build writes at /{name}"
+            )));
+        }
+    }
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if path.is_dir() {
+                copy(&path, &to.join(&name))?;
+            } else if !(name.ends_with('~') || name.ends_with(".swp") || name.ends_with(".swx")) {
+                fs::copy(&path, to.join(&name))?;
+            }
+        }
+        Ok(())
+    }
+    copy(public, out)
 }
 
 fn walk(dir: &Path, base: &str, out: &mut Vec<Entry>) -> std::io::Result<()> {
@@ -73,7 +123,7 @@ pub fn rewrite_css(css: &str, css_url: &str, manifest: &Manifest) -> String {
     out
 }
 
-fn resolve_reference(value: &str, dir: &str) -> Option<String> {
+pub fn resolve_reference(value: &str, dir: &str) -> Option<String> {
     if value.is_empty() || value.starts_with('#') || value.starts_with("//") || value.contains(':')
     {
         return None;
@@ -112,10 +162,8 @@ pub fn run(inputs: &Inputs) -> std::io::Result<Manifest> {
         fs::remove_dir_all(inputs.out)?;
     }
     fs::create_dir_all(inputs.out)?;
-    let mut assets = Vec::new();
-    if inputs.assets.is_dir() {
-        walk(inputs.assets, "/assets", &mut assets)?;
-    }
+    let mut assets = entries(inputs.assets, inputs.compiled)?;
+    assets.retain(|e| !inputs.unused.contains(&e.url));
     let mut manifest = Manifest::new();
 
     // 1. everything that doesn't refer to anything else
@@ -210,6 +258,7 @@ pub fn run(inputs: &Inputs) -> std::io::Result<Manifest> {
             }
         }
     }
+    copy_public(inputs.public, inputs.out)?;
     fs::write(inputs.out.join(MANIFEST_FILE), manifest.to_json())?;
     Ok(manifest)
 }
@@ -261,7 +310,15 @@ mod tests {
         fs::write(pkg.join("app.js"), "const u = new URL('app_bg.wasm', import.meta.url);")
             .unwrap();
         fs::write(pkg.join("rsx.css"), "p{background:url(/assets/img/a.png)}").unwrap();
-        let m = run(&Inputs { assets: &assets, pkg: &pkg, out: &out }).unwrap();
+        let m = run(&Inputs {
+            assets: &assets,
+            compiled: &out.join("none"),
+            public: &out.join("none"),
+            unused: &BTreeSet::new(),
+            pkg: &pkg,
+            out: &out,
+        })
+        .unwrap();
 
         let png = m.get("/assets/img/a.png").unwrap().to_string();
         assert!(yawn::assets::is_hashed(&png), "{png}");
@@ -290,7 +347,15 @@ mod tests {
 
         // changing the image changes its name, and the stylesheet's, and nothing else's
         fs::write(assets.join("img/a.png"), b"PNG-2").unwrap();
-        let m2 = run(&Inputs { assets: &assets, pkg: &pkg, out: &out }).unwrap();
+        let m2 = run(&Inputs {
+            assets: &assets,
+            compiled: &out.join("none"),
+            public: &out.join("none"),
+            unused: &BTreeSet::new(),
+            pkg: &pkg,
+            out: &out,
+        })
+        .unwrap();
         assert_ne!(m2.get("/assets/img/a.png"), m.get("/assets/img/a.png"));
         assert_ne!(
             m2.get("/assets/site.css"),
@@ -298,6 +363,83 @@ mod tests {
             "its content changed with the reference"
         );
         assert_eq!(m2.get("/pkg/app.js"), m.get("/pkg/app.js"), "unrelated files keep their names");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_compiled_stylesheet_follows_its_images_and_its_source_stays_out() {
+        let dir = std::env::temp_dir().join(format!("yawn-fin-sass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (assets, compiled, pkg, out) =
+            (dir.join("assets"), dir.join("sass"), dir.join("pkg"), dir.join("public"));
+        for d in [assets.join("img"), compiled.clone(), pkg.clone()] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(assets.join("img/a.png"), b"PNG-1").unwrap();
+        fs::write(assets.join("main.scss"), "a { background: url(/assets/img/a.png) }").unwrap();
+        fs::write(assets.join("_vars.scss"), "$c: red;").unwrap();
+        fs::write(compiled.join("main.css"), "a{background:url(/assets/img/a.png)}").unwrap();
+        let inputs = Inputs {
+            assets: &assets,
+            compiled: &compiled,
+            public: &out.join("none"),
+            unused: &BTreeSet::new(),
+            pkg: &pkg,
+            out: &out,
+        };
+        let m = run(&inputs).unwrap();
+        assert!(m.get("/assets/main.scss").is_none() && m.get("/assets/_vars.scss").is_none());
+        assert!(!out.join("assets/main.scss").exists());
+        let png = m.get("/assets/img/a.png").unwrap().to_string();
+        let served = m.get("/assets/main.css").unwrap().to_string();
+        let css = fs::read_to_string(out.join(served.trim_start_matches('/'))).unwrap();
+        assert!(css.contains(&png), "{css}");
+        fs::write(assets.join("img/a.png"), b"PNG-2").unwrap();
+        let m2 = run(&inputs).unwrap();
+        assert_ne!(m2.get("/assets/main.css").unwrap(), served);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_is_copied_as_it_is_and_unused_assets_are_left_out() {
+        let dir = std::env::temp_dir().join(format!("yawn-fin-pub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (assets, public, pkg, out) =
+            (dir.join("assets"), dir.join("public"), dir.join("pkg"), dir.join("out"));
+        for d in [assets.clone(), public.join(".well-known"), pkg.clone()] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(assets.join("used.png"), b"1").unwrap();
+        fs::write(assets.join("unused.png"), b"2").unwrap();
+        fs::write(public.join("robots.txt"), "User-agent: *").unwrap();
+        fs::write(public.join(".well-known/x.json"), "{}").unwrap();
+        fs::write(public.join("robots.txt~"), "old").unwrap();
+        let unused = BTreeSet::from(["/assets/unused.png".to_string()]);
+        let none = out.join("none");
+        let m = run(&Inputs {
+            assets: &assets,
+            compiled: &none,
+            public: &public,
+            unused: &unused,
+            pkg: &pkg,
+            out: &out,
+        })
+        .unwrap();
+        assert!(m.get("/assets/used.png").is_some() && m.get("/assets/unused.png").is_none());
+        assert!(!out.join("assets/unused.png").exists());
+        assert_eq!(fs::read_to_string(out.join("robots.txt")).unwrap(), "User-agent: *");
+        assert!(out.join(".well-known/x.json").is_file() && !out.join("robots.txt~").exists());
+        assert!(m.get("/robots.txt").is_none(), "public files are not hashed");
+        fs::create_dir_all(public.join("assets")).unwrap();
+        let clash = run(&Inputs {
+            assets: &assets,
+            compiled: &none,
+            public: &public,
+            unused: &unused,
+            pkg: &pkg,
+            out: &out,
+        });
+        assert!(clash.unwrap_err().to_string().contains("public/assets"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

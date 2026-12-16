@@ -82,13 +82,21 @@ pub struct BuildSection {
     /// Pages `yawn build --static` renders besides the ones in `src/routes/` without parameters:
     /// `["/users/1", "/docs/intro"]`
     pub prerender: Vec<String>,
+    /// Leaves out of the output the files of `assets/` that nothing in `src/` or `Yawn.toml` refers
+    /// to; a URL put together at run time counts by the part before its first `{`
+    pub prune_assets: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DevSection {
-    /// Directory served at `/assets`, relative to the project root
+    /// Directory served at `/assets`, relative to the project root; its files become the constants
+    /// of `crate::assets`, and its `.scss` files are compiled to CSS
     pub assets: Option<String>,
+    /// Directory whose files are served as they are at `/` (`robots.txt`, `favicon.ico`) and copied
+    /// as they are to the root of `yawn build`'s output, relative to the project root (default:
+    /// `public`)
+    pub public: Option<String>,
     /// Extra directories `yawn dev` watches, relative to the project root (they may lie outside it,
     /// `../translations`)
     pub watch: Vec<String>,
@@ -140,6 +148,10 @@ impl ProjectConfig {
 
     pub fn assets_dir(&self) -> &str {
         self.dev.assets.as_deref().unwrap_or("assets")
+    }
+
+    pub fn public_dir(&self) -> &str {
+        self.dev.public.as_deref().unwrap_or("public")
     }
 }
 

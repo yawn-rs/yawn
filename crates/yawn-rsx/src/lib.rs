@@ -19,6 +19,7 @@
 //! `yawn::ui` runtime, so the same components can later be rendered on the server.
 
 pub mod api;
+pub mod assets;
 pub mod ast;
 pub mod codegen;
 pub mod diag;

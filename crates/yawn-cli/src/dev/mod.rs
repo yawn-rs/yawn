@@ -154,6 +154,7 @@ struct Dev {
     warmed: bool,
     rev: u64,
     pending: ChangeSet,
+    assets_signature: u64,
     saves_seen: Arc<AtomicU64>,
     cycle_saves: u64,
     carry: ChangeSet,
@@ -234,6 +235,7 @@ impl Dev {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             pending: ChangeSet::default(),
+            assets_signature: 0,
             saves_seen: Arc::new(AtomicU64::new(0)),
             cycle_saves: 0,
             carry: ChangeSet::default(),
@@ -364,7 +366,18 @@ impl Dev {
                 if paths.iter().any(|p| self.is_manifest(p)) {
                     self.refresh_project();
                 }
+                if paths.iter().any(|p| p.starts_with(&self.project.assets)) {
+                    let signature = yawn_rsx::assets::signature(&self.project.root);
+                    if signature != self.assets_signature {
+                        self.assets_signature = signature;
+                        self.pending.assets_set(at);
+                    }
+                }
                 for p in paths {
+                    if p.starts_with(&self.project.public) {
+                        self.pending.public_file(&self.project.root, &p, at);
+                        continue;
+                    }
                     self.pending.add(
                         &self.project.root,
                         &self.project.assets,
@@ -430,6 +443,7 @@ impl Dev {
                 if project.watched_crates() == self.project.watched_crates()
                     && project.data == self.project.data
                     && project.assets == self.project.assets
+                    && project.public == self.project.public
                 {
                     return;
                 }
@@ -470,7 +484,7 @@ impl Dev {
             })?;
         let root = &self.project.root;
         watcher.watch(root, RecursiveMode::NonRecursive)?;
-        for dir in [root.join("src"), self.project.assets.clone()]
+        for dir in [root.join("src"), self.project.assets.clone(), self.project.public.clone()]
             .into_iter()
             .chain(self.project.data.iter().cloned())
         {
@@ -581,6 +595,9 @@ impl Dev {
             self.log(Level::Info, "watch", format!("changed {shown}{more}"));
         }
 
+        if cs.sass || cs.initial || cs.restart {
+            self.compile_sass(&mut cs);
+        }
         if cs.restart {
             // Yawn.toml changed
             match config::ProjectConfig::load(&self.project.root) {
@@ -761,6 +778,27 @@ impl Dev {
         }
     }
 
+    fn compile_sass(&mut self, cs: &mut ChangeSet) {
+        let t = Instant::now();
+        let out = self.project.dist.join("assets");
+        let outcome = crate::sass::compile(&self.project.assets, &out, false);
+        for f in &outcome.failures {
+            self.log(Level::Error, "sass", format!("{}: {}", f.file, f.message));
+        }
+        if !outcome.changed.is_empty() {
+            self.log(
+                Level::Info,
+                "sass",
+                format!(
+                    "{} stylesheet(s) built in {}",
+                    outcome.changed.len(),
+                    fmt_duration(t.elapsed())
+                ),
+            );
+        }
+        cs.css.extend(outcome.changed);
+    }
+
     fn carry_over(&mut self, cs: ChangeSet) {
         self.log(Level::Debug, "dev", "newer save while building, starting over");
         self.send_control(&format!("progress {} 0 0 ", self.rev));
@@ -815,12 +853,13 @@ impl Dev {
         let mut fast_plain_used = false;
         if cs.client {
             let rsx_t = Instant::now();
-            let fast_written = if !cs.initial && !cs.restart && !cs.server && !cs.manual {
-                let files: Vec<PathBuf> = cs.files.iter().cloned().collect();
-                rsx::refresh_plain(&self.project.root, &files)
-            } else {
-                None
-            };
+            let fast_written =
+                if !cs.initial && !cs.restart && !cs.server && !cs.manual && !cs.assets {
+                    let files: Vec<PathBuf> = cs.files.iter().cloned().collect();
+                    rsx::refresh_plain(&self.project.root, &files)
+                } else {
+                    None
+                };
             if let Some(written) = fast_written {
                 fast_plain_used = true;
                 if written > 0 {
@@ -1515,7 +1554,10 @@ impl Dev {
                 && (crate::heal::attempt(&self.project.root)
                     || errors[mark..]
                         .iter()
-                        .any(|e| crate::heal::unmark(&self.project.root, e, &mut unmarked)))
+                        .any(|e| crate::heal::unmark(&self.project.root, e, &mut unmarked))
+                    || errors[mark..]
+                        .iter()
+                        .any(|e| crate::heal::unmark_client(&self.project.root, e, &mut unmarked)))
             {
                 healed += 1;
                 self.log(

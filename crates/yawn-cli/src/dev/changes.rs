@@ -6,6 +6,8 @@ use std::time::Instant;
 pub enum Change {
     /// A stylesheet under the assets directory; the value is its URL (`/assets/...`)
     Css(String),
+    /// A Sass file under the assets directory (a partial included): its stylesheets are compiled again
+    Sass,
     /// Any other asset: the page reloads
     Asset,
     /// A stylesheet under `src/` (Tailwind input): rebuild the Tailwind CSS, swap it live
@@ -92,10 +94,10 @@ pub fn classify(
     }
     if let Ok(in_assets) = path.strip_prefix(assets) {
         let url = format!("/assets/{}", in_assets.to_string_lossy().replace('\\', "/"));
-        return Some(if in_assets.extension().is_some_and(|e| e == "css") {
-            Change::Css(url)
-        } else {
-            Change::Asset
+        return Some(match in_assets.extension().and_then(|e| e.to_str()) {
+            Some("css") => Change::Css(url),
+            Some("scss") => Change::Sass,
+            _ => Change::Asset,
         });
     }
     let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -151,6 +153,10 @@ pub fn classify(
 pub struct ChangeSet {
     pub css: BTreeSet<String>,
     pub asset: bool,
+    /// A Sass file changed
+    pub sass: bool,
+    /// A file was added to or removed from the assets directory, so its module is generated again
+    pub assets: bool,
     /// A stylesheet in `src/` changed
     pub tailwind: bool,
     pub client: bool,
@@ -191,6 +197,7 @@ impl ChangeSet {
                 self.css.insert(url);
             }
             Change::Asset => self.asset = true,
+            Change::Sass => self.sass = true,
             Change::Tailwind => self.tailwind = true,
             Change::Client => self.client = true,
             Change::Server => self.server = true,
@@ -208,10 +215,32 @@ impl ChangeSet {
         true
     }
 
+    /// Notes that a file of `public/` changed: the page reloads
+    pub fn public_file(&mut self, root: &Path, path: &Path, at: Instant) {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if is_noise(name) {
+            return;
+        }
+        self.asset = true;
+        self.files.insert(path.strip_prefix(root).unwrap_or(path).to_path_buf());
+        self.since = Some(self.since.map_or(at, |s| s.min(at)));
+    }
+
+    /// Notes that files were added to or removed from the assets directory: both sides are built
+    /// again, so that every `asset("...")` is checked against the new set
+    pub fn assets_set(&mut self, at: Instant) {
+        self.assets = true;
+        self.client = true;
+        self.server = true;
+        self.since = Some(self.since.map_or(at, |s| s.min(at)));
+    }
+
     /// Adds everything in `other` to this set. A cycle cut short passes its work on this way
     pub fn merge(&mut self, other: ChangeSet) {
         self.css.extend(other.css);
         self.asset |= other.asset;
+        self.sass |= other.sass;
+        self.assets |= other.assets;
         self.tailwind |= other.tailwind;
         self.client |= other.client;
         self.server |= other.server;
@@ -275,6 +304,12 @@ mod tests {
         assert_eq!(c("/p/assets/style.css"), Some(Change::Css("/assets/style.css".into())));
         assert_eq!(c("/p/assets/css/a.css"), Some(Change::Css("/assets/css/a.css".into())));
         assert_eq!(c("/p/assets/logo.svg"), Some(Change::Asset));
+        assert_eq!(c("/p/assets/main.scss"), Some(Change::Sass));
+        let mut cs = ChangeSet::default();
+        cs.public_file(Path::new("/p"), Path::new("/p/public/robots.txt"), Instant::now());
+        cs.public_file(Path::new("/p"), Path::new("/p/public/.robots.txt.swp"), Instant::now());
+        assert!(cs.asset && cs.files.len() == 1 && !cs.client);
+        assert_eq!(c("/p/assets/css/_vars.scss"), Some(Change::Sass));
         assert_eq!(c("/p/src/lib.rs"), Some(Change::Both));
         assert_eq!(
             c("/p/src/counter.rsx"),

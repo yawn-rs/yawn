@@ -13,6 +13,8 @@ pub struct Project {
     /// What the dev session keeps for itself (the literals it patches in)
     pub dev_dir: PathBuf,
     pub assets: PathBuf,
+    /// The files served as they are at `/`
+    pub public: PathBuf,
     /// `[dev] watch` directories, made absolute; a change under one is a data change
     pub data: Vec<PathBuf>,
     /// Component libraries (path dependencies that are Yawn projects): their `src/` is watched like
@@ -64,6 +66,7 @@ impl Project {
             dist: root.join(DIST_DIR),
             dev_dir: root.join(DEV_DIR),
             assets: root.join(config.assets_dir()),
+            public: root.join(config.public_dir()),
             root,
             config,
             package,
