@@ -82,18 +82,44 @@ pub struct Cache {
     pub(crate) fresh: Duration,
     pub(crate) stale: Duration,
     pub(crate) authorized: bool,
+    pub(crate) upstream: bool,
+    pub(crate) fallback: Option<Duration>,
 }
 
 impl Cache {
+    fn none() -> Cache {
+        Cache {
+            fresh: Duration::ZERO,
+            stale: Duration::ZERO,
+            authorized: false,
+            upstream: false,
+            fallback: None,
+        }
+    }
+
+    /// Follows the `Cache-Control` header of each answer: `s-maxage` or `max-age` (less its `Age`)
+    /// is the time it is fresh and `stale-while-revalidate` the time after that it may still be
+    /// returned. An answer with `no-store`, `no-cache` or `private`, or one that says nothing, is
+    /// not kept, unless [`fallback`](Cache::fallback) says for how long.
+    pub fn upstream() -> Cache {
+        Cache { upstream: true, ..Cache::none() }
+    }
+
+    /// For how long to keep an answer whose `Cache-Control` gives no time
+    pub fn fallback(mut self, fresh: Duration) -> Cache {
+        self.fallback = Some(fresh);
+        self
+    }
+
     /// The answer is fresh for `fresh`; after that the next request waits for a new one
     pub fn ttl(fresh: Duration) -> Cache {
-        Cache { fresh, stale: Duration::ZERO, authorized: false }
+        Cache { fresh, stale: Duration::ZERO, ..Cache::none() }
     }
 
     /// The answer is fresh for `fresh`. For `stale` after that the old answer is still returned at
     /// once while a new one is fetched in the background.
     pub fn swr(fresh: Duration, stale: Duration) -> Cache {
-        Cache { fresh, stale, authorized: false }
+        Cache { fresh, stale, ..Cache::none() }
     }
 
     /// Also cache requests that carry an `Authorization` header. The answer is kept per header
