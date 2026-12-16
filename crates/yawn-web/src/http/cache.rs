@@ -9,7 +9,7 @@ pub use layer::ResponseCache;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use native::send;
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{clear, expire_tag, revalidate_tag, set_limit};
+pub use native::{clear, expire_tag, observe_tags, revalidate_tag, set_limit};
 
 /// The next request for an answer with this tag gets the old answer at once, and a new one is
 /// fetched in the background. Reaches only the cache of this process.
@@ -28,3 +28,8 @@ pub fn clear() {}
 /// The most bytes of answers the cache keeps (64 MiB until this is called)
 #[cfg(target_arch = "wasm32")]
 pub fn set_limit(_bytes: usize) {}
+
+/// Calls `f(tag, expired)` whenever `revalidate_tag` (`expired` is false) or `expire_tag` (true) is
+/// called
+#[cfg(target_arch = "wasm32")]
+pub fn observe_tags(_f: impl Fn(&str, bool) + Send + Sync + 'static) {}
