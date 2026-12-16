@@ -1,6 +1,8 @@
 use std::fmt;
 use std::time::Duration;
 
+pub mod cache;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(target_arch = "wasm32")]
@@ -37,7 +39,7 @@ impl Method {
 }
 
 /// Why a request failed
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Error {
     /// The URL isn't usable (`http://` or `https://` only)
     Url(String),
@@ -70,6 +72,62 @@ pub struct RequestBuilder {
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
     pub(crate) timeout: Duration,
+    pub(crate) cache: Option<Cache>,
+    pub(crate) tags: Vec<String>,
+}
+
+/// How long the answer to a request is kept; see [`RequestBuilder::cache`]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cache {
+    pub(crate) fresh: Duration,
+    pub(crate) stale: Duration,
+    pub(crate) authorized: bool,
+    pub(crate) upstream: bool,
+    pub(crate) fallback: Option<Duration>,
+}
+
+impl Cache {
+    fn none() -> Cache {
+        Cache {
+            fresh: Duration::ZERO,
+            stale: Duration::ZERO,
+            authorized: false,
+            upstream: false,
+            fallback: None,
+        }
+    }
+
+    /// Follows the `Cache-Control` header of each answer: `s-maxage` or `max-age` (less its `Age`)
+    /// is the time it is fresh and `stale-while-revalidate` the time after that it may still be
+    /// returned. An answer with `no-store`, `no-cache` or `private`, or one that says nothing, is
+    /// not kept, unless [`fallback`](Cache::fallback) says for how long.
+    pub fn upstream() -> Cache {
+        Cache { upstream: true, ..Cache::none() }
+    }
+
+    /// For how long to keep an answer whose `Cache-Control` gives no time
+    pub fn fallback(mut self, fresh: Duration) -> Cache {
+        self.fallback = Some(fresh);
+        self
+    }
+
+    /// The answer is fresh for `fresh`; after that the next request waits for a new one
+    pub fn ttl(fresh: Duration) -> Cache {
+        Cache { fresh, stale: Duration::ZERO, ..Cache::none() }
+    }
+
+    /// The answer is fresh for `fresh`. For `stale` after that the old answer is still returned at
+    /// once while a new one is fetched in the background.
+    pub fn swr(fresh: Duration, stale: Duration) -> Cache {
+        Cache { fresh, stale, ..Cache::none() }
+    }
+
+    /// Also cache requests that carry an `Authorization` header. The answer is kept per header
+    /// value, so one user never gets the answer meant for another.
+    pub fn authorized(mut self) -> Cache {
+        self.authorized = true;
+        self
+    }
 }
 
 pub fn get(url: impl Into<String>) -> RequestBuilder {
@@ -96,6 +154,8 @@ impl RequestBuilder {
             headers: Vec::new(),
             body: Vec::new(),
             timeout: Duration::from_secs(30),
+            cache: None,
+            tags: Vec::new(),
         }
     }
 
@@ -144,6 +204,21 @@ impl RequestBuilder {
         self
     }
 
+    /// Keeps the answer on the server, so that the next requests for the same URL and headers do
+    /// not reach the upstream. Only `GET` and `HEAD` requests with a 2xx answer are kept, and
+    /// requests that arrive together wait for one answer. A request with an `Authorization` header
+    /// is kept only with [`Cache::authorized`]. Does nothing in the browser, which has its own cache.
+    pub fn cache(mut self, cache: Cache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// Names the answer, so that [`cache::revalidate_tag`] and [`cache::expire_tag`] can reach it
+    pub fn tag(mut self, tag: &str) -> Self {
+        self.tags.push(tag.to_string());
+        self
+    }
+
     pub async fn send(self) -> Result<Response, Error> {
         if !(self.url.starts_with("https://")
             || self.url.starts_with("http://")
@@ -151,7 +226,86 @@ impl RequestBuilder {
         {
             return Err(Error::Url(format!("{} (http:// or https:// only)", self.url)));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.cache.is_some() {
+            return cache::send(self).await;
+        }
         send(self).await
+    }
+}
+
+/// A base URL with the headers, timeout and cache that its requests share
+#[derive(Clone, Debug)]
+pub struct Client {
+    base: String,
+    headers: Vec<(String, String)>,
+    timeout: Duration,
+    cache: Option<Cache>,
+}
+
+impl Client {
+    pub fn new(base: impl Into<String>) -> Client {
+        Client {
+            base: base.into(),
+            headers: Vec::new(),
+            timeout: Duration::from_secs(30),
+            cache: None,
+        }
+    }
+
+    /// Adds a header to every request (a second one with the same name replaces the first)
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// `Authorization: Bearer <token>` on every request
+    pub fn bearer(self, token: &str) -> Self {
+        self.header("authorization", &format!("Bearer {token}"))
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Caches the answers of every request, see [`RequestBuilder::cache`]
+    pub fn cache(mut self, cache: Cache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// A request below the base URL; a `path` that is a whole URL is used as it is
+    pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let url = if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_string()
+        } else if path.is_empty() {
+            self.base.clone()
+        } else {
+            format!("{}/{}", self.base.trim_end_matches('/'), path.trim_start_matches('/'))
+        };
+        let mut req = RequestBuilder::new(method, url);
+        req.headers = self.headers.clone();
+        req.timeout = self.timeout;
+        req.cache = self.cache.clone();
+        req
+    }
+
+    pub fn get(&self, path: &str) -> RequestBuilder {
+        self.request(Method::Get, path)
+    }
+    pub fn post(&self, path: &str) -> RequestBuilder {
+        self.request(Method::Post, path)
+    }
+    pub fn put(&self, path: &str) -> RequestBuilder {
+        self.request(Method::Put, path)
+    }
+    pub fn patch(&self, path: &str) -> RequestBuilder {
+        self.request(Method::Patch, path)
+    }
+    pub fn delete(&self, path: &str) -> RequestBuilder {
+        self.request(Method::Delete, path)
     }
 }
 

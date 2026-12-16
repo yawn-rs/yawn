@@ -3568,6 +3568,8 @@ dependencies = [
  "toml",
  "tower",
  "tower-http",
+ "tower-layer",
+ "tower-service",
  "wasm-bindgen",
  "webpki-roots",
  "yawn-assets",
