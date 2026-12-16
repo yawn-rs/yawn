@@ -3393,6 +3393,7 @@ dependencies = [
  "wasm-bindgen-cli-support",
  "yawn-rsx",
  "yawn-split",
+ "yawn-taint",
  "yawn-web",
  "zstd",
 ]
@@ -3439,6 +3440,7 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "toml",
+ "yawn-taint",
 ]
 
 [[package]]
@@ -3455,6 +3457,20 @@ version = "0.2.1"
 dependencies = [
  "rustc-demangle",
  "walrus 0.28.0",
+ "wasmparser",
+]
+
+[[package]]
+name = "yawn-taint"
+version = "0.2.1"
+dependencies = [
+ "object",
+ "proc-macro2",
+ "quote",
+ "rustc-demangle",
+ "serde_json",
+ "syn 3.0.10",
+ "toml",
  "wasmparser",
 ]
 
