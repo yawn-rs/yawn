@@ -124,16 +124,20 @@
           "value": "{"
         },
         {
-          "type": "CHOICE",
-          "members": [
-            {
-              "type": "SYMBOL",
-              "name": "rust_setup"
-            },
-            {
-              "type": "BLANK"
-            }
-          ]
+          "type": "REPEAT",
+          "content": {
+            "type": "CHOICE",
+            "members": [
+              {
+                "type": "SYMBOL",
+                "name": "rust_setup"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "js_block"
+              }
+            ]
+          }
         },
         {
           "type": "CHOICE",
@@ -591,6 +595,10 @@
                       {
                         "type": "SYMBOL",
                         "name": "expression"
+                      },
+                      {
+                        "type": "SYMBOL",
+                        "name": "js_block"
                       }
                     ]
                   }
@@ -652,11 +660,56 @@
           "value": "{"
         },
         {
+          "type": "REPEAT",
+          "content": {
+            "type": "CHOICE",
+            "members": [
+              {
+                "type": "SYMBOL",
+                "name": "rust_expr"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "js_block"
+              }
+            ]
+          }
+        },
+        {
+          "type": "STRING",
+          "value": "}"
+        }
+      ]
+    },
+    "js_block": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "js"
+        },
+        {
           "type": "CHOICE",
           "members": [
             {
               "type": "SYMBOL",
-              "name": "rust_expr"
+              "name": "js_captures"
+            },
+            {
+              "type": "BLANK"
+            }
+          ]
+        },
+        {
+          "type": "STRING",
+          "value": "{"
+        },
+        {
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "SYMBOL",
+              "name": "js_content"
             },
             {
               "type": "BLANK"
@@ -666,6 +719,31 @@
         {
           "type": "STRING",
           "value": "}"
+        }
+      ]
+    },
+    "js_captures": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "("
+        },
+        {
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "SYMBOL",
+              "name": "js_capture"
+            },
+            {
+              "type": "BLANK"
+            }
+          ]
+        },
+        {
+          "type": "STRING",
+          "value": ")"
         }
       ]
     },
@@ -943,6 +1021,14 @@
     {
       "type": "SYMBOL",
       "name": "rust_type"
+    },
+    {
+      "type": "SYMBOL",
+      "name": "js_content"
+    },
+    {
+      "type": "SYMBOL",
+      "name": "js_capture"
     }
   ],
   "inline": [],

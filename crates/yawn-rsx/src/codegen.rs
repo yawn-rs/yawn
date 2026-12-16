@@ -75,7 +75,47 @@ impl<'a> Writer<'a> {
         self.col = pad.len();
     }
 
+    /// Copies Rust text from the source. A `js { }` inside it becomes a call that runs the
+    /// JavaScript, the text around it is copied unchanged.
     fn verbatim(&mut self, range: &Span) {
+        let mut found = Vec::new();
+        if self.src[range.clone()].contains("js") {
+            let limited = &self.src[..range.end];
+            let mut i = range.start;
+            while i < range.end {
+                let Ok((kind, end)) = scan::token(limited, i) else { break };
+                if kind == scan::Kind::Js
+                    && let Ok(Some(js)) = scan::js_at(limited, i)
+                {
+                    found.push((i, js));
+                }
+                i = end;
+            }
+        }
+        let mut at = range.start;
+        for (start, js) in found {
+            if start > at {
+                self.verbatim_plain(&(at..start));
+            }
+            let suffix = JsSuffix::after(&self.src[js.end..range.end]);
+            let code = js_code(self.src, &js, suffix.awaited);
+            let call = format!("::yawn::js::{}({}, {})", suffix.function(), code.block, code.args);
+            let rest = self.src[js.end..range.end].trim_start();
+            if suffix.open {
+                self.raw(&format!("({call})"));
+            } else if rest.is_empty() || rest.starts_with([';', '}', ')', ',', ']']) {
+                self.raw(&call);
+            } else {
+                self.raw(&format!("{{ {call} }}"));
+            }
+            at = js.end;
+        }
+        if at < range.end {
+            self.verbatim_plain(&(at..range.end));
+        }
+    }
+
+    fn verbatim_plain(&mut self, range: &Span) {
         let text = &self.src[range.clone()];
         let (l, c) = self.index.position(self.src, range.start);
         for (i, piece) in text.split('\n').enumerate() {
@@ -600,6 +640,15 @@ impl Gen<'_> {
         body(self)?;
         self.w.raw(" }");
         Ok(())
+    }
+
+    /// The `js` construct that is all of `span`
+    fn whole_js(&self, span: &Span) -> Option<scan::Js> {
+        let text = self.src.get(..span.end)?;
+        let start =
+            span.start + (self.src[span.clone()].len() - self.src[span.clone()].trim_start().len());
+        let js = scan::js_at(text, start).ok().flatten()?;
+        (self.src[js.end..span.end].trim().is_empty()).then_some(js)
     }
 
     fn expr(&mut self, span: &Span) -> Result<()> {
@@ -1307,6 +1356,23 @@ impl Gen<'_> {
             return Ok(());
         }
         if let Some(event) = name.strip_prefix("on:") {
+            if let AttrValue::Expr(expr) = &a.value
+                && let Some(js) = self.whole_js(expr)
+            {
+                let code = js_code(self.src, &js, has_await(&self.src[js.body.clone()]));
+                let captured: Vec<Span> = js.captures.clone().into_iter().collect();
+                return self.cloned(&captured, |g| {
+                    if event == "mount" {
+                        g.w.raw(&format!("::yawn::js::mount({}, {id}, {});", code.block, code.args));
+                    } else {
+                        g.w.raw(&format!(
+                            "{RT}::listen({id}, \"{event}\", move || ::yawn::js::event({}, {id}, {}));",
+                            code.block, code.args
+                        ));
+                    }
+                    Ok(())
+                });
+            }
             let AttrValue::Expr(expr) = &a.value else {
                 return Err(Diagnostic::new(
                     format!("`{name}` needs a handler: `{name}={{move || ...}}`"),
@@ -1906,4 +1972,115 @@ fn pattern_vars(pat: &str) -> Vec<String> {
         i = end;
     }
     out
+}
+
+/// What follows a `js { }` in Rust: `?` and `.await` choose how the block is run
+struct JsSuffix {
+    awaited: bool,
+    tried: bool,
+    open: bool,
+}
+
+impl JsSuffix {
+    fn after(rest: &str) -> JsSuffix {
+        let rest = rest.trim_start();
+        let awaited = rest
+            .strip_prefix(".await")
+            .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+        let after = if awaited { rest[".await".len()..].trim_start() } else { rest };
+        let tried = after.starts_with('?');
+        JsSuffix { awaited, tried, open: awaited || tried || rest.starts_with('.') }
+    }
+
+    fn function(&self) -> &'static str {
+        match (self.awaited, self.tried) {
+            (false, false) => "eval",
+            (false, true) => "try_eval",
+            (true, false) => "eval_async",
+            (true, true) => "try_eval_async",
+        }
+    }
+}
+
+/// Whether a block of JavaScript uses `await` outside of strings, so it needs an async function
+fn has_await(body: &str) -> bool {
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'\'' | b'`') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$')
+                {
+                    i += 1;
+                }
+                if &body[start..i] == "await" && !(start > 0 && b[start - 1] == b'.') {
+                    return true;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+struct JsCode {
+    block: String,
+    args: String,
+}
+
+/// The block (a `&'static Block` expression) and the arguments of a `js` construct
+fn js_code(src: &str, js: &scan::Js, is_async: bool) -> JsCode {
+    let names: Vec<String> = js
+        .captures
+        .as_ref()
+        .map(|c| {
+            src[c.clone()]
+                .split(',')
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let params = names.join(",");
+    let body = &src[js.body.clone()];
+    let key = format!(
+        "{:016x}",
+        params
+            .bytes()
+            .chain(std::iter::once(u8::from(is_async)))
+            .chain(body.bytes())
+            .fold(0xcbf29ce484222325u64, |h, b| { (h ^ u64::from(b)).wrapping_mul(0x100000001b3) })
+    );
+    let block = format!(
+        "{{ static __YAWN_JS: ::yawn::js::Block = ::yawn::js::Block::new({key:?}, {params:?}, {body:?}, {is_async}); &__YAWN_JS }}"
+    );
+    let args = if names.is_empty() {
+        "&[]".to_string()
+    } else {
+        let list: Vec<String> =
+            names.iter().map(|n| format!("&{n} as &dyn ::yawn::js::ToJs")).collect();
+        format!("&[{}]", list.join(", "))
+    };
+    JsCode { block, args }
 }

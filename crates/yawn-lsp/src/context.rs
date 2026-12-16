@@ -26,6 +26,7 @@ fn is_name_char(c: char) -> bool {
 }
 
 pub fn context(src: &str, offset: usize) -> Ctx {
+    let src = &*crate::js::blank(src);
     let offset = offset.min(src.len());
     let Some((kind, open)) = enclosing_block(src, offset) else {
         return Ctx::Rust;
