@@ -340,7 +340,11 @@ pub fn run(args: &BuildArgs) -> Result<ExitCode, CliError> {
             || client
                 .as_ref()
                 .err()
-                .is_some_and(|e| crate::heal::unmark(&root, &e.message, &mut unmarked)))
+                .is_some_and(|e| crate::heal::unmark(&root, &e.message, &mut unmarked))
+            || server_build.as_ref().err().is_some_and(|e| {
+                let text = format!("{}\n{}", e.message, e.hint.as_deref().unwrap_or_default());
+                crate::heal::unmark_client(&root, &text, &mut unmarked)
+            }))
     {
         healed += 1;
         step("code for the other side found in a build; marking it and retrying");

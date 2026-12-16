@@ -45,15 +45,26 @@ fn check(root: &Path, extra: &[&str], target_dir: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn mark(root: &Path, json: &str, into: &mut BTreeSet<String>) {
-    for (file, line) in yawn_taint::heal::failing(json) {
-        let Some(path) = resolve(root, &file) else { continue };
+fn locations(root: &Path, json: &str) -> BTreeSet<(std::path::PathBuf, usize)> {
+    yawn_taint::heal::failing(json)
+        .into_iter()
+        .filter_map(|(file, line)| Some((resolve(root, &file)?, line)))
+        .collect()
+}
+
+fn mark(
+    root: &Path,
+    found: &BTreeSet<(std::path::PathBuf, usize)>,
+    skip: &BTreeSet<(std::path::PathBuf, usize)>,
+    into: &mut BTreeSet<String>,
+) {
+    for (path, line) in found.difference(skip) {
         let inside = path.starts_with(root.join("src")) || path.starts_with(root.join(".yawn/rsx"));
         if !inside {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        if let Some(name) = yawn_taint::rewrite::enclosing_fn(&text, line) {
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        if let Some(name) = yawn_taint::rewrite::enclosing_fn(&text, *line) {
             into.insert(yawn_taint::heal::plain(&name));
         }
     }
@@ -66,12 +77,18 @@ pub fn attempt(root: &Path) -> bool {
     let mut force = yawn_taint::heal::load(root);
     let mut client = yawn_taint::heal::load_client(root);
     let before = (force.len(), client.len());
-    let wasm = check(root, &["--lib", "--target", WASM_TARGET], "target/yawn/cargo/heal");
-    mark(root, &wasm, &mut force);
-    if let Some(name) = package_name(root) {
-        let native = check(root, &["--bin", &name], "target/yawn/cargo/heal-native");
-        mark(root, &native, &mut client);
-    }
+    let wasm = locations(
+        root,
+        &check(root, &["--lib", "--target", WASM_TARGET], "target/yawn/cargo/heal"),
+    );
+    let native = package_name(root)
+        .map(|name| {
+            locations(root, &check(root, &["--bin", &name], "target/yawn/cargo/heal-native"))
+        })
+        .unwrap_or_default();
+    let genuine: BTreeSet<_> = wasm.intersection(&native).cloned().collect();
+    mark(root, &wasm, &genuine, &mut force);
+    mark(root, &native, &genuine, &mut client);
     if (force.len(), client.len()) == before {
         return false;
     }
@@ -89,6 +106,22 @@ fn names(symbol: &str, name: &str) -> bool {
         Some((owner, f)) => symbol.ends_with(&format!("::{f}")) && symbol.contains(owner),
         None => symbol == name || symbol.ends_with(&format!("::{name}")),
     }
+}
+
+pub fn unmark_client(root: &Path, report: &str, done: &mut bool) -> bool {
+    if *done {
+        return false;
+    }
+    let hits = trapped(report);
+    let client = yawn_taint::heal::load_client(root);
+    let kept: BTreeSet<String> =
+        client.iter().filter(|n| !hits.iter().any(|h| names(h, n))).cloned().collect();
+    if kept.len() == client.len() {
+        return false;
+    }
+    *done = true;
+    let force = yawn_taint::heal::load(root);
+    yawn_taint::heal::save(root, &force, &kept).is_ok()
 }
 
 pub fn unmark(root: &Path, report: &str, done: &mut bool) -> bool {

@@ -1515,7 +1515,10 @@ impl Dev {
                 && (crate::heal::attempt(&self.project.root)
                     || errors[mark..]
                         .iter()
-                        .any(|e| crate::heal::unmark(&self.project.root, e, &mut unmarked)))
+                        .any(|e| crate::heal::unmark(&self.project.root, e, &mut unmarked))
+                    || errors[mark..]
+                        .iter()
+                        .any(|e| crate::heal::unmark_client(&self.project.root, e, &mut unmarked)))
             {
                 healed += 1;
                 self.log(
