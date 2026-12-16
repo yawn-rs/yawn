@@ -105,8 +105,29 @@ pub fn child() -> Option<std::process::ExitCode> {
     }
 }
 
+pub fn server_code_check(wasm: &Path) -> Result<(), String> {
+    let Ok(bytes) = std::fs::read(wasm) else { return Ok(()) };
+    let report = yawn_taint::scan::scan(&bytes)
+        .map_err(|e| format!("cannot read {}: {e}", wasm.display()))?;
+    if report.traps.is_empty() {
+        return Ok(());
+    }
+    let mut text = String::from("server-only code is reachable from the browser build");
+    for hit in report.traps.iter().take(5) {
+        text.push_str(&format!("\n  {}", hit.trace.join("\n    -> ")));
+    }
+    if report.traps.len() > 5 {
+        text.push_str(&format!("\n  and {} more", report.traps.len() - 5));
+    }
+    text.push_str(
+        "\nmove that call into a `server fn`, or into an event handler or effect that only runs in the browser",
+    );
+    Err(text)
+}
+
 /// Writes `<out_name>.js` and `<out_name>_bg.wasm` into `out`
 pub fn run(tool: &Tool, wasm: &Path, out: &Path, opts: &Options) -> Result<(), String> {
+    server_code_check(wasm)?;
     match tool {
         Tool::BuiltIn => {
             let spawned = std::env::current_exe().ok().and_then(|exe| {
