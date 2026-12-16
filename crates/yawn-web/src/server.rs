@@ -3,7 +3,7 @@ use crate::config::{self, ConfigError, ProjectConfig};
 use crate::ui::{Component, ssr};
 use axum::Router;
 use axum::extract::{Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -617,6 +617,7 @@ async fn shell(State(s): State<Shared>, uri: Uri, headers: HeaderMap) -> Respons
     }
     let stale =
         s.hub.as_ref().is_some_and(|h| h.ssr_stale.load(std::sync::atomic::Ordering::SeqCst));
+    let mut failed = false;
     let page = match &s.renderer {
         Some(render) => {
             let request = ssr::Request {
@@ -656,13 +657,41 @@ async fn shell(State(s): State<Shared>, uri: Uri, headers: HeaderMap) -> Respons
                 }
                 Err(e) => {
                     emit("log", &format!("server render failed, sending the empty shell: {e}"));
+                    failed = true;
                     None
                 }
             }
         }
         None => None,
     };
-    Html(doc.render_page(boot.as_ref(), page.as_ref())).into_response()
+    let mut response = match page.as_ref().and_then(|p| p.location.as_deref()) {
+        Some(to) => match HeaderValue::from_str(to) {
+            Ok(value) => {
+                let mut r = Response::new(axum::body::Body::empty());
+                r.headers_mut().insert(header::LOCATION, value);
+                r
+            }
+            Err(_) => {
+                failed = true;
+                emit("log", &format!("redirect to an address that is not a header value: {to:?}"));
+                Html(doc.render_page(boot.as_ref(), None)).into_response()
+            }
+        },
+        None => Html(doc.render_page(boot.as_ref(), page.as_ref())).into_response(),
+    };
+    let code = if failed { Some(500) } else { page.as_ref().and_then(|p| p.status) };
+    if let Some(code) = code.and_then(|c| StatusCode::from_u16(c).ok()) {
+        *response.status_mut() = code;
+    }
+    for (name, value) in page.iter().flat_map(|p| &p.headers) {
+        match (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+            (Ok(n), Ok(v)) => {
+                response.headers_mut().append(n, v);
+            }
+            _ => emit("log", &format!("not a header: {name}: {value}")),
+        }
+    }
+    response
 }
 
 async fn events(
@@ -1116,6 +1145,66 @@ mod tests {
                     assert!(html.contains("<div id=\"app\"></div>"), "{html}");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn a_page_sets_the_status_redirects_and_adds_headers_and_a_failed_render_is_a_500() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            struct Reply;
+            impl Component for Reply {
+                fn render(self) -> crate::ui::View {
+                    let url = ssr::request().map(|r| r.url).unwrap_or_default();
+                    match url.as_str() {
+                        "/missing" => {
+                            ssr::status(404);
+                            ssr::header("x-page", "a");
+                            ssr::header("x-page", "b");
+                        }
+                        "/old" => ssr::redirect_permanent("/new?x=1"),
+                        "/login" => ssr::redirect(crate::url::Url::new("/in").query("next", "/a")),
+                        "/boom" => panic!("render failed on purpose"),
+                        _ => {}
+                    }
+                    crate::ui::rt::text("body").into()
+                }
+            }
+            let shared = Shared {
+                doc: Arc::new(doc()),
+                rsx_css: PathBuf::new(),
+                tailwind_css: None,
+                manifest: None,
+                hub: None,
+                renderer: Some(Arc::new(|request| ssr::render(request, Reply))),
+            };
+            let ask = |path: &'static str| {
+                let shared = shared.clone();
+                async move { shell(State(shared), path.parse().unwrap(), HeaderMap::new()).await }
+            };
+            let ok = ask("/fine").await;
+            assert_eq!(ok.status(), StatusCode::OK);
+            let missing = ask("/missing").await;
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+            let values: Vec<_> = missing.headers().get_all("x-page").iter().collect();
+            assert_eq!(values, ["a", "b"]);
+            let bytes = axum::body::to_bytes(missing.into_body(), usize::MAX).await.unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("body"));
+            let moved = ask("/old").await;
+            assert_eq!(moved.status(), StatusCode::PERMANENT_REDIRECT);
+            assert_eq!(moved.headers()[header::LOCATION], "/new?x=1");
+            let bytes = axum::body::to_bytes(moved.into_body(), usize::MAX).await.unwrap();
+            assert!(bytes.is_empty());
+            let login = ask("/login").await;
+            assert_eq!(login.status(), StatusCode::FOUND);
+            assert_eq!(login.headers()[header::LOCATION], "/in?next=%2Fa");
+            let broken = ask("/boom").await;
+            assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                ask("/fine").await.status(),
+                StatusCode::OK,
+                "the next page is not affected"
+            );
         });
     }
 
