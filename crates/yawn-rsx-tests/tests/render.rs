@@ -1,5 +1,5 @@
 use yawn::ui::mock::{MockApp, mount};
-use yawn_rsx_tests::{attrs, counter, defaults, generics, misc};
+use yawn_rsx_tests::{attrs, convert, counter, defaults, generics, misc};
 
 fn text(app: &MockApp, sel: &str) -> String {
     app.text(app.find(sel))
@@ -330,6 +330,15 @@ fn props_left_out_take_their_defaults() {
     let html = app.html();
     assert!(html.contains("<span class=\"chip plain\">one</span>"), "{html}");
     assert!(html.contains("chip warn loud"), "{html}");
+}
+
+#[test]
+fn a_prop_in_braces_is_converted_to_its_type_unless_the_type_depends_on_the_value() {
+    let html = mount(convert::Converts::default()).html();
+    assert!(html.contains("data-name=\"logo\">800x400</p>"), "{html}");
+    assert!(html.contains("data-name=\"bare\">-x0</p>"), "{html}");
+    assert!(html.contains("<i class=\"echo\">5!</i>"), "{html}");
+    assert!(html.contains("<i class=\"echo\">x</i>"), "{html}");
 }
 
 #[test]

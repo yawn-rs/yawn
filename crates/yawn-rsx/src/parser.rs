@@ -69,6 +69,10 @@ pub struct Header {
     pub params: Vec<(String, String)>,
     /// The props that may be left out when the component is used
     pub defaults: Vec<String>,
+    /// The props that take any value convertible to their type, `{800}` for an `Option<u32>`: those
+    /// whose type is not decided by what the caller passes (no type parameter of the component in it,
+    /// no `dyn`, `impl` or `Fn`)
+    pub into: Vec<String>,
     /// The `///` lines directly above the component, without the slashes; empty when there are none
     pub doc: String,
 }
@@ -85,6 +89,61 @@ fn doc_above(src: &str, at: usize) -> String {
     }
     lines.reverse();
     lines.join("\n")
+}
+
+/// The type parameters in `<T: Bound, 'a, const N: usize>`
+fn generic_names(text: &str) -> Vec<String> {
+    let inner = text.trim().trim_start_matches('<').trim_end_matches('>');
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0usize, true);
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut Vec<String>| {
+        if !word.is_empty() && word != "const" {
+            out.push(std::mem::take(word));
+        }
+        word.clear();
+    };
+    for c in inner.chars() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                flush(&mut word, &mut out);
+                start = true;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && start {
+            if c.is_alphanumeric() || c == '_' {
+                word.push(c);
+            } else if c == ':' || c == '=' {
+                flush(&mut word, &mut out);
+                start = false;
+            } else if c.is_whitespace() && word.is_empty() {
+            } else if c.is_whitespace() && word == "const" {
+                word.clear();
+            } else if c.is_whitespace() {
+                flush(&mut word, &mut out);
+                start = false;
+            }
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+fn takes_any_value(ty: &str, generics: &[String]) -> bool {
+    const SCALARS: [&str; 15] = [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+        "f32", "f64", "bool",
+    ];
+    // a literal that has several types to be converted to becomes an `i32` or `f64`: `400` for a `u32`
+    if SCALARS.contains(&ty.trim()) || ty.trim() == "char" {
+        return false;
+    }
+    !generics.iter().any(|g| scan::mentions(ty, g))
+        && !["dyn", "impl", "Fn", "FnMut", "FnOnce"].iter().any(|w| scan::mentions(ty, w))
 }
 
 pub fn headers(src: &str) -> Vec<Header> {
@@ -109,11 +168,14 @@ pub fn headers(src: &str) -> Vec<Header> {
                 };
                 let mut params = Vec::new();
                 let mut defaults = Vec::new();
+                let mut into = Vec::new();
+                let mut generics = Vec::new();
                 let mut next = name_end;
                 if let Ok(g) = scan::skip_trivia(src, name_end, src.len())
                     && src[g..].starts_with('<')
                     && let Ok(close) = scan::find_angle_close(src, g, src.len())
                 {
+                    generics = generic_names(&src[g..=close]);
                     next = close + 1;
                 }
                 if let Ok(p) = scan::skip_trivia(src, next, src.len())
@@ -126,6 +188,11 @@ pub fn headers(src: &str) -> Vec<Header> {
                             .filter(|q| q.default.is_some())
                             .map(|q| q.name.clone())
                             .collect();
+                        into = list
+                            .iter()
+                            .filter(|q| takes_any_value(&src[q.ty.clone()], &generics))
+                            .map(|q| q.name.clone())
+                            .collect();
                         params =
                             list.into_iter().map(|q| (q.name, src[q.ty].to_string())).collect();
                     }
@@ -135,6 +202,7 @@ pub fn headers(src: &str) -> Vec<Header> {
                     name: src[n..name_end].to_string(),
                     params,
                     defaults,
+                    into,
                     doc: doc_above(src, i),
                 });
                 i = next;

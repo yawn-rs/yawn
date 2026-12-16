@@ -321,7 +321,7 @@ fn compiled_files() -> &'static std::sync::Mutex<BTreeMap<PathBuf, CachedFile>> 
 struct CachedHeader {
     stamp: Option<FileStamp>,
     key: u64,
-    headers: Vec<(String, Vec<String>)>,
+    headers: Vec<(String, crate::codegen::Known)>,
     preload: bool,
 }
 
@@ -351,8 +351,10 @@ fn cached_header(file: &Path) -> Option<CachedHeader> {
         h.stamp = stamp;
         return Some(h.clone());
     }
-    let headers: Vec<(String, Vec<String>)> =
-        crate::parser::headers(&text).into_iter().map(|h| (h.name, h.defaults)).collect();
+    let headers: Vec<(String, crate::codegen::Known)> = crate::parser::headers(&text)
+        .into_iter()
+        .map(|h| (h.name, crate::codegen::Known { defaults: h.defaults, into: h.into }))
+        .collect();
     let preload = crate::routes::declares_preload(&text);
     let entry = CachedHeader { stamp, key, headers, preload };
     if let Ok(mut c) = header_cache().lock() {
@@ -908,12 +910,12 @@ fn compile_own(
     }
     for file in &header_files {
         if let Some(hdr) = cached_header(file) {
-            for (name, defaults) in hdr.headers {
+            for (name, entry) in hdr.headers {
                 if !seen.insert(name.clone()) {
                     twice.insert(name.clone());
                 }
-                if !defaults.is_empty() {
-                    known.insert(name, defaults);
+                if !entry.defaults.is_empty() || !entry.into.is_empty() {
+                    known.insert(name, entry);
                 }
             }
         }
