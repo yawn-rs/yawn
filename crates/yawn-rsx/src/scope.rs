@@ -1,6 +1,7 @@
 //! CSS of a component's `style { }` block, limited to the elements of that component: every selector
 //! gets the attribute the generated code puts on the elements of the component's `view`, and
-//! `:global(...)` leaves a selector alone.
+//! `:global(...)` leaves a selector alone. The names of its `@keyframes` get a suffix of their own,
+//! and `animation` and `animation-name` follow them.
 
 const GROUPS: &[&str] = &["media", "supports", "layer", "container", "scope", "document"];
 
@@ -18,7 +19,109 @@ pub fn attribute(path: &str, component: &str) -> String {
 /// `css` with the selectors of its rules limited to the elements marked with `attr`
 pub fn scope(css: &str, attr: &str) -> String {
     let mut out = String::with_capacity(css.len() + css.len() / 4);
-    rules(css, attr, false, &mut out);
+    let mut names = Vec::new();
+    keyframe_names(css, &mut names);
+    let kf = Keyframes { names, suffix: attr.trim_start_matches("data-y-") };
+    rules(css, attr, &kf, false, &mut out);
+    out
+}
+
+struct Keyframes<'a> {
+    names: Vec<String>,
+    suffix: &'a str,
+}
+
+impl Keyframes<'_> {
+    fn rename(&self, name: &str) -> Option<String> {
+        self.names.iter().any(|n| n == name).then(|| format!("{name}-{}", self.suffix))
+    }
+}
+
+fn is_keyframes(rest: &str) -> bool {
+    at_name(rest).ends_with("keyframes")
+}
+
+fn keyframes_name(rest: &str) -> Option<(usize, usize)> {
+    let b = rest.as_bytes();
+    let mut i = 1;
+    while i < b.len() && !b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < b.len() && is_ident(b[i]) {
+        i += 1;
+    }
+    (i > start).then_some((start, i))
+}
+
+fn keyframe_names(css: &str, out: &mut Vec<String>) {
+    let mut i = 0;
+    while i < css.len() {
+        let end = prelude(css, i);
+        if end >= css.len() {
+            return;
+        }
+        if css.as_bytes()[end] == b'{' {
+            let close = block_end(css, end).min(css.len());
+            let (_, rest) = split_lead(&css[i..end]);
+            if rest.starts_with('@') {
+                if is_keyframes(rest) {
+                    if let Some((a, b)) = keyframes_name(rest) {
+                        out.push(rest[a..b].to_string());
+                    }
+                } else if GROUPS.contains(&at_name(rest).as_str()) {
+                    keyframe_names(&css[end + 1..close], out);
+                }
+            }
+            i = close + 1;
+        } else {
+            i = end + 1;
+        }
+    }
+}
+
+fn is_ident(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c >= 0x80
+}
+
+/// `decl` with the names of the component's keyframes replaced when it is an `animation` or
+/// `animation-name` declaration
+fn declaration(decl: &str, kf: &Keyframes) -> String {
+    let Some(colon) = decl.find(':') else { return decl.to_string() };
+    let prop = decl[..colon].trim().to_ascii_lowercase();
+    let prop = prop.strip_prefix("-webkit-").unwrap_or(&prop);
+    if kf.names.is_empty() || (prop != "animation" && prop != "animation-name") {
+        return decl.to_string();
+    }
+    let (head, value) = decl.split_at(colon + 1);
+    let b = value.as_bytes();
+    let mut out = String::with_capacity(decl.len() + 16);
+    out.push_str(head);
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\'' {
+            let j = skip_string(b, i);
+            out.push_str(&value[i..j]);
+            i = j;
+        } else if is_ident(b[i]) {
+            let start = i;
+            while i < b.len() && is_ident(b[i]) {
+                i += 1;
+            }
+            let word = &value[start..i];
+            match kf.rename(word) {
+                Some(n) => out.push_str(&n),
+                None => out.push_str(word),
+            }
+        } else {
+            let start = i;
+            i += value[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&value[start..i]);
+        }
+    }
     out
 }
 
@@ -130,12 +233,16 @@ fn split_lead(head: &str) -> (&str, &str) {
     }
 }
 
-fn rules(css: &str, attr: &str, in_rule: bool, out: &mut String) {
+fn rules(css: &str, attr: &str, kf: &Keyframes, in_rule: bool, out: &mut String) {
     let mut i = 0;
     while i < css.len() {
         let end = prelude(css, i);
         if end >= css.len() {
-            out.push_str(&css[i..]);
+            if in_rule {
+                out.push_str(&declaration(&css[i..], kf));
+            } else {
+                out.push_str(&css[i..]);
+            }
             return;
         }
         match css.as_bytes()[end] {
@@ -145,10 +252,18 @@ fn rules(css: &str, attr: &str, in_rule: bool, out: &mut String) {
                 let body = &css[end + 1..close.min(css.len())];
                 let (lead, rest) = split_lead(head);
                 if rest.starts_with('@') {
-                    out.push_str(head);
+                    match keyframes_name(rest).filter(|_| is_keyframes(rest)) {
+                        Some((a, b)) => {
+                            out.push_str(lead);
+                            out.push_str(&rest[..a]);
+                            out.push_str(&kf.rename(&rest[a..b]).unwrap_or_default());
+                            out.push_str(&rest[b..]);
+                        }
+                        None => out.push_str(head),
+                    }
                     out.push('{');
                     if GROUPS.contains(&at_name(rest).as_str()) {
-                        rules(body, attr, in_rule, out);
+                        rules(body, attr, kf, in_rule, out);
                     } else {
                         out.push_str(body);
                     }
@@ -156,7 +271,7 @@ fn rules(css: &str, attr: &str, in_rule: bool, out: &mut String) {
                     out.push_str(lead);
                     out.push_str(&selectors(rest, attr, !in_rule));
                     out.push('{');
-                    rules(body, attr, true, out);
+                    rules(body, attr, kf, true, out);
                 }
                 if close < css.len() {
                     out.push('}');
@@ -164,7 +279,11 @@ fn rules(css: &str, attr: &str, in_rule: bool, out: &mut String) {
                 i = close + 1;
             }
             _ => {
-                out.push_str(&css[i..=end]);
+                if in_rule {
+                    out.push_str(&declaration(&css[i..=end], kf));
+                } else {
+                    out.push_str(&css[i..=end]);
+                }
                 i = end + 1;
             }
         }
@@ -416,13 +535,54 @@ mod tests {
             s("@supports (display: grid) { @media print { .a { x: y } } }"),
             "@supports (display: grid) { @media print { .a[data-y-1] { x: y } } }"
         );
-        let kept = "@keyframes spin { from { a: b } to { c: d } }";
+        let kept = "@counter-style x { system: cyclic }";
         assert_eq!(s(kept), kept);
         let font = "@font-face { font-family: X; src: url(x.woff2); }";
         assert_eq!(s(font), font);
         assert_eq!(
             s("@import url(a.css); .a { x: y }"),
             "@import url(a.css); .a[data-y-1] { x: y }"
+        );
+    }
+
+    #[test]
+    fn keyframes_are_renamed_and_the_animations_follow() {
+        assert_eq!(
+            s(
+                "@keyframes spin { from { a: b } to { c: d } } .a { animation: spin 1s ease-in infinite; }"
+            ),
+            "@keyframes spin-1 { from { a: b } to { c: d } } .a[data-y-1] { animation: spin-1 1s ease-in infinite; }"
+        );
+        assert_eq!(
+            s("@keyframes fade{0%{x:y}} .a{animation-name:fade, other}"),
+            "@keyframes fade-1{0%{x:y}} .a[data-y-1]{animation-name:fade-1, other}"
+        );
+        assert_eq!(
+            s("@-webkit-keyframes pop { to { x: y } } .a { -webkit-animation: pop 1s }"),
+            "@-webkit-keyframes pop-1 { to { x: y } } .a[data-y-1] { -webkit-animation: pop-1 1s }"
+        );
+        assert_eq!(
+            s("@media print { @keyframes k { to { x: y } } .a { animation: k 2s } }"),
+            "@media print { @keyframes k-1 { to { x: y } } .a[data-y-1] { animation: k-1 2s } }"
+        );
+    }
+
+    #[test]
+    fn only_the_declared_names_of_the_right_properties_change() {
+        assert_eq!(
+            s(
+                "@keyframes spin { to { x: y } } .a { animation: other 1s; transition: spin 1s; content: \"spin\"; animation-delay: 1s }"
+            ),
+            "@keyframes spin-1 { to { x: y } } .a[data-y-1] { animation: other 1s; transition: spin 1s; content: \"spin\"; animation-delay: 1s }"
+        );
+        assert_eq!(s(".a { animation: spin 1s }"), ".a[data-y-1] { animation: spin 1s }");
+        assert_eq!(
+            s("@keyframes spin { to { x: y } } .a { animation: spin 1s }"),
+            "@keyframes spin-1 { to { x: y } } .a[data-y-1] { animation: spin-1 1s }"
+        );
+        assert_eq!(
+            s("@keyframes spin { to { x: y } } .a { animation: \"spin\" 1s; animation: spin 1s }"),
+            "@keyframes spin-1 { to { x: y } } .a[data-y-1] { animation: \"spin\" 1s; animation: spin-1 1s }"
         );
     }
 
