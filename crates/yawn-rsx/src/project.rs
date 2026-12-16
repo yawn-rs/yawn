@@ -174,6 +174,24 @@ impl FileDiagnostic {
     pub fn render(&self) -> String {
         self.diagnostic.render(&self.path, &self.source)
     }
+
+    pub fn render_warning(&self) -> String {
+        self.diagnostic.render_as("warning", &self.path, &self.source)
+    }
+}
+
+/// The selectors in `style { }` blocks that match no element of their component, in every `.rsx`
+/// file of the project
+pub fn style_warnings(root: &Path) -> Vec<FileDiagnostic> {
+    let mut out = Vec::new();
+    for rel in find_sources(root) {
+        let Ok(source) = fs::read_to_string(root.join("src").join(&rel)) else { continue };
+        let path = format!("src/{rel}");
+        for diagnostic in crate::style_warnings(&source, &path) {
+            out.push(FileDiagnostic { path: path.clone(), source: source.clone(), diagnostic });
+        }
+    }
+    out
 }
 
 #[derive(Debug, Default, Clone)]

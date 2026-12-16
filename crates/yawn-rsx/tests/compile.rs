@@ -764,3 +764,39 @@ fn a_view_return_type_is_the_html_that_travels() {
     let (d, _) = err("#[get]\nfn card() -> View { 1 }\n");
     assert!(d.message.contains("does not end in `view"), "{}", d.message);
 }
+
+fn misses(src: &str) -> Vec<String> {
+    yawn_rsx::style_warnings(src, "t.rsx").into_iter().map(|d| d.message).collect()
+}
+
+#[test]
+fn a_selector_for_an_element_of_a_child_component_is_reported() {
+    let src = "component Card() {\n    view { <section class=\"card\"><Badge /></section> }\n    style { .card { x: y } .tag { color: red } }\n}\n";
+    assert_eq!(misses(src), ["`.tag` matches no element of `Card`"]);
+}
+
+#[test]
+fn selectors_that_find_an_element_are_not_reported() {
+    let src = "component Card(on: bool) {\n    view {\n        <section id=\"s\" class=\"card big\" class:open={on}>\n            <h2>\"t\"</h2>\n            <Wrap><p class=\"in\" /></Wrap>\n        </section>\n    }\n    style {\n        section.card.big#s > h2 { a: b }\n        .open:hover, .in::after, p[x] { a: b }\n        .card :global(.tag) { a: b }\n        @media print { .card h2 { a: b } }\n    }\n}\n";
+    assert!(misses(src).is_empty(), "{:?}", misses(src));
+}
+
+#[test]
+fn a_tag_the_view_does_not_have_is_reported_once() {
+    let src = "component Card() {\n    view { <div class=\"a\" /> }\n    style { h3 { a: b } h3 { c: d } .a h3 { e: f } }\n}\n";
+    assert_eq!(misses(src), ["`h3` matches no element of `Card`"]);
+}
+
+#[test]
+fn a_class_computed_at_run_time_is_not_second_guessed() {
+    let src = "component Card(c: String) {\n    view { <div class={c} /> <p class=\"x {c}\" /> }\n    style { .anything { a: b } p { c: d } .x { e: f } }\n}\n";
+    assert!(misses(src).is_empty(), "{:?}", misses(src));
+}
+
+#[test]
+fn the_report_points_at_the_selector() {
+    let src =
+        "component Card() {\n    view { <b /> }\n    style {\n        .tag { x: y }\n    }\n}\n";
+    let d = yawn_rsx::style_warnings(src, "t.rsx").remove(0);
+    assert_eq!(&src[d.span.clone()], ".tag");
+}

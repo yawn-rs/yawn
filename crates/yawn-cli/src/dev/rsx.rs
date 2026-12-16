@@ -51,6 +51,14 @@ pub fn locate(d: &FileDiagnostic) -> Located {
     }
 }
 
+/// The selectors of `style { }` blocks that match no element of their component, as warnings
+pub fn style_warnings(root: &Path) -> Vec<Located> {
+    project::style_warnings(root)
+        .iter()
+        .map(|d| Located { rendered: d.render_warning(), ..locate(d) })
+        .collect()
+}
+
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {

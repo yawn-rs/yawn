@@ -89,6 +89,21 @@ pub fn rsx(json: bool) -> Result<std::process::ExitCode, CliError> {
     let project = Project::detect(&cwd)?;
     match rsx::compile(&project.root) {
         Ok(report) => {
+            for l in rsx::style_warnings(&project.root) {
+                if json {
+                    let esc =
+                        |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+                    println!(
+                        "{{\"ok\":true,\"warning\":true,\"file\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\"}}",
+                        esc(&l.file),
+                        l.line,
+                        l.col,
+                        esc(&l.message)
+                    );
+                } else {
+                    eprintln!("{}", l.rendered);
+                }
+            }
             if json {
                 println!(
                     "{{\"ok\":true,\"files\":{},\"written\":{}}}",

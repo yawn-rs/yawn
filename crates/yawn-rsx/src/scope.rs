@@ -3,6 +3,9 @@
 //! `:global(...)` leaves a selector alone. The names of its `@keyframes` get a suffix of their own,
 //! and `animation` and `animation-name` follow them.
 
+use crate::ast::{Attr, AttrValue, Node, Part};
+use std::collections::BTreeSet;
+
 const GROUPS: &[&str] = &["media", "supports", "layer", "container", "scope", "document"];
 
 /// The attribute that marks the elements of a component: `data-y-` and 8 hex digits made from the
@@ -18,12 +21,179 @@ pub fn attribute(path: &str, component: &str) -> String {
 
 /// `css` with the selectors of its rules limited to the elements marked with `attr`
 pub fn scope(css: &str, attr: &str) -> String {
+    scope_checked(css, attr, None).0
+}
+
+/// [`scope`], and the compounds of `css` that match none of the `used` elements, each once
+pub fn scope_checked(css: &str, attr: &str, used: Option<&Used>) -> (String, Vec<String>) {
     let mut out = String::with_capacity(css.len() + css.len() / 4);
     let mut names = Vec::new();
     keyframe_names(css, &mut names);
     let kf = Keyframes { names, suffix: attr.trim_start_matches("data-y-") };
-    rules(css, attr, &kf, false, &mut out);
+    let mut cx = Cx { attr, kf, used, misses: Vec::new() };
+    rules(css, &mut cx, false, &mut out);
+    (out, cx.misses)
+}
+
+struct Cx<'a> {
+    attr: &'a str,
+    kf: Keyframes<'a>,
+    used: Option<&'a Used>,
+    misses: Vec<String>,
+}
+
+/// The tags, classes and ids of the elements a component's `view` builds itself
+#[derive(Debug, Default)]
+pub struct Used {
+    tags: BTreeSet<String>,
+    classes: BTreeSet<String>,
+    ids: BTreeSet<String>,
+    any_class: bool,
+    any_id: bool,
+}
+
+pub fn used(nodes: &[Node], source: &str) -> Used {
+    let mut u = Used::default();
+    collect(nodes, source, &mut u);
+    u
+}
+
+fn collect(nodes: &[Node], source: &str, u: &mut Used) {
+    for node in nodes {
+        match node {
+            Node::Element(e) => {
+                if !e.is_component {
+                    u.tags.insert(e.name.to_ascii_lowercase());
+                    for a in &e.attrs {
+                        attribute_use(a, source, u);
+                    }
+                }
+                collect(&e.children, source, u);
+            }
+            Node::If(i) => {
+                collect(&i.then, source, u);
+                if let Some(o) = &i.otherwise {
+                    collect(o, source, u);
+                }
+            }
+            Node::For(f) => collect(&f.body, source, u),
+            Node::Match(m) => {
+                for arm in &m.arms {
+                    collect(&arm.body, source, u);
+                }
+            }
+            Node::Text(_) | Node::Expr(_) | Node::Slot(..) => {}
+        }
+    }
+}
+
+fn attribute_use(a: &Attr, source: &str, u: &mut Used) {
+    let (set, any) = match a.name.as_str() {
+        "class" => (&mut u.classes, &mut u.any_class),
+        "id" => (&mut u.ids, &mut u.any_id),
+        ".." => {
+            u.any_class = true;
+            u.any_id = true;
+            return;
+        }
+        name => {
+            if let Some(class) = name.strip_prefix("class:") {
+                u.classes.insert(class.to_string());
+            }
+            return;
+        }
+    };
+    match &a.value {
+        AttrValue::Flag => {}
+        AttrValue::Expr(_) => *any = true,
+        AttrValue::Text(t) => {
+            for part in &t.parts {
+                match part {
+                    Part::Lit(span) => {
+                        set.extend(source[span.clone()].split_whitespace().map(str::to_string));
+                    }
+                    Part::Interp { .. } => *any = true,
+                }
+            }
+        }
+    }
+}
+
+/// Where in `css` the selector piece `piece` is written as a selector of the component itself: not
+/// inside `:global(...)` and not part of a longer name
+pub fn locate(css: &str, piece: &str) -> usize {
+    let mut from = 0;
+    let mut first = None;
+    while let Some(i) = css[from..].find(piece) {
+        let at = from + i;
+        first.get_or_insert(at);
+        let before = css.as_bytes()[..at].last().copied();
+        let after = css.as_bytes()[at + piece.len()..].first().copied();
+        let named = before.is_some_and(|c| is_ident(c) || matches!(c, b'.' | b'#' | b'\\'))
+            || after.is_some_and(is_ident);
+        if !named && !css[..at].ends_with(":global(") {
+            return at;
+        }
+        from = at + piece.len();
+    }
+    first.unwrap_or(0)
+}
+
+fn read_ident(b: &str, i: &mut usize) -> String {
+    let bytes = b.as_bytes();
+    let mut out = String::new();
+    while *i < bytes.len() {
+        if bytes[*i] == b'\\' {
+            *i += 1;
+            if let Some(c) = b[*i..].chars().next() {
+                out.push(c);
+                *i += c.len_utf8();
+            }
+        } else if is_ident(bytes[*i]) {
+            let c = b[*i..].chars().next().unwrap_or(' ');
+            out.push(c);
+            *i += c.len_utf8();
+        } else {
+            break;
+        }
+    }
     out
+}
+
+/// Whether a piece of a compound selector names a tag, class or id that none of the elements has
+fn matches_nothing(local: &str, used: &Used) -> bool {
+    let b = local.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b':' => break,
+            b'.' | b'#' => {
+                let class = b[i] == b'.';
+                i += 1;
+                let name = read_ident(local, &mut i);
+                let (known, any) =
+                    if class { (&used.classes, used.any_class) } else { (&used.ids, used.any_id) };
+                if !any && !name.is_empty() && !known.contains(&name) {
+                    return true;
+                }
+            }
+            b'[' => {
+                while i < b.len() && b[i] != b']' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'*' => i += 1,
+            c if i == 0 && (is_ident(c) || c == b'\\') => {
+                let name = read_ident(local, &mut i).to_ascii_lowercase();
+                if !used.tags.contains(&name) {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 struct Keyframes<'a> {
@@ -233,13 +403,13 @@ fn split_lead(head: &str) -> (&str, &str) {
     }
 }
 
-fn rules(css: &str, attr: &str, kf: &Keyframes, in_rule: bool, out: &mut String) {
+fn rules(css: &str, cx: &mut Cx, in_rule: bool, out: &mut String) {
     let mut i = 0;
     while i < css.len() {
         let end = prelude(css, i);
         if end >= css.len() {
             if in_rule {
-                out.push_str(&declaration(&css[i..], kf));
+                out.push_str(&declaration(&css[i..], &cx.kf));
             } else {
                 out.push_str(&css[i..]);
             }
@@ -256,22 +426,22 @@ fn rules(css: &str, attr: &str, kf: &Keyframes, in_rule: bool, out: &mut String)
                         Some((a, b)) => {
                             out.push_str(lead);
                             out.push_str(&rest[..a]);
-                            out.push_str(&kf.rename(&rest[a..b]).unwrap_or_default());
+                            out.push_str(&cx.kf.rename(&rest[a..b]).unwrap_or_default());
                             out.push_str(&rest[b..]);
                         }
                         None => out.push_str(head),
                     }
                     out.push('{');
                     if GROUPS.contains(&at_name(rest).as_str()) {
-                        rules(body, attr, kf, in_rule, out);
+                        rules(body, cx, in_rule, out);
                     } else {
                         out.push_str(body);
                     }
                 } else {
                     out.push_str(lead);
-                    out.push_str(&selectors(rest, attr, !in_rule));
+                    out.push_str(&selectors(rest, cx, !in_rule));
                     out.push('{');
-                    rules(body, attr, kf, true, out);
+                    rules(body, cx, true, out);
                 }
                 if close < css.len() {
                     out.push('}');
@@ -280,7 +450,7 @@ fn rules(css: &str, attr: &str, kf: &Keyframes, in_rule: bool, out: &mut String)
             }
             _ => {
                 if in_rule {
-                    out.push_str(&declaration(&css[i..=end], kf));
+                    out.push_str(&declaration(&css[i..=end], &cx.kf));
                 } else {
                     out.push_str(&css[i..=end]);
                 }
@@ -317,14 +487,14 @@ fn split_top(s: &str, sep: u8) -> Vec<&str> {
     parts
 }
 
-fn selectors(head: &str, attr: &str, add_scope: bool) -> String {
+fn selectors(head: &str, cx: &mut Cx, add_scope: bool) -> String {
     let parts = split_top(head, b',');
     let mut out = String::with_capacity(head.len() + 32);
     for (k, part) in parts.iter().enumerate() {
         if k > 0 {
             out.push(',');
         }
-        out.push_str(&complex(part, attr, add_scope));
+        out.push_str(&complex(part, cx, add_scope));
     }
     out
 }
@@ -333,7 +503,7 @@ fn is_combinator(c: u8) -> bool {
     c.is_ascii_whitespace() || matches!(c, b'>' | b'+' | b'~')
 }
 
-fn complex(sel: &str, attr: &str, add_scope: bool) -> String {
+fn complex(sel: &str, cx: &mut Cx, add_scope: bool) -> String {
     let b = sel.as_bytes();
     let mut out = String::with_capacity(sel.len() + 32);
     let mut i = 0;
@@ -365,7 +535,7 @@ fn complex(sel: &str, attr: &str, add_scope: bool) -> String {
             }
             i += 1;
         }
-        out.push_str(&compound(&sel[s..i.min(sel.len())], attr, add_scope));
+        out.push_str(&compound(&sel[s..i.min(sel.len())], cx, add_scope));
     }
     out
 }
@@ -425,7 +595,7 @@ fn with_attr(local: &str, attr: &str) -> String {
     format!("{}[{attr}]{}", &local[..at], &local[at..])
 }
 
-fn compound(c: &str, attr: &str, add_scope: bool) -> String {
+fn compound(c: &str, cx: &mut Cx, add_scope: bool) -> String {
     let b = c.as_bytes();
     let mut pieces: Vec<(String, bool)> = Vec::new();
     let mut cur = String::new();
@@ -458,7 +628,19 @@ fn compound(c: &str, attr: &str, add_scope: bool) -> String {
     if let (true, Some(k)) = (add_scope, first_local)
         && !pieces[k].0.starts_with('&')
     {
-        pieces[k].0 = with_attr(&pieces[k].0, attr);
+        if let Some(used) = cx.used {
+            for (text, global) in &pieces {
+                let text = text.trim();
+                if !global
+                    && !text.starts_with('&')
+                    && matches_nothing(text, used)
+                    && !cx.misses.iter().any(|m| m == text)
+                {
+                    cx.misses.push(text.to_string());
+                }
+            }
+        }
+        pieces[k].0 = with_attr(&pieces[k].0, cx.attr);
     }
     pieces.into_iter().map(|(text, _)| text).collect()
 }

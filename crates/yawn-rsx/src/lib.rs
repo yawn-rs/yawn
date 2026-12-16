@@ -50,6 +50,35 @@ pub struct Compiled {
     pub server_fns: bool,
 }
 
+/// The selectors of the `style { }` blocks of a file that match no element of their component.
+/// A file that does not parse has none, its error comes from [`compile`].
+pub fn style_warnings(source: &str, path: &str) -> Vec<Diagnostic> {
+    let Ok(file) = parser::parse(source) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in &file.items {
+        if let ast::Item::Component(c) = item
+            && let Some(span) = &c.style
+        {
+            let css = &source[span.clone()];
+            let lead = css.len() - css.trim_start().len();
+            let used = scope::used(&c.view, source);
+            let attr = scope::attribute(path, &c.name);
+            for miss in scope::scope_checked(css.trim(), &attr, Some(&used)).1 {
+                let at = span.start + lead + scope::locate(&css[lead..], &miss);
+                out.push(
+                    Diagnostic::new(
+                        format!("`{miss}` matches no element of `{}`", c.name),
+                        at..at + miss.len(),
+                    )
+                    .label("no such element in this component")
+                    .help("a selector reaches the elements of its own component; `:global(...)` reaches the rest"),
+                );
+            }
+        }
+    }
+    out
+}
+
 /// Compiles the text of one `.rsx` file
 pub fn compile(source: &str, path: &str) -> Result<Compiled, Diagnostic> {
     compile_with(source, path, &codegen::Registry::new())
