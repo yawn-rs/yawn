@@ -2,7 +2,7 @@ use crate::cli::BuildArgs;
 use crate::dev::project::Project;
 use crate::dev::{rsx, tailwind::Tailwind, wasm_bindgen};
 use crate::error::CliError;
-use crate::{finalize, optimize, prerender, split};
+use crate::{finalize, optimize, prerender, split, unused};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
@@ -364,12 +364,50 @@ pub fn run(args: &BuildArgs) -> Result<ExitCode, CliError> {
     client?;
     let exe = server_build?;
 
+    let compiled = project.dist.join("sass");
+    let _ = std::fs::remove_dir_all(&compiled);
+    if !crate::sass::entries(&project.assets).is_empty() {
+        step("compiling sass");
+        let outcome = crate::sass::compile(&project.assets, &compiled, true);
+        if let Some(f) = outcome.failures.first() {
+            return Err(CliError::new(format!("{}: {}", f.file, f.message)));
+        }
+    }
+
     step("hashing files");
     std::fs::create_dir_all(&out)?;
     let public = out.join("public");
-    let manifest =
-        finalize::run(&finalize::Inputs { assets: &project.assets, pkg: &pkg, out: &public })
-            .map_err(|e| CliError::new(format!("cannot write {}: {e}", public.display())))?;
+    let all = finalize::entries(&project.assets, &compiled)
+        .map_err(|e| CliError::new(format!("cannot read the assets: {e}")))?;
+    let unused = unused::find(&root, &all);
+    let prune = project.config.build.prune_assets;
+    let skipped: std::collections::BTreeSet<String> =
+        if prune { unused.iter().cloned().collect() } else { Default::default() };
+    let manifest = finalize::run(&finalize::Inputs {
+        assets: &project.assets,
+        compiled: &compiled,
+        public: &root.join(project.config.public_dir()),
+        unused: &skipped,
+        pkg: &pkg,
+        out: &public,
+    })
+    .map_err(|e| CliError::new(format!("cannot write {}: {e}", public.display())))?;
+    if !unused.is_empty() {
+        let shown = unused.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
+        let rest = unused.len().saturating_sub(6);
+        let more = if rest > 0 { format!(" and {rest} more") } else { String::new() };
+        if prune {
+            eprintln!(
+                "yawn: left out {} asset(s) that nothing refers to: {shown}{more}",
+                unused.len()
+            );
+        } else {
+            eprintln!(
+                "yawn: {} asset(s) are shipped though nothing in src/ refers to them ({shown}{more}); `[build] prune_assets = true` leaves them out",
+                unused.len()
+            );
+        }
+    }
     if args.static_site {
         step("rendering pages");
         let host = project.config.server.host;

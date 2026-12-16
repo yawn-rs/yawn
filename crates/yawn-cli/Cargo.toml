@@ -27,6 +27,7 @@ ratatui = { version = "0.30.0", features = ["scrolling-regions"] }
 yawn-web = { workspace = true, features = ["config"] }
 yawn-rsx.workspace = true
 yawn-taint.workspace = true
+grass = { version = "0.13.4", default-features = false }
 huss-core.workspace = true
 notify = "9"
 serde_json = "1"

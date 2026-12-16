@@ -71,7 +71,9 @@ pub struct ServeConfig {
     /// The dev session's own files (`YAWN_DEV_DIR`); `/__yawn/literals.json` is served from here
     pub dev_dir: PathBuf,
     pub assets: PathBuf,
-    /// Output of `yawn build` (hashed files and `manifest.json`), when there is one; used outside
+    /// The project's `public/`: its files are served at `/` as they are
+    pub public_dir: PathBuf,
+    /// Output of `yawn build` (hashed files and `yawn-manifest.json`), when there is one; used outside
     /// development in place of `dist` and `assets`
     pub public: Option<PathBuf>,
     /// Development mode: reload channel, no-store caching, request logging, stdin control
@@ -125,6 +127,7 @@ impl ServeConfig {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| root.join(config::DEV_DIR)),
             assets: root.join(project.assets_dir()),
+            public_dir: root.join(project.public_dir()),
             public,
             dev,
             rev: var("YAWN_REV").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -267,10 +270,24 @@ impl App {
             renderer: self.renderer.clone(),
         };
 
-        let mut internal = Router::<Shared>::new()
-            .nest_service("/pkg", ServeDir::new(&pkg_dir).precompressed_br())
-            .nest_service("/assets", ServeDir::new(assets_dir).precompressed_br())
-            .fallback(shell);
+        let assets_service = ServeDir::new(assets_dir).precompressed_br();
+        let internal = Router::<Shared>::new()
+            .nest_service("/pkg", ServeDir::new(&pkg_dir).precompressed_br());
+        let internal = if hub.is_some() {
+            let compiled = ServeDir::new(config.dist.join("assets")).precompressed_br();
+            internal.nest_service("/assets", assets_service.fallback(compiled))
+        } else {
+            internal.nest_service("/assets", assets_service)
+        };
+        let public_root = match (&manifest, &config.public) {
+            (Some(_), Some(public)) => public.clone(),
+            _ => config.public_dir.clone(),
+        };
+        let pages = Router::<Shared>::new().fallback(shell).with_state(shared.clone());
+        let files = ServeDir::new(public_root).append_index_html_on_directories(false);
+        let mut internal = internal
+            .fallback_service(files.fallback(pages))
+            .layer(middleware::from_fn(hide_sources));
         if hub.is_some() {
             let literals = config.dev_dir.join("literals.json");
             internal = internal.route(
@@ -805,6 +822,14 @@ async fn production_cache(req: Request, next: Next) -> Response {
     res
 }
 
+async fn hide_sources(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/assets/") && (path.ends_with(".scss") || path.ends_with(".sass")) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(req).await
+}
+
 async fn development_cache(req: Request, next: Next) -> Response {
     if req.uri().path().starts_with("/api/") {
         crate::dev::refresh_native();
@@ -919,6 +944,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("dist/pkg")).unwrap();
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         std::fs::write(dir.join("assets/style.css"), "body{color:red}").unwrap();
+        std::fs::write(dir.join("assets/theme.scss"), "$c: red;").unwrap();
+        std::fs::create_dir_all(dir.join("public/sub")).unwrap();
+        std::fs::write(dir.join("public/robots.txt"), "User-agent: *").unwrap();
+        std::fs::write(dir.join("public/sub/index.html"), "<p>x</p>").unwrap();
         std::fs::write(dir.join("assets/big.css"), "a{color:red}\n".repeat(400)).unwrap();
         std::fs::write(dir.join("dist/pkg/app_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
         let config = ServeConfig {
@@ -928,6 +957,7 @@ mod tests {
             dist: dir.join("dist"),
             dev_dir: dir.join("dev"),
             assets: dir.join("assets"),
+            public_dir: dir.join("public"),
             public: None,
             dev: false,
             rev: 0,
@@ -955,6 +985,15 @@ mod tests {
             (200, true),
             "unknown paths fall back to the shell"
         );
+        let (st, head, body) = http_get(addr, "/robots.txt");
+        assert_eq!((st, body.as_str()), (200, "User-agent: *"), "a file of public/ is served at /");
+        assert!(head.to_lowercase().contains("text/plain"), "{head}");
+        let (st, _, body) = http_get(addr, "/sub/");
+        assert!(st == 200 && body.contains("id=\"app\""), "a folder is no index page: {body}");
+        let (_, _, body) = http_get(addr, "/api/ping");
+        assert_eq!(body, "pong", "routes of the app come before the files");
+        let (st, _, _) = http_get(addr, "/assets/theme.scss");
+        assert_eq!(st, 404, "the source of a stylesheet is not served");
         let (st, head, body) = http_get(addr, "/assets/style.css");
         assert_eq!((st, body.as_str()), (200, "body{color:red}"));
         assert!(head.to_lowercase().contains("text/css"));
@@ -1000,6 +1039,7 @@ mod tests {
             dist: dir.join("dist"),
             dev_dir: dir.join("dev"),
             assets: dir.join("assets"),
+            public_dir: dir.join("public"),
             public: None,
             dev: false,
             rev: 0,
@@ -1099,6 +1139,7 @@ mod tests {
             dist: dir.join("dist"),
             dev_dir: dir.join("dev"),
             assets: dir.join("assets"),
+            public_dir: dir.join("public"),
             public: Some(public),
             dev: false,
             rev: 0,
