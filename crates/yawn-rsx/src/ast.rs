@@ -127,7 +127,7 @@ pub struct Component {
     /// Rust statements that run once when the component is created
     pub setup: Span,
     pub view: Vec<Node>,
-    /// Inner range of the `style { ... }` block (plain CSS, global), if any
+    /// Inner range of the `style { ... }` block (CSS limited to the elements of the component), if any
     pub style: Option<Span>,
 }
 

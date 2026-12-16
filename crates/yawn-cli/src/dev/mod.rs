@@ -1829,6 +1829,12 @@ impl Dev {
                             report.written
                         ),
                     );
+                    for l in rsx::style_warnings(&self.project.root) {
+                        let ev = LogEvent::new(self.sink.elapsed(), Level::Warn, "rsx", &l.message)
+                            .at_location(Location::new(&l.file, l.line, l.col));
+                        self.sink.send(Event::Log(ev));
+                        counts.1 += 1;
+                    }
                 }
                 true
             }

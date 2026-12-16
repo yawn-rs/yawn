@@ -49,8 +49,13 @@ impl Diagnostic {
     ///    |     ^^^^^^^ expected `</div>`
     /// ```
     pub fn render(&self, path: &str, source: &str) -> String {
+        self.render_as("error", path, source)
+    }
+
+    /// [`render`](Diagnostic::render) with another word than `error` in front
+    pub fn render_as(&self, kind: &str, path: &str, source: &str) -> String {
         let index = LineIndex::new(source);
-        let mut out = format!("error: {}\n", self.message);
+        let mut out = format!("{kind}: {}\n", self.message);
         let (line, col) = index.position(source, self.span.start);
         let mut spans: Vec<(&Range<usize>, Option<&str>, bool)> =
             vec![(&self.span, self.label.as_deref(), true)];

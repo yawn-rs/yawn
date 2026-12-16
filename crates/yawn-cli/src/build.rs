@@ -300,7 +300,12 @@ pub fn run(args: &BuildArgs) -> Result<ExitCode, CliError> {
 
     step("compiling .rsx");
     match rsx::compile_whole(&root) {
-        Ok(r) => eprintln!("      {} file(s)", r.sources.len()),
+        Ok(r) => {
+            eprintln!("      {} file(s)", r.sources.len());
+            for l in rsx::style_warnings(&root) {
+                eprintln!("{}", l.rendered);
+            }
+        }
         Err(diags) => {
             for d in &diags {
                 eprintln!("{}", rsx::locate(d).rendered);

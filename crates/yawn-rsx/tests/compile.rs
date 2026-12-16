@@ -437,10 +437,45 @@ fn source_map_roundtrips_as_text() {
 fn style_block_is_collected_and_not_part_of_setup() {
     let src = "component A() {\n    let n = 1;\n    view { <b class=\"x\" /> }\n    style {\n        .x { color: red; }\n    }\n}\ncomponent B() {\n    style { p { margin: 0 } }\n    view { <p /> }\n}\n";
     let c = compile(src, "t.rsx").unwrap();
-    assert!(c.css.contains("/* t.rsx: A */\n.x { color: red; }"), "{}", c.css);
-    assert!(c.css.contains("/* t.rsx: B */\np { margin: 0 }"));
+    let (a, b) =
+        (yawn_rsx::scope::attribute("t.rsx", "A"), yawn_rsx::scope::attribute("t.rsx", "B"));
+    assert!(c.css.contains(&format!("/* t.rsx: A */\n.x[{a}] {{ color: red; }}")), "{}", c.css);
+    assert!(c.css.contains(&format!("/* t.rsx: B */\np[{b}] {{ margin: 0 }}")), "{}", c.css);
     assert!(!c.rust.contains("color: red"));
     assert!(c.rust.contains("let n = 1;"));
+}
+
+#[test]
+fn the_elements_of_a_component_with_style_carry_its_attribute() {
+    let attr = yawn_rsx::scope::attribute("t.rsx", "Card");
+    let src = "component Card(title: String, open: Sig<bool>) {\n    view {\n        <section class=\"card\">\n            <h2>{title}</h2>\n            <p>\"static\"</p>\n            <Badge />\n            <button on:click={move || open.set(true)}>\"x\"</button>\n        </section>\n    }\n    style { .card { padding: 1rem; } }\n}\n";
+    let out = ok(src);
+    assert!(out.contains(&format!("__rt::attr(__e2, \"{attr}\", \"\");")), "{out}");
+    for tag in ["h2", "p", "button"] {
+        assert!(out.contains(&format!("<{tag} {attr}=\\\"\\\">")), "{tag}: {out}");
+    }
+    assert_eq!(out.matches(&attr).count(), 4, "{out}");
+}
+
+#[test]
+fn an_element_with_dynamic_attributes_carries_it_too() {
+    let attr = yawn_rsx::scope::attribute("t.rsx", "A");
+    let src = "component A(on: bool) {\n    view { <div class={if on { \"a\" } else { \"b\" }} data-x={on}>\"t\"</div> }\n    style { div { x: y } }\n}\n";
+    let out = ok(src);
+    assert!(out.contains(&format!("<div {attr}=\\\"\\\">")), "{out}");
+}
+
+#[test]
+fn a_component_without_style_and_a_server_view_are_not_marked() {
+    let out = ok("component A() {\n    view { <p>\"x\"</p> }\n}\n");
+    assert!(!out.contains("data-y-"), "{out}");
+    let out = ok(
+        "component A() {\n    view { <p>\"x\"</p> }\n    style { p { x: y } }\n}\ncomponent B() {\n    view { <p>\"x\"</p> }\n}\n",
+    );
+    let attr_a = yawn_rsx::scope::attribute("t.rsx", "A");
+    assert_eq!(out.matches(&attr_a).count(), 1, "{out}");
+    let b = out.split("pub struct B").nth(1).unwrap();
+    assert!(!b.contains("data-y-"), "{out}");
 }
 
 #[test]
@@ -728,4 +763,40 @@ fn a_view_return_type_is_the_html_that_travels() {
     );
     let (d, _) = err("#[get]\nfn card() -> View { 1 }\n");
     assert!(d.message.contains("does not end in `view"), "{}", d.message);
+}
+
+fn misses(src: &str) -> Vec<String> {
+    yawn_rsx::style_warnings(src, "t.rsx").into_iter().map(|d| d.message).collect()
+}
+
+#[test]
+fn a_selector_for_an_element_of_a_child_component_is_reported() {
+    let src = "component Card() {\n    view { <section class=\"card\"><Badge /></section> }\n    style { .card { x: y } .tag { color: red } }\n}\n";
+    assert_eq!(misses(src), ["`.tag` matches no element of `Card`"]);
+}
+
+#[test]
+fn selectors_that_find_an_element_are_not_reported() {
+    let src = "component Card(on: bool) {\n    view {\n        <section id=\"s\" class=\"card big\" class:open={on}>\n            <h2>\"t\"</h2>\n            <Wrap><p class=\"in\" /></Wrap>\n        </section>\n    }\n    style {\n        section.card.big#s > h2 { a: b }\n        .open:hover, .in::after, p[x] { a: b }\n        .card :global(.tag) { a: b }\n        @media print { .card h2 { a: b } }\n    }\n}\n";
+    assert!(misses(src).is_empty(), "{:?}", misses(src));
+}
+
+#[test]
+fn a_tag_the_view_does_not_have_is_reported_once() {
+    let src = "component Card() {\n    view { <div class=\"a\" /> }\n    style { h3 { a: b } h3 { c: d } .a h3 { e: f } }\n}\n";
+    assert_eq!(misses(src), ["`h3` matches no element of `Card`"]);
+}
+
+#[test]
+fn a_class_computed_at_run_time_is_not_second_guessed() {
+    let src = "component Card(c: String) {\n    view { <div class={c} /> <p class=\"x {c}\" /> }\n    style { .anything { a: b } p { c: d } .x { e: f } }\n}\n";
+    assert!(misses(src).is_empty(), "{:?}", misses(src));
+}
+
+#[test]
+fn the_report_points_at_the_selector() {
+    let src =
+        "component Card() {\n    view { <b /> }\n    style {\n        .tag { x: y }\n    }\n}\n";
+    let d = yawn_rsx::style_warnings(src, "t.rsx").remove(0);
+    assert_eq!(&src[d.span.clone()], ".tag");
 }

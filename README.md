@@ -35,8 +35,7 @@ component Counter() {
 Components are written in `.rsx`: ordinary Rust next to declarative markup. The build step turns
 them into plain Rust files you can read.
 
-> **Early stage.** The core works, but APIs will change and a few pieces are still missing (see
-> [Status](#status)).
+> **Early stage.** The core works, but APIs will change and a few pieces are still missing.
 
 ## Quick start
 
@@ -95,18 +94,6 @@ Measured on one machine (i5-12400F), reactivity only, on a 15-scenario suite: by
 time ratios about 13x faster than `dioxus-signals 0.7.10` and about 6x faster than
 `sycamore-reactive 0.9.4`. Memo and effect nodes use 3-5x less memory than in Dioxus (a bare signal
 takes about 17% more). Method, caveats and every number are in [`bench/results.md`](bench/results.md).
-
-## Status
-
-| works | not yet |
-|---|---|
-| `.rsx` components (generic ones too, and passing `on:` and other attributes through with `{..attrs}`), signals, memos, effects, keyed lists, slots, prop defaults | `match`, `while` and `loop` in a view |
-| SSR with hydration, head tags, data loading | CSS scoped to a component (`style { }` is global) |
-| folder routing with layouts and params | a stable API |
-| API routes in `src/api/`, server functions | |
-| `yawn dev` with state kept across rebuilds, `yawn build`, Tailwind, hashed assets, Sass | |
-| `asset("logo.png")` checked against the files of `assets/`, completed in the editor | |
-| language server, tree-sitter grammar, Zed extension | |
 
 ## Development
 
