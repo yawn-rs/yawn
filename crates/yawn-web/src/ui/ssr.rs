@@ -27,7 +27,16 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
 }
 
+#[derive(Default)]
+struct Reply {
+    status: Option<u16>,
+    location: Option<String>,
+    headers: Vec<(String, String)>,
+    base: String,
+}
+
 thread_local! {
+    static REPLY: RefCell<Reply> = RefCell::new(Reply::default());
     static CURRENT: RefCell<Option<Request>> = const { RefCell::new(None) };
     static PREFETCH: RefCell<Option<Prefetch>> = const { RefCell::new(None) };
 }
@@ -117,6 +126,67 @@ pub fn request() -> Option<Request> {
     CURRENT.with(|c| c.borrow().clone())
 }
 
+/// Sets the status of the response the server sends for the page being rendered (200 until it is
+/// called). Does nothing in the browser.
+pub fn status(code: u16) {
+    #[cfg(not(target_arch = "wasm32"))]
+    REPLY.with(|r| r.borrow_mut().status = Some(code));
+    #[cfg(target_arch = "wasm32")]
+    let _ = code;
+}
+
+/// Answers the request with a redirect (302) to `to` instead of the page. In the browser it loads
+/// `to` as a new page, which the server answers the same way.
+pub fn redirect(to: impl Into<crate::url::Url>) {
+    redirect_with(302, to.into());
+}
+
+/// Like [`redirect`] with status 308, for an address that has moved for good
+pub fn redirect_permanent(to: impl Into<crate::url::Url>) {
+    redirect_with(308, to.into());
+}
+
+fn redirect_with(code: u16, to: crate::url::Url) {
+    #[cfg(not(target_arch = "wasm32"))]
+    REPLY.with(|r| {
+        let mut r = r.borrow_mut();
+        r.status = Some(code);
+        r.location = Some(with_base(&r.base, to.as_str()));
+    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = code;
+        crate::dom::assign_url(to.as_str());
+    }
+}
+
+/// Adds a header to the response the server sends for the page being rendered. Does nothing in the
+/// browser.
+pub fn header(name: &str, value: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    REPLY.with(|r| r.borrow_mut().headers.push((name.to_string(), value.to_string())));
+    #[cfg(target_arch = "wasm32")]
+    let _ = (name, value);
+}
+
+/// The path prefix the pages are served under, which a redirect to a path of the application gets
+#[doc(hidden)]
+pub fn set_base(base: &str) {
+    REPLY.with(|r| r.borrow_mut().base = base.to_string());
+}
+
+fn with_base(base: &str, url: &str) -> String {
+    if base.is_empty() || !url.starts_with('/') || url.starts_with("//") {
+        return url.to_string();
+    }
+    let end = url.find(['?', '#']).unwrap_or(url.len());
+    let (path, rest) = url.split_at(end);
+    if path == base || path.strip_prefix(base).is_some_and(|r| r.starts_with('/')) {
+        return url.to_string();
+    }
+    if path == "/" { format!("{base}{rest}") } else { format!("{base}{path}{rest}") }
+}
+
 /// A rendered page: the body markup and what the components put in the head
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Page {
@@ -126,6 +196,12 @@ pub struct Page {
     pub title: Option<String>,
     /// `<meta>` and `<link>` tags, one per line
     pub head: String,
+    /// What `status` or `redirect` set; the page is answered with 200 when there is none
+    pub status: Option<u16>,
+    /// Where a `redirect` sends the browser
+    pub location: Option<String>,
+    /// What `header` added
+    pub headers: Vec<(String, String)>,
 }
 
 struct Scope(Option<Request>, bool);
@@ -140,9 +216,18 @@ impl Drop for Scope {
 }
 
 fn build<C: Component>(root: C) -> Page {
+    REPLY.with(|r| *r.borrow_mut() = Reply::default());
     let app = mock::mount(root);
     let title = Some(app.title()).filter(|t| !t.is_empty());
-    let page = Page { html: app.html(), title, head: app.head_html() };
+    let reply = REPLY.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let page = Page {
+        html: app.html(),
+        title,
+        head: app.head_html(),
+        status: reply.status,
+        location: reply.location,
+        headers: reply.headers,
+    };
     drop(app);
     super::rt::release_document();
     page
@@ -233,6 +318,47 @@ mod tests {
             page.head
         );
         assert_eq!(request(), None, "the request is only visible during the render");
+    }
+
+    struct Replies;
+    impl Component for Replies {
+        fn render(self) -> View {
+            match request().map(|r| r.url).unwrap_or_default().as_str() {
+                "/gone" => status(410),
+                "/go" => redirect("/target?a=1"),
+                "/go-base" => {
+                    set_base("/pl");
+                    redirect("/target");
+                }
+                "/headers" => header("x-a", "1"),
+                _ => {}
+            }
+            rt::text("x").into()
+        }
+    }
+
+    #[test]
+    fn the_page_carries_the_status_the_redirect_and_the_headers_of_its_own_render() {
+        let page = |url: &str| render(Request { url: url.into(), ..Default::default() }, Replies);
+        assert_eq!(page("/").status, None);
+        assert_eq!(page("/gone").status, Some(410));
+        let go = page("/go");
+        assert_eq!((go.status, go.location.as_deref()), (Some(302), Some("/target?a=1")));
+        let based = page("/go-base");
+        assert_eq!(based.location.as_deref(), Some("/pl/target"));
+        assert_eq!(page("/headers").headers, [("x-a".to_string(), "1".to_string())]);
+        let plain = page("/");
+        assert_eq!((plain.status, plain.location, plain.headers.len()), (None, None, 0));
+    }
+
+    #[test]
+    fn a_redirect_gets_the_base_once_and_leaves_other_addresses_alone() {
+        assert_eq!(with_base("/pl", "/a?x=1#t"), "/pl/a?x=1#t");
+        assert_eq!(with_base("/pl", "/pl/a"), "/pl/a");
+        assert_eq!(with_base("/pl", "/"), "/pl");
+        assert_eq!(with_base("/pl", "https://example.com/a"), "https://example.com/a");
+        assert_eq!(with_base("/pl", "//cdn.example/a"), "//cdn.example/a");
+        assert_eq!(with_base("", "/a"), "/a");
     }
 
     struct Raw;

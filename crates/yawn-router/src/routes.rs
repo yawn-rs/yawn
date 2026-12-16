@@ -114,6 +114,7 @@ enum Entry {
         entry: RouteEntry,
         key: &'static str,
         preload: Option<PreloadFn>,
+        missing: bool,
     },
     Layout {
         pattern: Pattern,
@@ -171,6 +172,7 @@ impl Routes {
             entry,
             key,
             preload: None,
+            missing: false,
         });
         self
     }
@@ -228,9 +230,19 @@ impl Routes {
         self
     }
 
-    /// The page for paths nothing else matches (inside the layout it's declared in)
+    /// The page for paths nothing else matches (inside the layout it's declared in). The server
+    /// answers with status 404 for it, unless the page sets another with `yawn::ui::ssr::status`.
     pub fn not_found<C: Component + Default + 'static>(self) -> Routes {
-        self.at::<C>("/*")
+        self.not_found_at::<C>("/*")
+    }
+
+    /// Like [`not_found`](Routes::not_found) for the paths below `pattern` (`/docs/*`)
+    pub fn not_found_at<C: Component + Default + 'static>(mut self, pattern: &str) -> Routes {
+        self = self.at::<C>(pattern);
+        if let Some(Entry::Page { missing, .. }) = self.entries.last_mut() {
+            *missing = true;
+        }
+        self
     }
 
     pub(crate) fn compile(self) -> Arena {
@@ -247,6 +259,9 @@ pub(crate) struct Node {
     pub key: &'static str,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub preload: Option<PreloadFn>,
+    /// The page declared with `not_found`
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub missing: bool,
     children: Option<Vec<usize>>,
 }
 
@@ -268,12 +283,12 @@ impl Arena {
         let mut ids = Vec::new();
         for e in routes.entries {
             let node = match e {
-                Entry::Page { pattern, entry, key, preload } => {
-                    Node { pattern, entry, key, preload, children: None }
+                Entry::Page { pattern, entry, key, preload, missing } => {
+                    Node { pattern, entry, key, preload, missing, children: None }
                 }
                 Entry::Layout { pattern, entry, key, children, preload } => {
                     let kids = self.add_all(children);
-                    Node { pattern, entry, key, preload, children: Some(kids) }
+                    Node { pattern, entry, key, preload, missing: false, children: Some(kids) }
                 }
             };
             self.nodes.push(node);
