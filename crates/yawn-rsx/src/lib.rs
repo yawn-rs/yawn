@@ -31,6 +31,7 @@ pub mod parser;
 pub mod project;
 pub mod routes;
 pub mod scan;
+pub mod scope;
 pub mod sourcemap;
 pub mod split;
 pub mod split_nodes;
@@ -68,7 +69,9 @@ pub fn compile_with(
         if let ast::Item::Component(c) = item
             && let Some(span) = &c.style
         {
-            css.push_str(&format!("/* {path}: {} */\n{}\n", c.name, source[span.clone()].trim()));
+            let attr = scope::attribute(path, &c.name);
+            let scoped = scope::scope(source[span.clone()].trim(), &attr);
+            css.push_str(&format!("/* {path}: {} */\n{scoped}\n", c.name));
         }
     }
     let server_fns = file.items.iter().any(|i| matches!(i, ast::Item::ServerFn(_)));
