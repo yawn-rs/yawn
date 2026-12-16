@@ -54,6 +54,11 @@ pub mod browser;
 /// Support for `js { }` blocks of `.rsx` files: [`Block`](js::Block), what they take and return
 pub use browser::js;
 
+#[doc(hidden)]
+pub mod taint;
+
+pub use taint::{server_only, server_or};
+
 /// Fine-grained UI runtime for `.rsx` components (target independent)
 pub mod ui;
 
