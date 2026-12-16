@@ -49,6 +49,33 @@ jobs:
       - run: node --check crates/yawn-kit/src/js/editing.js && node --check crates/yawn-kit/src/js/page.js
         shell: bash
 
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target\ncrates/yawn-image -> target"
+      - run: cargo install --path crates/yawn-cli --locked
+      - run: yawn rsx
+        working-directory: crates/yawn-image
+      - run: cargo test
+        working-directory: crates/yawn-image
+      - run: cargo test --features avif
+        working-directory: crates/yawn-image
+      - run: cargo clippy --all-targets --features avif -- -D warnings
+        working-directory: crates/yawn-image
+      - run: cargo check --target wasm32-unknown-unknown
+        working-directory: crates/yawn-image
+
   msrv:
     runs-on: ubuntu-latest
     steps:
