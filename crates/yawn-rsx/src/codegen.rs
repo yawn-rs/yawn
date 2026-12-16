@@ -155,7 +155,46 @@ struct Gen<'a> {
 }
 
 /// The props each component of the project may leave out, by component name
-pub type Registry = std::collections::BTreeMap<String, Vec<String>>;
+/// What a call site needs to know of a component: which props may be left out, and which take any
+/// value that converts to their type
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Known {
+    pub defaults: Vec<String>,
+    pub into: Vec<String>,
+}
+
+impl Known {
+    pub fn defaults(defaults: Vec<String>) -> Known {
+        Known { defaults, into: Vec::new() }
+    }
+}
+
+pub type Registry = std::collections::BTreeMap<String, Known>;
+
+/// Whether the type of `expr` is decided by where it goes, so that converting it would leave it
+/// without one: closures, `.into()`, `None`, `Default::default()`...
+fn needs_its_target(expr: &str) -> bool {
+    let e = expr.trim();
+    e.starts_with('|')
+        || e.starts_with("move |")
+        || e.starts_with("move|")
+        || e.starts_with("async")
+        || e == "None"
+        || e.starts_with("Default::default")
+        || e.starts_with("vec![]")
+        || e.ends_with("::new()")
+        || e.ends_with("::default()")
+        || [
+            ".into()",
+            ".try_into()",
+            ".parse()",
+            ".collect()",
+            ".default()",
+            ".unwrap_or_default()",
+        ]
+        .iter()
+        .any(|t| e.ends_with(t))
+}
 
 pub fn generate(
     src: &str,
@@ -1568,7 +1607,8 @@ impl Gen<'_> {
                 || (n == "attrs" && e.attrs.iter().any(forwarded))
         };
         let left_out: Vec<&String> =
-            known.get(last).into_iter().flatten().filter(|n| !filled(n)).collect();
+            known.get(last).into_iter().flat_map(|k| &k.defaults).filter(|n| !filled(n)).collect();
+        let converts: &[String] = known.get(last).map_or(&[], |k| k.into.as_slice());
         let marker = (!left_out.is_empty()).then(|| self.fresh("__d"));
         let reactive_props = named.is_empty()
             && rest.is_empty()
@@ -1621,7 +1661,7 @@ impl Gen<'_> {
                 }
                 g.w.raw(&format!("{} {{", e.name));
                 g.w.indent += 1;
-                g.component_props(e, &marker, &left_out, &named, &rest)?;
+                g.component_props(e, &marker, &left_out, converts, &named, &rest)?;
                 g.w.indent -= 1;
                 g.w.nl();
                 g.w.origin(e.name_span.start);
@@ -1643,7 +1683,7 @@ impl Gen<'_> {
         }
         self.w.raw(&format!("{} {{", e.name));
         self.w.indent += 1;
-        self.component_props(e, &marker, &left_out, &named, &rest)?;
+        self.component_props(e, &marker, &left_out, converts, &named, &rest)?;
         self.w.indent -= 1;
         self.w.nl();
         self.w.origin(e.name_span.start);
@@ -1656,6 +1696,7 @@ impl Gen<'_> {
         e: &Element,
         marker: &Option<String>,
         left_out: &[&String],
+        converts: &[String],
         named: &[(String, Vec<Node>)],
         rest: &[Node],
     ) -> Result<()> {
@@ -1688,6 +1729,13 @@ impl Gen<'_> {
                     // a built string, which a `Class` (or any `From<String>`) prop takes as well
                     self.w.raw("::core::convert::Into::into(");
                     self.format(t)?;
+                    self.w.raw(")");
+                }
+                AttrValue::Expr(s)
+                    if converts.contains(&a.name) && !needs_its_target(&self.src[s.clone()]) =>
+                {
+                    self.w.raw("::core::convert::Into::into(");
+                    self.expr(s)?;
                     self.w.raw(")");
                 }
                 AttrValue::Expr(s) => self.expr(s)?,

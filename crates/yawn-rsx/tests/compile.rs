@@ -560,7 +560,10 @@ fn props_may_have_defaults() {
 #[test]
 fn a_prop_left_out_takes_its_default_when_the_component_is_known() {
     let mut known = yawn_rsx::codegen::Registry::new();
-    known.insert("Tag".into(), vec!["tone".into(), "note".into()]);
+    known.insert(
+        "Tag".into(),
+        yawn_rsx::codegen::Known::defaults(vec!["tone".into(), "note".into()]),
+    );
     let src = "component Page() { view { <Tag label=\"a\" tone={5} /> } }";
     let out = yawn_rsx::compile_with(src, "t.rsx", &known).unwrap().rust;
     assert!(out.contains("tone: (5),"), "{out}");
@@ -571,7 +574,7 @@ fn a_prop_left_out_takes_its_default_when_the_component_is_known() {
 #[test]
 fn a_prop_filled_by_a_slot_is_not_defaulted_as_well() {
     let mut known = yawn_rsx::codegen::Registry::new();
-    known.insert("Box".into(), vec!["action".into()]);
+    known.insert("Box".into(), yawn_rsx::codegen::Known::defaults(vec!["action".into()]));
     let src = "component Page() { view { <Box><template slot=\"action\"><b /></template></Box> <Box /> } }";
     let out = yawn_rsx::compile_with(src, "t.rsx", &known).unwrap().rust;
     assert_eq!(
@@ -799,4 +802,29 @@ fn the_report_points_at_the_selector() {
         "component Card() {\n    view { <b /> }\n    style {\n        .tag { x: y }\n    }\n}\n";
     let d = yawn_rsx::style_warnings(src, "t.rsx").remove(0);
     assert_eq!(&src[d.span.clone()], ".tag");
+}
+
+#[test]
+fn the_props_that_take_any_convertible_value_are_those_whose_type_is_not_decided_by_the_caller() {
+    let src = "component List<T: Clone, F: Fn(T) -> String, const N: usize>(items: Vec<T>, show: F, sep: String, width: Option<u32>, onpick: Box<dyn Fn(u32)>, gen: impl Fn(), n: [u8; N]) { view { <p /> } }";
+    let h = &yawn_rsx::parser::headers(src)[0];
+    assert_eq!(h.into, ["sep".to_string(), "width".to_string()]);
+    let h =
+        &yawn_rsx::parser::headers("component Plain(a: u8, b: &'static str) { view { <p /> } }")[0];
+    assert_eq!(h.into, ["b".to_string()], "a bare number takes what it takes");
+}
+
+#[test]
+fn a_prop_that_takes_any_value_is_converted_but_not_what_needs_its_target() {
+    let mut known = yawn_rsx::codegen::Registry::new();
+    known.insert(
+        "Tag".into(),
+        yawn_rsx::codegen::Known { defaults: vec![], into: vec!["width".into(), "id".into()] },
+    );
+    let src = "component Page() { view { <Tag width={800} id={x.into()} other={5} /> <Tag width={None} id={Default::default()} /> } }";
+    let out = yawn_rsx::compile_with(src, "t.rsx", &known).unwrap().rust;
+    assert!(out.contains("width: ::core::convert::Into::into((800)),"), "{out}");
+    assert!(out.contains("id: (x.into()),"), "{out}");
+    assert!(out.contains("other: (5),"), "{out}");
+    assert!(out.contains("width: (None),") && out.contains("id: (Default::default()),"), "{out}");
 }

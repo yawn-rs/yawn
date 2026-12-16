@@ -16,8 +16,11 @@ fn main() {
     let mut known = yawn_rsx::codegen::Registry::new();
     for path in &names {
         for h in yawn_rsx::parser::headers(&fs::read_to_string(path).unwrap()) {
-            if !h.defaults.is_empty() {
-                known.insert(h.name, h.defaults);
+            if !h.defaults.is_empty() || !h.into.is_empty() {
+                known.insert(
+                    h.name,
+                    yawn_rsx::codegen::Known { defaults: h.defaults, into: h.into },
+                );
             }
         }
     }
