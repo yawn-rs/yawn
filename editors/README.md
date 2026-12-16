@@ -32,7 +32,7 @@
   a `Yawn.toml` project is found below the opened folder, so other Rust projects are unaffected.
 * **Typing**: `>` after `<div>` inserts `</div>` (not for void tags or `/>`), and Enter between `<div>` and
   `</div>` opens an indented line (`textDocument/onTypeFormatting`).
-* **CSS**: `style { ... }` in a component is plain CSS (global, collected into `/pkg/rsx.css`).
+* **CSS**: `style { ... }` in a component is CSS limited to that component's elements (collected into `/pkg/rsx.css`); `:global(...)` leaves a selector alone.
   `vscode-css-languageservice` completes, shows hover and lints it (diagnostics).
   Both services run in a small Node helper (`crates/yawn-lsp/web`, bundled into `dist/web.cjs` and
   embedded in the binary). Node.js (or Bun) must be installed; `YAWN_NODE` overrides the path. Without
@@ -64,7 +64,7 @@ outside `target/` because rust-analyzer doesn't follow modules into `target/`).
 ## Limits (first iteration)
 * Semantic tokens are used by Zed only if enabled (`"semantic_tokens": "combined"` in the language settings).
   Markup has completion and hover but no rename, formatting or code actions (except component imports).
-* HTML has no diagnostics (the markup isn't validated); CSS is global, not scoped to the component.
+* HTML has no diagnostics (the markup isn't validated).
 * Zed itself wasn't driven in this environment: the extension compiles (`cargo check`) and the
   grammar and server are tested standalone.
 
