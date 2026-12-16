@@ -23,6 +23,9 @@ pub mod config;
 /// Hashed names of the files a production build serves
 pub mod assets;
 
+/// [`Url`](url::Url): an address, built from the parameters of a route or written out
+pub mod url;
+
 /// CLI <-> dev server messages
 pub mod protocol;
 
