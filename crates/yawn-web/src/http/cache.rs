@@ -1,7 +1,11 @@
 //! The answers [`RequestBuilder::cache`](super::RequestBuilder::cache) keeps, and how to drop them
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
+mod layer;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
+pub use layer::ResponseCache;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use native::send;
 #[cfg(not(target_arch = "wasm32"))]
