@@ -1,14 +1,26 @@
 // External scanner for tree-sitter-rsx: Rust and CSS fragments are consumed as opaque tokens.
 #include "tree_sitter/parser.h"
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 
-enum Token { RUST_TOPLEVEL, RUST_SETUP, RUST_EXPR, RUST_HEAD, RUST_FOR_HEAD, CSS_CONTENT, STRING_TEXT, RUST_TYPE };
+enum Token { RUST_TOPLEVEL, RUST_SETUP, RUST_EXPR, RUST_HEAD, RUST_FOR_HEAD, CSS_CONTENT, STRING_TEXT, RUST_TYPE, JS_CONTENT, JS_CAPTURE };
 
-void *tree_sitter_rsx_external_scanner_create(void) { return NULL; }
-void tree_sitter_rsx_external_scanner_destroy(void *p) {}
-unsigned tree_sitter_rsx_external_scanner_serialize(void *p, char *b) { return 0; }
-void tree_sitter_rsx_external_scanner_deserialize(void *p, const char *b, unsigned n) {}
+// `carry` is the bracket depth a Rust fragment had when a `js { }` block cut it in two; the next
+// fragment goes on from there.
+typedef struct { int carry; } State;
+
+void *tree_sitter_rsx_external_scanner_create(void) { return calloc(1, sizeof(State)); }
+void tree_sitter_rsx_external_scanner_destroy(void *p) { free(p); }
+unsigned tree_sitter_rsx_external_scanner_serialize(void *p, char *b) {
+  State *s = p;
+  b[0] = (char)(s->carry > 100 ? 100 : s->carry);
+  return 1;
+}
+void tree_sitter_rsx_external_scanner_deserialize(void *p, const char *b, unsigned n) {
+  State *s = p;
+  s->carry = n > 0 ? (int)b[0] : 0;
+}
 
 static inline void adv(TSLexer *l) { l->advance(l, false); }
 static inline bool eof(TSLexer *l) { return l->eof(l); }
@@ -50,6 +62,112 @@ static void skip_char_or_lifetime(TSLexer *l) {
   while (is_id(l->lookahead)) adv(l);
 }
 
+// After `js`: whitespace, optional `( ... )` captures, whitespace, then `{`.
+static bool js_block_ahead(TSLexer *l) {
+  while (is_ws(l->lookahead)) adv(l);
+  if (l->lookahead == '(') {
+    int d = 0;
+    while (!eof(l)) {
+      int32_t c = l->lookahead;
+      if (c == '"') { adv(l); skip_string(l, c); continue; }
+      if (c == '(') d++;
+      if (c == ')') { d--; if (d == 0) { adv(l); break; } }
+      adv(l);
+    }
+    while (is_ws(l->lookahead)) adv(l);
+  }
+  return l->lookahead == '{';
+}
+
+static bool js_regex_allowed(int32_t prev, bool prev_kw) {
+  if (prev_kw || prev == 0) return true;
+  return prev == '(' || prev == ',' || prev == '=' || prev == ':' || prev == '[' || prev == '!' || prev == '&' ||
+         prev == '|' || prev == '?' || prev == '{' || prev == '}' || prev == ';' || prev == '+' || prev == '-' ||
+         prev == '*' || prev == '%' || prev == '<' || prev == '>' || prev == '~' || prev == '^';
+}
+
+static bool js_keyword_before_regex(const char *w) {
+  return strcmp(w, "return") == 0 || strcmp(w, "typeof") == 0 || strcmp(w, "case") == 0 || strcmp(w, "in") == 0 ||
+         strcmp(w, "of") == 0 || strcmp(w, "void") == 0 || strcmp(w, "yield") == 0 || strcmp(w, "await") == 0 ||
+         strcmp(w, "delete") == 0 || strcmp(w, "new") == 0 || strcmp(w, "else") == 0 || strcmp(w, "do") == 0;
+}
+
+static void js_body(TSLexer *l);
+
+// After the opening backtick: up to and including the closing one, `${ }` holes included.
+static void js_template(TSLexer *l) {
+  while (!eof(l)) {
+    int32_t c = l->lookahead;
+    if (c == '\\') { adv(l); if (!eof(l)) adv(l); continue; }
+    if (c == '`') { adv(l); return; }
+    if (c == '$') {
+      adv(l);
+      if (l->lookahead == '{') {
+        adv(l);
+        js_body(l);
+        if (l->lookahead == '}') adv(l);
+      }
+      continue;
+    }
+    adv(l);
+  }
+}
+
+// JavaScript up to an unmatched `}`, which is left unread. Strings, templates, comments and
+// regular expression literals are skipped whole.
+static void js_body(TSLexer *l) {
+  int depth = 0;
+  int32_t prev = 0;
+  bool prev_kw = false;
+  while (!eof(l)) {
+    int32_t c = l->lookahead;
+    if (is_ws(c)) { adv(l); continue; }
+    if (c == '"' || c == '\'') { adv(l); skip_string(l, c); prev = c; prev_kw = false; continue; }
+    if (c == '`') { adv(l); js_template(l); prev = c; prev_kw = false; continue; }
+    if (c == '/') {
+      adv(l);
+      if (l->lookahead == '/') { while (!eof(l) && l->lookahead != '\n') adv(l); continue; }
+      if (l->lookahead == '*') {
+        adv(l);
+        while (!eof(l)) { if (l->lookahead == '*') { adv(l); if (l->lookahead == '/') { adv(l); break; } } else adv(l); }
+        continue;
+      }
+      if (js_regex_allowed(prev, prev_kw)) {
+        bool class_open = false;
+        while (!eof(l) && l->lookahead != '\n') {
+          int32_t r = l->lookahead;
+          if (r == '\\') { adv(l); if (!eof(l)) adv(l); continue; }
+          if (r == '[') class_open = true;
+          else if (r == ']') class_open = false;
+          else if (r == '/' && !class_open) { adv(l); break; }
+          adv(l);
+        }
+        while (is_id(l->lookahead)) adv(l);
+        prev = ')'; prev_kw = false;
+        continue;
+      }
+      prev = '/'; prev_kw = false;
+      continue;
+    }
+    if (c == '(' || c == '[' || c == '{') { depth++; adv(l); prev = c; prev_kw = false; continue; }
+    if (c == ')' || c == ']' || c == '}') {
+      if (depth == 0 && c == '}') return;
+      if (depth > 0) depth--;
+      adv(l); prev = c; prev_kw = false; continue;
+    }
+    if (is_id_start(c) || (c >= '0' && c <= '9')) {
+      char w[12];
+      int n = 0;
+      while (is_id(l->lookahead)) { if (n < 11) w[n++] = (char)l->lookahead; adv(l); }
+      w[n] = 0;
+      prev = 'a';
+      prev_kw = js_keyword_before_regex(w);
+      continue;
+    }
+    adv(l); prev = c; prev_kw = false;
+  }
+}
+
 typedef enum { STOP_UNMATCHED, STOP_VIEW, STOP_COMPONENT, STOP_BRACE, STOP_KEY } Stop;
 
 // Reads an identifier into buf (truncated), consuming it all.
@@ -62,8 +180,10 @@ static int read_ident(TSLexer *l, char *buf, int cap) {
 
 // Core: consume Rust (or CSS when `css`) text until a stop condition at nesting depth 0.
 // The token ends (mark_end) where the stop begins. Returns true if a non-empty token was made.
-static bool scan(TSLexer *l, Stop stop, bool css) {
-  int depth = 0;
+static bool scan(TSLexer *l, Stop stop, bool css, bool split_js, State *st) {
+  int depth = split_js ? st->carry : 0;
+  if (split_js) st->carry = 0;
+  int32_t prev_sig = 0;
   bool prev_pub = false;
   bool any = false;
   bool marked = false;  // the token end has moved past at least one character
@@ -74,6 +194,8 @@ static bool scan(TSLexer *l, Stop stop, bool css) {
     bool at_line_start = line_start;
     if (c == '\n') line_start = true;
     else if (!is_ws(c)) line_start = false;
+    int32_t before = prev_sig;
+    if (!is_ws(c)) prev_sig = c;
     if (c == '"' || (css && c == '\'')) { adv(l); skip_string(l, c); any = true; marked = true; l->mark_end(l); continue; }
     if (c == '\'' && !css) { skip_char_or_lifetime(l); any = true; marked = true; l->mark_end(l); continue; }
     if (c == '/') {
@@ -106,8 +228,13 @@ static bool scan(TSLexer *l, Stop stop, bool css) {
       bool boundary_free = depth == 0;
       char id[16];
       // mark before the identifier so a stop keeps the token short of it
-      if (boundary_free && !prev_pub) l->mark_end(l);
+      if ((boundary_free || split_js) && !prev_pub) l->mark_end(l);
       int n = read_ident(l, id, sizeof id);
+      if (split_js && n == 2 && id[0] == 'j' && id[1] == 's' && before != '.' && !prev_pub && js_block_ahead(l)) {
+        if (!marked) return false;
+        st->carry = depth;
+        return true;
+      }
       if (n == 1 && (id[0] == 'r' || id[0] == 'b' || id[0] == 'c') && (l->lookahead == '"' || (id[0] == 'r' && l->lookahead == '#'))) {
         if (id[0] == 'r') skip_raw_string(l); else { adv(l); skip_string(l, '"'); }
         any = true; marked = true; l->mark_end(l); continue;
@@ -167,6 +294,7 @@ static bool scan_type(TSLexer *l) {
 }
 
 bool tree_sitter_rsx_external_scanner_scan(void *p, TSLexer *l, const bool *valid) {
+  State *st = p;
   if (valid[STRING_TEXT]) {
     // text inside a string literal, up to a quote, interpolation or escape
     bool any = false;
@@ -184,6 +312,15 @@ bool tree_sitter_rsx_external_scanner_scan(void *p, TSLexer *l, const bool *vali
     if (any) { l->mark_end(l); l->result_symbol = STRING_TEXT; }
     return any;
   }
+  if (valid[JS_CONTENT] && !valid[RUST_TOPLEVEL] && !valid[RUST_TYPE]) {
+    while (is_ws(l->lookahead)) l->advance(l, true);
+    if (l->lookahead == '}' || eof(l)) return false;
+    l->mark_end(l);
+    js_body(l);
+    l->mark_end(l);
+    l->result_symbol = JS_CONTENT;
+    return true;
+  }
   // Rust and CSS tokens do not start with whitespace.
   while (is_ws(l->lookahead)) l->advance(l, true);
   if (valid[RUST_TYPE]) {
@@ -200,9 +337,10 @@ bool tree_sitter_rsx_external_scanner_scan(void *p, TSLexer *l, const bool *vali
   else if (valid[RUST_FOR_HEAD]) { tok = RUST_FOR_HEAD; stop = STOP_KEY; }
   else if (valid[RUST_HEAD]) { tok = RUST_HEAD; stop = STOP_BRACE; }
   else if (valid[RUST_EXPR]) { tok = RUST_EXPR; stop = STOP_UNMATCHED; }
+  else if (valid[JS_CAPTURE]) { tok = JS_CAPTURE; stop = STOP_UNMATCHED; }
   else return false;
   if (tok == RUST_TOPLEVEL && eof(l)) return false;
-  if (!scan(l, stop, css)) return false;
+  if (!scan(l, stop, css, tok == RUST_EXPR || tok == RUST_SETUP, st)) return false;
   l->result_symbol = tok;
   return true;
 }

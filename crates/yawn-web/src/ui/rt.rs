@@ -713,6 +713,20 @@ pub(crate) fn release_document() {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn swap_backend(backend: Box<dyn Backend>) {
     BACKEND.with(|b| *b.borrow_mut() = BackendSlot::Ready(backend));
+    if ambient::is_mounted() {
+        ambient::run(|| BACKEND_REV.with(|r| r.sig().update(|v| *v += 1)));
+    }
+}
+
+thread_local! {
+    static BACKEND_REV: super::GlobalSig<u32> = super::GlobalSig::new(|| 0);
+}
+
+/// Changes when the real browser backend replaces the one the client first built with, so that
+/// what needs a real element can follow
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn backend_rev() -> u32 {
+    BACKEND_REV.with(|r| r.get())
 }
 
 /// Mounts `root` into `host` of `backend` and starts the application runtime

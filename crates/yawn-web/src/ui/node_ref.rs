@@ -15,6 +15,10 @@ pub fn element(id: &str) -> Option<Element> {
 }
 
 impl Element {
+    pub(crate) fn node(self) -> NodeId {
+        self.0
+    }
+
     /// Where the element is on screen now. `None` when there's no layout (on the server)
     pub fn rect(self) -> Option<Rect> {
         with_backend(|b| b.rect(self.0))
@@ -70,6 +74,11 @@ impl NodeRef {
     /// subscribes to its coming and going
     pub fn get(self) -> Option<Element> {
         self.0.get().map(Element)
+    }
+
+    /// The element's node, read like [`get`](Self::get): an effect that reads it follows the element
+    pub(crate) fn node(self) -> Option<NodeId> {
+        self.0.get()
     }
 
     pub(crate) fn set(self, node: NodeId) {

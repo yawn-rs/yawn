@@ -653,13 +653,18 @@ fn parse_params(src: &str, from: usize, to: usize) -> Result<Vec<Param>> {
 }
 
 fn validate_block(src: &str, range: Span) -> Result<()> {
-    let text = &src[range.clone()];
+    let (hidden, marks) = hide_js(&src[range.clone()], range.start)?;
+    let text = hidden.as_str();
     if text.trim().is_empty() {
         return Ok(());
     }
     let wrapped = format!("{{{text}}}");
     match syn::parse_str::<syn::Block>(&wrapped) {
-        Ok(_) => Ok(()),
+        Ok(block) => {
+            let mut found = BrowserOnly::new(&wrapped, 1, &marks);
+            syn::visit::Visit::visit_block(&mut found, &block);
+            found.finish(range.start)
+        }
         Err(e) => Err(map_wrapped(&e, &wrapped, 1, range.start, text)),
     }
 }
@@ -689,7 +694,8 @@ fn map_wrapped(
 
 /// Validates `{expr}`-like Rust as an expression, or as block contents if it isn't one
 pub fn validate_expr(src: &str, range: Span) -> Result<bool> {
-    let text = &src[range.clone()];
+    let (owned, marks) = hide_js(&src[range.clone()], range.start)?;
+    let text = owned.as_str();
     if text.trim().is_empty() {
         return Err(Diagnostic::new(
             "empty expression",
@@ -698,15 +704,150 @@ pub fn validate_expr(src: &str, range: Span) -> Result<bool> {
         .label("expected a Rust expression between the braces"));
     }
     match syn::parse_str::<syn::Expr>(text) {
-        Ok(_) => Ok(true),
+        Ok(expr) => {
+            let mut found = BrowserOnly::new(text, 0, &marks);
+            syn::visit::Visit::visit_expr(&mut found, &expr);
+            found.finish(range.start)?;
+            Ok(true)
+        }
         Err(e) => {
             let wrapped = format!("{{{text}}}");
             match syn::parse_str::<syn::Block>(&wrapped) {
-                Ok(_) => Ok(false),
+                Ok(block) => {
+                    let mut found = BrowserOnly::new(&wrapped, 1, &marks);
+                    syn::visit::Visit::visit_block(&mut found, &block);
+                    found.finish(range.start)?;
+                    Ok(false)
+                }
                 Err(_) => Err(map_wrapped(&e, text, 0, range.start, text)),
             }
         }
     }
+}
+
+/// Finds the `js { }` constructs that run while the page is rendered. The server renders it too
+/// and has no browser, so a `js` belongs in a closure (an effect, an event handler), an `async`
+/// block or a function.
+struct BrowserOnly<'a> {
+    text: &'a str,
+    index: LineIndex,
+    prefix: usize,
+    marks: &'a [Span],
+    depth: usize,
+    bare: Option<Span>,
+}
+
+impl<'a> BrowserOnly<'a> {
+    fn new(text: &'a str, prefix: usize, marks: &'a [Span]) -> BrowserOnly<'a> {
+        BrowserOnly { text, index: LineIndex::new(text), prefix, marks, depth: 0, bare: None }
+    }
+
+    fn at(&mut self, span: proc_macro2::Span) {
+        if self.depth > 0 || self.bare.is_some() {
+            return;
+        }
+        let start = span.start();
+        let off = self.index.offset(self.text, start.line.saturating_sub(1), start.column);
+        let off = off.saturating_sub(self.prefix);
+        self.bare = self.marks.iter().find(|m| m.start == off).cloned();
+    }
+
+    fn finish(self, base: usize) -> Result<()> {
+        match self.bare {
+            None => Ok(()),
+            Some(m) => Err(Diagnostic::new(
+                "`js` runs in the browser, and this code also runs on the server",
+                base + m.start..base + m.end,
+            )
+            .help(
+                "put it in a closure that runs later: `effect(move || { js { ... } })`, an event handler or `on_cleanup`",
+            )),
+        }
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for BrowserOnly<'_> {
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        self.depth += 1;
+        syn::visit::visit_expr_closure(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
+        self.depth += 1;
+        syn::visit::visit_expr_async(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.depth += 1;
+        syn::visit::visit_item_fn(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_expr_block(&mut self, node: &'ast syn::ExprBlock) {
+        self.at(node.block.brace_token.span.open());
+        syn::visit::visit_expr_block(self, node);
+    }
+
+    fn visit_expr_tuple(&mut self, node: &'ast syn::ExprTuple) {
+        self.at(node.paren_token.span.open());
+        syn::visit::visit_expr_tuple(self, node);
+    }
+}
+
+/// The text with every `js { }` construct replaced by an empty block as long as it is, so that
+/// `syn` can check the Rust around it and its errors still point at the right place
+fn hide_js(text: &str, offset: usize) -> Result<(String, Vec<Span>)> {
+    if !text.contains("js") {
+        return Ok((text.to_string(), Vec::new()));
+    }
+    let mut marks = Vec::new();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let Ok((kind, end)) = scan::token(text, i) else {
+            out.push_str(&text[i..]);
+            break;
+        };
+        if kind == scan::Kind::Js {
+            let (open, close) = if text[end..].trim_start().starts_with(['?', '.']) {
+                ('(', ')')
+            } else {
+                ('{', '}')
+            };
+            marks.push(i..end);
+            out.push(open);
+            out.extend(std::iter::repeat_n(' ', end - i - 2));
+            out.push(close);
+            if let Some(js) = scan::js_at(text, i).ok().flatten() {
+                check_captures(text, &js, offset)?;
+            }
+        } else {
+            out.push_str(&text[i..end]);
+        }
+        i = end;
+    }
+    Ok((out, marks))
+}
+
+/// Captures are plain names: `js(width, height) { ... }`
+fn check_captures(text: &str, js: &scan::Js, offset: usize) -> Result<()> {
+    let Some(c) = &js.captures else { return Ok(()) };
+    let mut at = c.start;
+    for name in text[c.clone()].split(',') {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !is_ident(trimmed) {
+            let start = at + (name.len() - name.trim_start().len());
+            return Err(Diagnostic::new(
+                "a capture of `js` is a plain name",
+                offset + start..offset + start + trimmed.len(),
+            )
+            .help("`js(width, height) { ... }`: put the value in a variable first"));
+        }
+        at += name.len() + 1;
+    }
+    Ok(())
 }
 
 enum Close {
@@ -966,6 +1107,13 @@ impl Template<'_> {
                 let expr = open + 1..close;
                 validate_expr(self.src, expr.clone())?;
                 self.pos = close + 1;
+                AttrValue::Expr(expr)
+            }
+            Some(b'j') if scan::js_at(&self.src[..self.end], self.pos)?.is_some() => {
+                let js = scan::js_at(&self.src[..self.end], self.pos)?.expect("checked");
+                check_captures(self.src, &js, 0)?;
+                let expr = self.pos..js.end;
+                self.pos = js.end;
                 AttrValue::Expr(expr)
             }
             _ => {

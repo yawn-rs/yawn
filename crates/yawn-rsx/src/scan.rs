@@ -12,6 +12,8 @@ pub enum Kind {
     Open(u8),
     Close(u8),
     Punct,
+    /// `js(captures) { ... }`: JavaScript, opaque to everything that reads Rust
+    Js,
 }
 
 /// Reads the token starting at `i` (which must be `< s.len()`), returns its kind and end
@@ -77,6 +79,12 @@ pub fn token(s: &str, i: usize) -> Result<(Kind, usize), Diagnostic> {
                 } else {
                     break;
                 }
+            }
+            if &s[i..j] == "js"
+                && !s[..i].trim_end().ends_with('.')
+                && let Some(js) = js_at(s, i)?
+            {
+                return Ok((Kind::Js, js.end));
             }
             Ok((Kind::Ident, j))
         }
@@ -293,4 +301,183 @@ pub fn find_top_level(
         i = end;
     }
     Ok(None)
+}
+
+/// A `js(captures) { body }` construct
+#[derive(Debug, Clone)]
+pub struct Js {
+    /// Inside the parentheses of `js(a, b)`, if there are any
+    pub captures: Option<std::ops::Range<usize>>,
+    /// Inside the braces
+    pub body: std::ops::Range<usize>,
+    /// After the closing brace
+    pub end: usize,
+}
+
+/// The `js` construct starting at `i`, if the text there is one: `js`, optional `( ... )`, then `{`
+pub fn js_at(s: &str, i: usize) -> Result<Option<Js>, Diagnostic> {
+    let b = s.as_bytes();
+    if !s[i..].starts_with("js")
+        || s[i + 2..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return Ok(None);
+    }
+    let blank = |mut j: usize| {
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        j
+    };
+    let mut j = blank(i + 2);
+    let mut captures = None;
+    if b.get(j) == Some(&b'(') {
+        let close = find_close(s, j, s.len())?;
+        captures = Some(j + 1..close);
+        j = blank(close + 1);
+    }
+    if b.get(j) != Some(&b'{') {
+        return Ok(None);
+    }
+    let start = j + 1;
+    let close = js_end(b, start);
+    if close >= b.len() {
+        return Err(
+            Diagnostic::new("unclosed `js` block", j..j + 1).label("this `{` is never closed")
+        );
+    }
+    Ok(Some(Js { captures, body: start..close, end: close + 1 }))
+}
+
+fn js_id(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+fn js_skip_str(b: &[u8], mut i: usize, quote: u8) -> usize {
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            c if c == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
+fn js_template(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'`' => return i + 1,
+            b'$' if b.get(i + 1) == Some(&b'{') => {
+                i = js_end(b, i + 2);
+                if b.get(i) == Some(&b'}') {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
+/// The unmatched `}` that ends JavaScript starting at `from`, or the end of the text. Strings,
+/// templates, comments and regular expression literals are skipped whole.
+pub fn js_end(b: &[u8], from: usize) -> usize {
+    let mut i = from;
+    let mut depth = 0usize;
+    let mut prev = 0u8;
+    let mut after_keyword = false;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            c if c.is_ascii_whitespace() => i += 1,
+            b'"' | b'\'' => {
+                i = js_skip_str(b, i + 1, c);
+                prev = c;
+                after_keyword = false;
+            }
+            b'`' => {
+                i = js_template(b, i + 1);
+                prev = c;
+                after_keyword = false;
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            b'/' if after_keyword || prev == 0 || b"(,=:[!&|?{};+-*%<>~^}".contains(&prev) => {
+                i += 1;
+                let mut class = false;
+                while i < b.len() && b[i] != b'\n' {
+                    match b[i] {
+                        b'\\' => i += 1,
+                        b'[' => class = true,
+                        b']' => class = false,
+                        b'/' if !class => {
+                            i += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                while i < b.len() && js_id(b[i]) {
+                    i += 1;
+                }
+                prev = b')';
+                after_keyword = false;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+                prev = c;
+                after_keyword = false;
+            }
+            b')' | b']' | b'}' => {
+                if depth == 0 && c == b'}' {
+                    return i;
+                }
+                depth = depth.saturating_sub(1);
+                i += 1;
+                prev = c;
+                after_keyword = false;
+            }
+            c if js_id(c) => {
+                let start = i;
+                while i < b.len() && js_id(b[i]) {
+                    i += 1;
+                }
+                prev = b'a';
+                after_keyword = matches!(
+                    &b[start..i],
+                    b"return"
+                        | b"typeof"
+                        | b"case"
+                        | b"in"
+                        | b"of"
+                        | b"void"
+                        | b"yield"
+                        | b"await"
+                        | b"delete"
+                        | b"new"
+                        | b"else"
+                        | b"do"
+                );
+            }
+            _ => {
+                prev = c;
+                after_keyword = false;
+                i += 1;
+            }
+        }
+    }
+    b.len()
 }

@@ -81,6 +81,7 @@ fn inside_component(src: &str, from: usize, to: usize, out: &mut Blocks) {
 
 /// The markup of the views, as HTML
 pub fn html(src: &str) -> String {
+    let src = &*crate::js::blank(src);
     let mut state = vec![MASK; src.len()];
     for (from, to) in blocks(src).views {
         view(src, from, to, &mut state);
@@ -90,6 +91,7 @@ pub fn html(src: &str) -> String {
 
 /// The `style { }` blocks, as CSS
 pub fn css(src: &str) -> String {
+    let src = &*crate::js::blank(src);
     let mut state = vec![MASK; src.len()];
     for (from, to) in blocks(src).styles {
         state[from..to].fill(KEEP);
@@ -216,6 +218,11 @@ fn tag(src: &str, lt: usize, after_lt: usize, to: usize, state: &mut [u8]) -> us
             Kind::Punct if src[i..end].contains('>') => {
                 keep(state, i, end);
                 return end;
+            }
+            Kind::Js => {
+                // `on:click=js { ... }` -> `on:click=""`
+                state[i] = QUOTE;
+                state[end - 1] = QUOTE;
             }
             _ => keep(state, i, end),
         }

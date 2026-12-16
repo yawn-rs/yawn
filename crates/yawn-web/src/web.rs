@@ -167,7 +167,7 @@ impl WebBackend {
             }
             let prevented = e.clone();
             if let Ok(mut h) = handler.try_borrow_mut() {
-                h(e);
+                crate::browser::js::with_event(ev.clone(), || h(e));
             }
             if prevented.default_prevented() {
                 ev.prevent_default();

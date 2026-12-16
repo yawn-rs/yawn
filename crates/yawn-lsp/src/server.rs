@@ -477,6 +477,15 @@ impl Server {
             return self.respond(r.id, Value::Null);
         };
         let offset = doc.text.offset(pos);
+        if matches!(r.method.as_str(), "textDocument/completion" | "textDocument/hover") {
+            let src = doc.text.s.clone();
+            let blocks = crate::js::blocks(&src);
+            if crate::js::block_at(&blocks, offset).is_some() {
+                let result = self.js_request(&r.method, &src, &blocks, pos);
+                return self.respond(r.id, result);
+            }
+        }
+        let doc = self.docs.get(&uri).expect("checked above");
         let ctx = context(&doc.text.s, offset);
         if r.method == "textDocument/onTypeFormatting" {
             let ch = r.params.get("ch").and_then(Value::as_str).unwrap_or("");
@@ -622,6 +631,30 @@ impl Server {
             }
         }
         self.web.as_mut()
+    }
+
+    fn js_request(
+        &mut self,
+        method: &str,
+        src: &str,
+        blocks: &[crate::js::Block],
+        pos: Position,
+    ) -> Value {
+        let text = crate::js::virtual_doc(src, blocks);
+        let names: Vec<String> = blocks.iter().flat_map(|b| b.names.iter().cloned()).collect();
+        let op = if method == "textDocument/completion" { "jsComplete" } else { "jsHover" };
+        self.web()
+            .and_then(|w| {
+                w.call_with(
+                    op,
+                    &text,
+                    pos.line,
+                    pos.character,
+                    &names,
+                    std::time::Duration::from_secs(10),
+                )
+            })
+            .unwrap_or(Value::Null)
     }
 
     fn web_items(&mut self, ctx: &Ctx, src: &str, pos: Position) -> Option<Vec<Value>> {

@@ -51,6 +51,9 @@ pub mod task;
 /// [`platform`](browser::platform) calls
 pub mod browser;
 
+/// Support for `js { }` blocks of `.rsx` files: [`Block`](js::Block), what they take and return
+pub use browser::js;
+
 /// Fine-grained UI runtime for `.rsx` components (target independent)
 pub mod ui;
 

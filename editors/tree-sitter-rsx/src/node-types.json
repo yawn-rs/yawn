@@ -26,6 +26,10 @@
             "named": true
           },
           {
+            "type": "js_block",
+            "named": true
+          },
+          {
             "type": "string",
             "named": true
           }
@@ -52,6 +56,10 @@
       "multiple": true,
       "required": true,
       "types": [
+        {
+          "type": "js_block",
+          "named": true
+        },
         {
           "type": "params",
           "named": true
@@ -156,9 +164,13 @@
     "named": true,
     "fields": {},
     "children": {
-      "multiple": false,
+      "multiple": true,
       "required": false,
       "types": [
+        {
+          "type": "js_block",
+          "named": true
+        },
         {
           "type": "rust_expr",
           "named": true
@@ -317,6 +329,40 @@
       "types": [
         {
           "type": "rust_expr",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "js_block",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "js_captures",
+          "named": true
+        },
+        {
+          "type": "js_content",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "js_captures",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": false,
+      "required": false,
+      "types": [
+        {
+          "type": "js_capture",
           "named": true
         }
       ]
@@ -644,6 +690,18 @@
   {
     "type": "if",
     "named": false
+  },
+  {
+    "type": "js",
+    "named": false
+  },
+  {
+    "type": "js_capture",
+    "named": true
+  },
+  {
+    "type": "js_content",
+    "named": true
   },
   {
     "type": "key",

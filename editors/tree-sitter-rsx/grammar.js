@@ -19,6 +19,8 @@ module.exports = grammar({
     $.css_content,
     $._string_text,
     $.rust_type,
+    $.js_content,
+    $.js_capture,
   ],
 
   extras: $ => [/\s/, $.comment],
@@ -36,7 +38,7 @@ module.exports = grammar({
       optional($.params),
       optional($.where_clause),
       '{',
-      optional($.rust_setup),
+      repeat(choice($.rust_setup, $.js_block)),
       optional($.style_block),
       $.view_block,
       optional($.style_block),
@@ -81,7 +83,7 @@ module.exports = grammar({
 
     attribute: $ => seq(
       field('name', choice($.directive, $.attribute_name)),
-      optional(seq('=', field('value', choice($.string, $.expression)))),
+      optional(seq('=', field('value', choice($.string, $.expression, $.js_block)))),
     ),
 
     // `{..attrs}`: a component's `attrs` prop put on an element
@@ -90,7 +92,12 @@ module.exports = grammar({
     directive: _ => token(/(on|class|prop|attr):[A-Za-z_][A-Za-z0-9_-]*/),
     attribute_name: _ => /[A-Za-z_][A-Za-z0-9_-]*/,
 
-    expression: $ => seq('{', optional($.rust_expr), '}'),
+    expression: $ => seq('{', repeat(choice($.rust_expr, $.js_block)), '}'),
+
+    // `js(captures) { ... }`: JavaScript, an opaque token like the Rust fragments
+    js_block: $ => seq('js', optional($.js_captures), '{', optional($.js_content), '}'),
+
+    js_captures: $ => seq('(', optional($.js_capture), ')'),
 
     string: $ => seq('"', repeat(choice($.string_content, $.interpolation, $.escape)), token.immediate('"')),
     string_content: $ => $._string_text,

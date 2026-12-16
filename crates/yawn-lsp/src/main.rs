@@ -2,6 +2,7 @@ mod complete;
 mod context;
 mod format;
 mod index;
+mod js;
 mod mask;
 mod ontype;
 mod position;

@@ -68,9 +68,22 @@ impl Web {
         character: u32,
         timeout: Duration,
     ) -> Option<Value> {
+        self.call_with(op, text, line, character, &[], timeout)
+    }
+
+    /// A request that also names the variables a JavaScript block can see
+    pub fn call_with(
+        &mut self,
+        op: &str,
+        text: &str,
+        line: u32,
+        character: u32,
+        names: &[String],
+        timeout: Duration,
+    ) -> Option<Value> {
         self.next += 1;
         let id = self.next;
-        let req = json!({"id": id, "op": op, "text": text, "line": line, "character": character});
+        let req = json!({"id": id, "op": op, "text": text, "line": line, "character": character, "names": names});
         writeln!(self.stdin, "{req}").ok()?;
         self.stdin.flush().ok()?;
         loop {
