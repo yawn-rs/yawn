@@ -30,7 +30,12 @@ fn close_tag(src: &str, offset: usize) -> Option<String> {
     let inner = &tag[lt + 1..];
     let name: String =
         inner.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-')).collect();
-    if name.is_empty() || inner.starts_with('/') || !name.starts_with(|c: char| c.is_alphabetic()) {
+    let short = inner.is_empty();
+    if !short
+        && (name.is_empty()
+            || inner.starts_with('/')
+            || !name.starts_with(|c: char| c.is_alphabetic()))
+    {
         return None;
     }
     if name == "slot" || VOID_TAGS.contains(&name.as_str()) {
@@ -43,7 +48,9 @@ fn close_tag(src: &str, offset: usize) -> Option<String> {
     {
         return None;
     }
-    if src[offset..].starts_with(&format!("</{name}")) {
+    if src[offset..].starts_with(&format!("</{name}"))
+        && (!short || src[offset..].starts_with("</>"))
+    {
         return None;
     }
     Some(name)
@@ -101,20 +108,35 @@ mod tests {
 
     #[test]
     fn closes_start_tags_only() {
-        assert_eq!(typed("component A() { view {\n    <style>|\n} }", ">"), vec!["</style>"]);
+        assert_eq!(typed("component A() { <view>\n    <style>|\n</view> }", ">"), vec!["</style>"]);
         assert_eq!(
-            typed("component A() { view {\n    <Card title={t}>|\n} }", ">"),
+            typed("component A() { <view>\n    <Card title={t}>|\n</view> }", ">"),
             vec!["</Card>"]
         );
-        assert!(typed("component A() { view {\n    <br>|\n} }", ">").is_empty());
-        assert!(typed("component A() { view {\n    <b />|\n} }", ">").is_empty());
-        assert!(typed("component A() { view {\n    <b>|</b>\n} }", ">").is_empty());
+        assert!(typed("component A() { <view>\n    <br>|\n</view> }", ">").is_empty());
+        assert!(typed("component A() { <view>\n    <b />|\n</view> }", ">").is_empty());
+        assert!(typed("component A() { <view>\n    <b>|</b>\n</view> }", ">").is_empty());
         assert!(typed("let a = x->|;", ">").is_empty());
     }
 
     #[test]
+    fn the_blocks_of_a_component_are_closed() {
+        assert_eq!(typed("component A() {\n    <view>|\n}", ">"), vec!["</view>"]);
+        assert_eq!(
+            typed(
+                "component A() {\n    <view>\n        <style lang=\"scss\">|\n    </view>\n}",
+                ">"
+            ),
+            vec!["</style>"]
+        );
+        assert_eq!(typed("component A() {\n    <>|\n}", ">"), vec!["</>"]);
+        assert!(typed("component A() {\n    <>|</>\n}", ">").is_empty());
+        assert!(typed("component A() { let v: Vec<>| }", ">").is_empty());
+    }
+
+    #[test]
     fn enter_between_tags_opens_a_line() {
-        let e = typed("component A() { view {\n    <div>\n    |</div>\n} }", "\n");
+        let e = typed("component A() { <view>\n    <div>\n    |</div>\n</view> }", "\n");
         assert_eq!(e, vec!["        ".to_string(), "\n    ".to_string()]);
     }
 }

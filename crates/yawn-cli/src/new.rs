@@ -8,17 +8,17 @@ const MAIN_RSX: &str = r#"// The entry point: the component named `App` is what 
 component App() {
     let count = signal(0);
 
-    view {
+    <view>
         <main>
             <h1>"Hello from Yawn"</h1>
             <button on:click={move || count.update(|n| *n += 1)}>"clicked {count} times"</button>
         </main>
-    }
 
-    style {
-        main { font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto; padding: 0 1rem; }
-        button { font: inherit; padding: 0.4rem 0.9rem; cursor: pointer; }
-    }
+        <style>
+            main { font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto; padding: 0 1rem; }
+            button { font: inherit; padding: 0.4rem 0.9rem; cursor: pointer; }
+        </style>
+    </view>
 }
 "#;
 

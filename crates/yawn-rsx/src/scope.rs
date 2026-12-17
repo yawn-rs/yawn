@@ -1,4 +1,4 @@
-//! CSS of a component's `style { }` block, limited to the elements of that component: every selector
+//! CSS of a component's `<style>` block, limited to the elements of that component: every selector
 //! gets the attribute the generated code puts on the elements of the component's `view`, and
 //! `:global(...)` leaves a selector alone. The names of its `@keyframes` get a suffix of their own,
 //! and `animation` and `animation-name` follow them.

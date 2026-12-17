@@ -7,7 +7,7 @@ const QUOTE: u8 = 2;
 #[derive(Default)]
 struct Blocks {
     views: Vec<(usize, usize)>,
-    styles: Vec<(usize, usize)>,
+    styles: Vec<(usize, usize, String)>,
 }
 
 fn blocks(src: &str) -> Blocks {
@@ -39,7 +39,7 @@ fn blocks(src: &str) -> Blocks {
                     j = e;
                 }
                 let Some(open) = open else { break };
-                let close = scan::find_close(src, open, src.len()).unwrap_or(src.len());
+                let close = yawn_rsx::blocks::body_close(src, open, src.len()).unwrap_or(src.len());
                 inside_component(src, open + 1, close, &mut out);
                 i = (close + 1).min(src.len());
                 depth = 0;
@@ -53,29 +53,18 @@ fn blocks(src: &str) -> Blocks {
 }
 
 fn inside_component(src: &str, from: usize, to: usize, out: &mut Blocks) {
-    let mut i = from;
-    let mut depth = 0usize;
-    while i < to {
-        let Ok((kind, end)) = scan::token(&src[..to], i) else {
-            break;
-        };
-        match kind {
-            Kind::Open(_) => depth += 1,
-            Kind::Close(_) => depth = depth.saturating_sub(1),
-            Kind::Ident if depth == 0 && matches!(&src[i..end], "view" | "style") => {
-                if let Ok(after) = scan::skip_trivia(src, end, to)
-                    && src[after..to].starts_with('{')
-                {
-                    let close = scan::find_close(src, after, to).unwrap_or(to);
-                    if &src[i..end] == "view" { &mut out.views } else { &mut out.styles }
-                        .push((after + 1, close));
-                    i = (close + 1).min(to);
-                    continue;
-                }
-            }
-            _ => {}
+    for block in yawn_rsx::blocks::find(src, from, to) {
+        if block.tag != yawn_rsx::blocks::Tag::View {
+            continue;
         }
-        i = end;
+        let mut at = block.content.start;
+        for style in yawn_rsx::blocks::styles(src, &block) {
+            out.views.push((at, style.start));
+            let lang = style.attr("lang").and_then(|a| a.value.as_deref()).unwrap_or("css");
+            out.styles.push((style.content.start, style.content.end, lang.to_string()));
+            at = style.end;
+        }
+        out.views.push((at, block.content.end));
     }
 }
 
@@ -86,28 +75,137 @@ pub fn html(src: &str) -> String {
     for (from, to) in blocks(src).views {
         view(src, from, to, &mut state);
     }
-    render(src, &state)
+    render(src, &state, &[])
 }
 
-/// The `style { }` blocks, as CSS
+/// The `<style>` blocks that are CSS or SCSS, as one text, for the diagnostics. The indented
+/// syntax is checked by the compiler, so its blocks are left out.
 pub fn css(src: &str) -> String {
     let src = &*crate::js::blank(src);
     let mut state = vec![MASK; src.len()];
-    for (from, to) in blocks(src).styles {
-        state[from..to].fill(KEEP);
+    for (from, to, lang) in blocks(src).styles {
+        if lang != "sass" {
+            state[from..to].fill(KEEP);
+        }
     }
-    render(src, &state)
+    render(src, &state, &[])
 }
 
-fn render(src: &str, state: &[u8]) -> String {
+/// `"scss"` when a `<style>` block of the file is SCSS (the service for it reads CSS as well),
+/// `"css"` otherwise
+pub fn css_lang(src: &str) -> &'static str {
+    let src = &*crate::js::blank(src);
+    if blocks(src).styles.iter().any(|(_, _, lang)| lang == "scss") { "scss" } else { "css" }
+}
+
+/// Every `<style>` block as one text for completion and hover. A block of the indented syntax is
+/// turned into SCSS by adding `{`, `;` and `}` at the ends of its lines, so that every other
+/// character keeps its line and column.
+pub fn css_service(src: &str) -> String {
+    let src = &*crate::js::blank(src);
+    let mut state = vec![MASK; src.len()];
+    let mut extra: Vec<(usize, String)> = Vec::new();
+    for (from, to, lang) in blocks(src).styles {
+        state[from..to].fill(KEEP);
+        if lang == "sass" {
+            extra.extend(sass_to_scss(&src[from..to]).into_iter().map(|(at, t)| (from + at, t)));
+        }
+    }
+    render(src, &state, &extra)
+}
+
+/// The service to ask about [`css_service`]: SCSS when any block is SCSS or Sass
+pub fn css_service_lang(src: &str) -> &'static str {
+    let src = &*crate::js::blank(src);
+    if blocks(src).styles.iter().any(|(_, _, lang)| lang != "css") { "scss" } else { "css" }
+}
+
+/// Whether `offset` is in a `<style lang="sass">` block
+pub fn in_sass(src: &str, offset: usize) -> bool {
+    let src = &*crate::js::blank(src);
+    blocks(src)
+        .styles
+        .iter()
+        .any(|(from, to, lang)| lang == "sass" && (*from..=*to).contains(&offset))
+}
+
+/// What to add to the lines of a block of the indented syntax to make it SCSS: the offsets of the
+/// ends of lines and the text for each, in order
+fn sass_to_scss(text: &str) -> Vec<(usize, String)> {
+    struct Line {
+        end: usize,
+        indent: usize,
+        code: bool,
+        ends_with: Option<char>,
+    }
+    let mut lines = Vec::new();
+    let mut at = 0;
+    for raw in text.split('\n') {
+        let end = at + raw.trim_end_matches('\r').len();
+        let body = raw.trim_end_matches('\r');
+        let trimmed = body.trim();
+        lines.push(Line {
+            end,
+            indent: body.len() - body.trim_start().len(),
+            code: !trimmed.is_empty()
+                && !trimmed.starts_with("//")
+                && !trimmed.starts_with("/*")
+                && !trimmed.starts_with('*'),
+            ends_with: trimmed.chars().last(),
+        });
+        at += raw.len() + 1;
+    }
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut add = |at: usize, t: &str| match out.last_mut() {
+        Some((last, s)) if *last == at => s.push_str(t),
+        _ => out.push((at, t.to_string())),
+    };
+    let mut open: Vec<usize> = Vec::new();
+    let code: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].code).collect();
+    for (n, &i) in code.iter().enumerate() {
+        let indent = lines[i].indent;
+        let mut closers = 0;
+        while open.last().is_some_and(|&o| o >= indent) {
+            open.pop();
+            closers += 1;
+        }
+        if closers > 0 && i > 0 {
+            add(lines[i - 1].end, &"}".repeat(closers));
+        }
+        let next = code.get(n + 1).map(|&j| lines[j].indent);
+        match lines[i].ends_with {
+            Some(',' | '{' | ';' | '}') | None => {}
+            _ if next.is_some_and(|m| m > indent) => {
+                open.push(indent);
+                add(lines[i].end, " {");
+            }
+            _ => add(lines[i].end, ";"),
+        }
+    }
+    if !open.is_empty() {
+        add(text.len(), &"}".repeat(open.len()));
+    }
+    out
+}
+
+fn render(src: &str, state: &[u8], extra: &[(usize, String)]) -> String {
     let mut out = String::with_capacity(src.len());
+    let mut next = 0;
     for (i, c) in src.char_indices() {
+        while let Some((at, t)) = extra.get(next).filter(|(at, _)| *at == i) {
+            let _ = at;
+            out.push_str(t);
+            next += 1;
+        }
         match state[i] {
             KEEP => out.push(c),
             QUOTE => out.push('"'),
             _ if c == '\n' || c == '\r' => out.push(c),
             _ => out.extend(std::iter::repeat_n(' ', c.len_utf16())),
         }
+    }
+    for (_, t) in &extra[next..] {
+        out.push_str(t);
     }
     out
 }
@@ -237,7 +335,7 @@ mod tests {
 
     #[test]
     fn html_keeps_markup_and_blanks_rust() {
-        let src = "use a::b;\ncomponent C() {\n    let x = 1;\n    view {\n        <p class={x} id=\"i\">\"hi {x}\"</p>\n        if x > 1 {\n            <b />\n        } else {\n            <i />\n        }\n    }\n}\n";
+        let src = "use a::b;\ncomponent C() {\n    let x = 1;\n    <view>\n        <p class={x} id=\"i\">\"hi {x}\"</p>\n        if x > 1 {\n            <b />\n        } else {\n            <i />\n        }\n    </view>\n}\n";
         let h = html(src);
         assert_eq!(h.len(), src.len());
         assert_eq!(h.lines().count(), src.lines().count());
@@ -251,19 +349,51 @@ mod tests {
 
     #[test]
     fn css_keeps_only_style_blocks() {
-        let src = "component C() {\n    view { <p /> }\n    style {\n        p { color: red; }\n    }\n}\n";
+        let src = "component C() {\n    <view>\n        <p />\n        <style>\n            p { color: red; }\n        </style>\n    </view>\n}\n";
         let c = css(src);
         assert!(c.contains("p { color: red; }") && !c.contains("view") && !c.contains("<p"));
         assert_eq!(c.len(), src.len());
     }
 
     #[test]
+    fn html_leaves_out_the_style_of_the_view() {
+        let src = "component C() { <view><p />\n<style>a::after { content: \"<q>\"; }</style><b /></view> }";
+        let h = html(src);
+        assert!(
+            h.contains("<p") && h.contains("<b") && !h.contains("<q") && !h.contains("content")
+        );
+        assert_eq!(h.len(), src.len());
+    }
+
+    #[test]
+    fn the_indented_syntax_gets_braces_and_semicolons_at_the_ends_of_lines() {
+        let src = "component C() {\n    <view><p />\n        <style lang=\"sass\">\n            $gap: 1rem\n            .card\n                padding: $gap\n                &:hover\n                    color: red\n\n            .b\n                top: 0\n        </style>\n    </view>\n}\n";
+        let c = css_service(src);
+        let lines: Vec<&str> = c.lines().collect();
+        let line = |n: usize| lines[n].trim_end();
+        assert_eq!(line(3), "            $gap: 1rem;");
+        assert_eq!(line(4), "            .card {");
+        assert_eq!(line(5), "                padding: $gap;");
+        assert_eq!(line(6), "                &:hover {");
+        assert_eq!(line(7), "                    color: red;");
+        assert_eq!(line(8), "}}");
+        assert_eq!(line(9), "            .b {");
+        assert_eq!(line(10), "                top: 0;");
+        assert!(line(11).trim_start().starts_with('}'));
+        assert_eq!(c.lines().count(), src.lines().count());
+        assert!(in_sass(src, src.find("padding").unwrap()));
+        assert!(!in_sass(src, src.find("<p").unwrap()));
+        assert_eq!(css_service_lang(src), "scss");
+        assert!(css(src).trim().is_empty());
+    }
+
+    #[test]
     fn unfinished_markup_does_not_panic() {
         for src in [
-            "component C() { view { <di",
-            "component C() { view { <p class={",
-            "component C() { view { \"abc",
-            "component C() { style { a {",
+            "component C() { <view> <di",
+            "component C() { <view><p class={",
+            "component C() { <view>\"abc",
+            "component C() { <view><style>a {",
         ] {
             let _ = (html(src), css(src));
         }
@@ -271,7 +401,7 @@ mod tests {
 
     #[test]
     fn non_ascii_text_keeps_utf16_columns() {
-        let src = "component C() { view { <b>\"−é\"</b> } }";
+        let src = "component C() { <view><b>\"−é\"</b></view> }";
         assert_eq!(
             html(src).chars().map(char::len_utf16).sum::<usize>(),
             src.chars().map(char::len_utf16).sum::<usize>()

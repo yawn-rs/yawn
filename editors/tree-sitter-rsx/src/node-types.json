@@ -69,10 +69,6 @@
           "named": true
         },
         {
-          "type": "style_block",
-          "named": true
-        },
-        {
           "type": "type_parameters",
           "named": true
         },
@@ -135,6 +131,10 @@
         },
         {
           "type": "string",
+          "named": true
+        },
+        {
+          "type": "style_block",
           "named": true
         }
       ]
@@ -221,6 +221,10 @@
         {
           "type": "string",
           "named": true
+        },
+        {
+          "type": "style_block",
+          "named": true
         }
       ]
     }
@@ -268,6 +272,10 @@
         {
           "type": "string",
           "named": true
+        },
+        {
+          "type": "style_block",
+          "named": true
         }
       ]
     }
@@ -314,6 +322,10 @@
         },
         {
           "type": "string",
+          "named": true
+        },
+        {
+          "type": "style_block",
           "named": true
         }
       ]
@@ -527,15 +539,57 @@
     "fields": {}
   },
   {
+    "type": "style_attribute",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "attribute_name",
+          "named": true
+        },
+        {
+          "type": "lang_value",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "style_block",
     "named": true,
     "fields": {},
     "children": {
-      "multiple": false,
-      "required": false,
+      "multiple": true,
+      "required": true,
       "types": [
         {
           "type": "css_content",
+          "named": true
+        },
+        {
+          "type": "style_close",
+          "named": true
+        },
+        {
+          "type": "style_open",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "style_open",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "style_attribute",
           "named": true
         }
       ]
@@ -562,7 +616,7 @@
     "fields": {},
     "children": {
       "multiple": true,
-      "required": false,
+      "required": true,
       "types": [
         {
           "type": "end_tag",
@@ -590,6 +644,26 @@
         },
         {
           "type": "string",
+          "named": true
+        },
+        {
+          "type": "style_block",
+          "named": true
+        },
+        {
+          "type": "view_close",
+          "named": true
+        },
+        {
+          "type": "view_open",
+          "named": true
+        },
+        {
+          "type": "view_short_close",
+          "named": true
+        },
+        {
+          "type": "view_short_open",
           "named": true
         }
       ]
@@ -644,6 +718,10 @@
   },
   {
     "type": "</",
+    "named": false
+  },
+  {
+    "type": "<style",
     "named": false
   },
   {
@@ -708,6 +786,10 @@
     "named": false
   },
   {
+    "type": "lang_value",
+    "named": true
+  },
+  {
     "type": "mut",
     "named": false
   },
@@ -744,16 +826,28 @@
     "named": true
   },
   {
-    "type": "style",
-    "named": false
+    "type": "style_close",
+    "named": true
   },
   {
     "type": "tag_name",
     "named": true
   },
   {
-    "type": "view",
-    "named": false
+    "type": "view_close",
+    "named": true
+  },
+  {
+    "type": "view_open",
+    "named": true
+  },
+  {
+    "type": "view_short_close",
+    "named": true
+  },
+  {
+    "type": "view_short_open",
+    "named": true
   },
   {
     "type": "where",

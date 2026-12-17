@@ -443,7 +443,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(
             dir.join("src/app.rsx"),
-            "component App() { view { <p class=\"flex p-4 md:text-xl text-red-500\">\"hi\"</p> } }",
+            "component App() { <view><p class=\"flex p-4 md:text-xl text-red-500\">\"hi\"</p></view> }",
         )
         .unwrap();
         let cfg = TailwindSection { enabled: true, ..Default::default() };

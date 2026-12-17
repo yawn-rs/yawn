@@ -39,9 +39,7 @@ module.exports = grammar({
       optional($.where_clause),
       '{',
       repeat(choice($.rust_setup, $.js_block)),
-      optional($.style_block),
       $.view_block,
-      optional($.style_block),
       '}',
     ),
 
@@ -59,11 +57,26 @@ module.exports = grammar({
 
     param_name: _ => /[A-Za-z_][A-Za-z0-9_]*/,
 
-    style_block: $ => seq('style', '{', optional($.css_content), '}'),
+    style_block: $ => seq($.style_open, optional($.css_content), $.style_close),
 
-    view_block: $ => seq('view', '{', repeat($._node), '}'),
+    // `<style>` or `<style lang="scss">`; the text up to `</style>` is CSS
+    style_open: $ => seq('<style', repeat($.style_attribute), '>'),
+    style_attribute: $ => seq(alias('lang', $.attribute_name), '=', alias(/"[A-Za-z]*"/, $.lang_value)),
+    style_close: _ => '</style>',
+
+    // `<view>...</view>`, or `<>...</>` for short
+    view_block: $ => seq(
+      choice($.view_open, $.view_short_open),
+      repeat($._node),
+      choice($.view_close, $.view_short_close),
+    ),
+    view_open: _ => '<view>',
+    view_close: _ => '</view>',
+    view_short_open: _ => '<>',
+    view_short_close: _ => '</>',
 
     _node: $ => choice(
+      $.style_block,
       $.start_tag,
       $.end_tag,
       $.self_closing_tag,

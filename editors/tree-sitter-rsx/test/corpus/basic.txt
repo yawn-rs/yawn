@@ -5,14 +5,14 @@ use crate::x::Y;
 
 pub component Counter(step: Sig<i32>) {
     let count = signal(0);
-    view {
+    <view>
         <p class="a {count}" on:click={move || count.set(1)}>"n = {count}"</p>
         <Stepper step={step} />
         <input disabled>
         if count.get() > 1 { <b>"x"</b> } else if true { <u>"z"</u> } else { <i>"y"</i> }
         for x in xs.get() key x.id { <li>"{x}"</li> }
-    }
-    style { .a { color: red; } }
+        <style> .a { color: red; } </style>
+    </view>
 }
 
 ---
@@ -27,6 +27,7 @@ pub component Counter(step: Sig<i32>) {
         type: (rust_type)))
     (rust_setup)
     (view_block
+      (view_open)
       (start_tag
         (tag_name)
         (attribute
@@ -88,15 +89,18 @@ pub component Counter(step: Sig<i32>) {
           (interpolation
             (rust_expr)))
         (end_tag
-          (tag_name))))
-    (style_block
-      (css_content))))
+          (tag_name)))
+      (style_block
+        (style_open)
+        (css_content)
+        (style_close))
+      (view_close))))
 
 ==================
 parameters with lifetimes, generics and closures
 ==================
 component Wave(mut class: &'static str, rows: HashMap<String, Vec<u8>>, on_pick: Box<dyn Fn(u32) -> bool>,) {
-    view { <b /> }
+    <view> <b /> </view>
 }
 
 ---
@@ -115,8 +119,10 @@ component Wave(mut class: &'static str, rows: HashMap<String, Vec<u8>>, on_pick:
         name: (param_name)
         type: (rust_type)))
     (view_block
+      (view_open)
       (self_closing_tag
-        (tag_name)))))
+        (tag_name))
+      (view_close))))
 
 ==================
 a bare component keyword does not swallow what follows
@@ -126,7 +132,7 @@ use a::b;
 component
 
 pub component Card() {
-    view { <p>"x"</p> }
+    <view> <p>"x"</p> </view>
 }
 
 ---
@@ -138,12 +144,14 @@ pub component Card() {
     name: (component_name)
     (params)
     (view_block
+      (view_open)
       (start_tag
         (tag_name))
       (string
         (string_content))
       (end_tag
-        (tag_name)))))
+        (tag_name))
+      (view_close))))
 
 ==================
 generic component
@@ -153,7 +161,7 @@ where
     T: Clone,
     F: Fn(T) -> View,
 {
-    view { <ul /> }
+    <view> <ul /> </view>
 }
 
 ---
@@ -175,14 +183,16 @@ where
       (rust_type)
       (rust_type))
     (view_block
+      (view_open)
       (self_closing_tag
-        (tag_name)))))
+        (tag_name))
+      (view_close))))
 
 ==================
 attributes a component forwards
 ==================
 component Button(attrs: Attrs = Attrs::default()) {
-    view { <button {..attrs} class="b" /> <Button attr:type="submit" aria-label="x" /> }
+    <view> <button {..attrs} class="b" /> <Button attr:type="submit" aria-label="x" /> </view>
 }
 
 ---
@@ -195,6 +205,7 @@ component Button(attrs: Attrs = Attrs::default()) {
         name: (param_name)
         type: (rust_type)))
     (view_block
+      (view_open)
       (self_closing_tag
         (tag_name)
         (spread
@@ -212,4 +223,66 @@ component Button(attrs: Attrs = Attrs::default()) {
         (attribute
           name: (attribute_name)
           value: (string
-            (string_content)))))))
+            (string_content))))
+      (view_close))))
+
+==================
+short view and a scss style in it
+==================
+component Card() {
+    let gap = 1;
+    <>
+        <style lang="scss">
+            $a: 1rem;
+            .card { a { b: url(//x/y); } }
+        </style>
+        <p>"x"</p>
+    </>
+}
+
+---
+
+(source_file
+  (component
+    name: (component_name)
+    (params)
+    (rust_setup)
+    (view_block
+      (view_short_open)
+      (style_block
+        (style_open
+          (style_attribute
+            (attribute_name)
+            (lang_value)))
+        (css_content)
+        (style_close))
+      (start_tag
+        (tag_name))
+      (string
+        (string_content))
+      (end_tag
+        (tag_name))
+      (view_short_close))))
+
+==================
+a comparison in the setup is Rust
+==================
+component Card() {
+    let big = 1 < 2;
+    <view>
+        <b />
+    </view>
+}
+
+---
+
+(source_file
+  (component
+    name: (component_name)
+    (params)
+    (rust_setup)
+    (view_block
+      (view_open)
+      (self_closing_tag
+        (tag_name))
+      (view_close))))

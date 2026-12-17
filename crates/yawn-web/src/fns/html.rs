@@ -25,7 +25,7 @@ impl Html {
         &self.0
     }
 
-    /// Renders the markup `build` makes: the `view { .. }` that ends a server function
+    /// Renders the markup `build` makes: the `<view>` that ends a server function
     #[cfg(not(target_arch = "wasm32"))]
     pub fn render_with(build: impl FnOnce() -> crate::ui::View + 'static) -> Html {
         struct Built<F>(F);

@@ -1,6 +1,6 @@
 (comment) @comment
 
-["component" "pub" "view" "style" "if" "else" "for" "key" "where" "js"] @keyword
+["component" "pub" "if" "else" "for" "key" "where" "js"] @keyword
 
 (component name: (component_name) @type)
 (param name: (param_name) @variable.parameter)
@@ -26,3 +26,6 @@
 (js_captures ["(" ")"] @punctuation.bracket)
 ["<" ">" "</" "/>"] @punctuation.bracket
 ["(" ")" "{" "}"] @punctuation.bracket
+
+[(view_open) (view_close) (view_short_open) (view_short_close) (style_open) (style_close)] @tag
+(lang_value) @string

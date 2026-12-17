@@ -159,6 +159,34 @@ pub fn complete(
                     *it = item(text, *start, offset, &name, 10, None, insert);
                 }
             }
+            html.retain(|i| i["label"] != "style");
+            for (label, insert, doc) in [
+                (
+                    "style",
+                    "style>\n\t$0\n</style>",
+                    "styles limited to the elements of the component",
+                ),
+                (
+                    "style lang=\"scss\"",
+                    "style lang=\"scss\">\n\t$0\n</style>",
+                    "SCSS styles limited to the elements of the component",
+                ),
+                (
+                    "style lang=\"sass\"",
+                    "style lang=\"sass\">\n\t$0\n</style>",
+                    "Sass (indented) styles limited to the elements of the component",
+                ),
+            ] {
+                html.push(item(
+                    text,
+                    *start,
+                    offset,
+                    label,
+                    KIND_KEYWORD,
+                    Some(doc.into()),
+                    insert.into(),
+                ));
+            }
             if !html.iter().any(|i| i["label"] == "slot") {
                 html.push(item(
                     text,
@@ -369,6 +397,45 @@ pub fn complete(
         }
         Ctx::Class { start } => crate::tailwind::complete(text, *start, offset),
         Ctx::Css { .. } => html,
+        Ctx::BlockTag { start } => vec![
+            item(
+                text,
+                *start,
+                offset,
+                "view",
+                KIND_KEYWORD,
+                Some("the markup of the component".into()),
+                "view>\n\t$0\n</view>".into(),
+            ),
+            item(
+                text,
+                *start,
+                offset,
+                ">",
+                KIND_KEYWORD,
+                Some("the markup of the component, short for <view>".into()),
+                ">\n\t$0\n</>".into(),
+            ),
+        ],
+        Ctx::StyleAttr { start } => vec![item(
+            text,
+            *start,
+            offset,
+            "lang",
+            KIND_FIELD,
+            Some("the language of the styles".into()),
+            "lang=\"${1|css,scss,sass|}\"".into(),
+        )],
+        Ctx::StyleLang { start } => [
+            ("css", "plain CSS"),
+            ("scss", "SCSS, compiled to CSS"),
+            ("sass", "Sass indented syntax, compiled to CSS"),
+        ]
+        .iter()
+        .map(|(name, doc)| {
+            item(text, *start, offset, name, KIND_KEYWORD, Some((*doc).into()), (*name).into())
+        })
+        .collect(),
         Ctx::Rust | Ctx::None => Vec::new(),
     }
 }
@@ -379,7 +446,7 @@ mod tests {
 
     #[test]
     fn imported_names_from_use_lines() {
-        let src = "use yawn_router::{Link, Outlet as Slot};\nuse a::b::Router;\nuse std::fmt;\nuse x::*;\ncomponent A() { view { <b/> } }";
+        let src = "use yawn_router::{Link, Outlet as Slot};\nuse a::b::Router;\nuse std::fmt;\nuse x::*;\ncomponent A() { <view><b/></view> }";
         assert_eq!(imported_names(src), vec!["Link", "Router", "Slot"]);
     }
 

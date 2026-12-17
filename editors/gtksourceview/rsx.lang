@@ -94,6 +94,7 @@
 
     <context id="view-content">
       <include>
+        <context ref="style-block"/>
         <context ref="def:c-like-comment" style-ref="comment"/>
         <context ref="control"/>
         <context ref="open-tag"/>
@@ -103,21 +104,21 @@
     </context>
 
     <context id="view-block">
-      <start>\bview\s*\{</start>
-      <end>\}</end>
+      <start>&lt;(?:view)?&gt;</start>
+      <end>&lt;/(?:view)?&gt;</end>
       <include>
-        <context sub-pattern="0" where="start" style-ref="keyword"/>
-        <context sub-pattern="0" where="end" style-ref="bracket"/>
+        <context sub-pattern="0" where="start" style-ref="tag"/>
+        <context sub-pattern="0" where="end" style-ref="tag"/>
         <context ref="view-content"/>
       </include>
     </context>
 
     <context id="style-block">
-      <start>\bstyle\s*\{</start>
-      <end>\}</end>
+      <start>&lt;style(?:\s+lang="[a-z]*")?&gt;</start>
+      <end>&lt;/style&gt;</end>
       <include>
-        <context sub-pattern="0" where="start" style-ref="keyword"/>
-        <context sub-pattern="0" where="end" style-ref="bracket"/>
+        <context sub-pattern="0" where="start" style-ref="tag"/>
+        <context sub-pattern="0" where="end" style-ref="tag"/>
         <context ref="css:css"/>
       </include>
     </context>
@@ -126,7 +127,6 @@
     <context id="rsx">
       <include>
         <context ref="view-block"/>
-        <context ref="style-block"/>
         <context id="component">
           <match>\b(component)\s+([A-Z][A-Za-z0-9_]*)</match>
           <include>

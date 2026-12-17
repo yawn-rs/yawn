@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::blocks::{Block, Tag};
 use crate::diag::{Diagnostic, LineIndex};
 use crate::scan::{self, Kind};
 
@@ -146,6 +147,20 @@ fn takes_any_value(ty: &str, generics: &[String]) -> bool {
         && !["dyn", "impl", "Fn", "FnMut", "FnOnce"].iter().any(|w| scan::mentions(ty, w))
 }
 
+/// The `{` that starts the body of a component, after its props and `where` clause
+fn body_open(src: &str, from: usize) -> Option<usize> {
+    let mut j = from;
+    while j < src.len() {
+        let (kind, end) = scan::token(src, j).ok()?;
+        match kind {
+            Kind::Open(b'{') => return Some(j),
+            Kind::Open(_) => j = scan::find_close(src, j, src.len()).ok()? + 1,
+            _ => j = end,
+        }
+    }
+    None
+}
+
 pub fn headers(src: &str) -> Vec<Header> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -206,6 +221,11 @@ pub fn headers(src: &str) -> Vec<Header> {
                     doc: doc_above(src, i),
                 });
                 i = next;
+                if let Some(open) = body_open(src, next)
+                    && let Ok(close) = crate::blocks::body_close(src, open, src.len())
+                {
+                    i = close + 1;
+                }
                 continue;
             }
             _ => {}
@@ -419,22 +439,26 @@ fn parse_server_fn(src: &str, after_fn: usize, attr: FnAttr) -> Result<(ServerFn
         let t = &src[t.clone()];
         returns_view(t) || crate::ast::returns_html(t)
     });
-    let tail = if returns_html { tail_view(src, body_open + 1..body_close)? } else { None };
+    let tail = if returns_html { server_tail(src, body_open + 1..body_close)? } else { None };
     if tail.is_none() && ret.as_ref().is_some_and(|t| returns_view(&src[t.clone()])) {
         return Err(Diagnostic::new(
-            format!(
-                "server function `{name}` returns a `View` but does not end in `view {{ .. }}`"
-            ),
+            format!("server function `{name}` returns a `View` but does not end in `<view>`"),
             body_open..body_close + 1,
         )
-        .help("end the body with `view { <p>\"markup\"</p> }`"));
+        .help("end the body with `<view><p>\"markup\"</p></view>`"));
     }
     let view = match tail {
-        Some((kw, open, close)) => {
-            validate_block(src, body_open + 1..kw)?;
-            let mut p = Template { src, pos: open + 1, end: close };
+        Some(block) => {
+            validate_block(src, body_open + 1..block.start)?;
+            let mut p = Template {
+                src,
+                pos: block.content.start,
+                end: block.content.end,
+                style_ok: false,
+                style: None,
+            };
             let nodes = p.children(&Close::Eof)?;
-            Some(ServerView { setup: body_open + 1..kw, nodes })
+            Some(ServerView { setup: body_open + 1..block.start, nodes })
         }
         None => {
             validate_block(src, body_open + 1..body_close)?;
@@ -457,30 +481,78 @@ fn parse_server_fn(src: &str, after_fn: usize, attr: FnAttr) -> Result<(ServerFn
     ))
 }
 
-/// The `view { .. }` that ends a block: its keyword, `{` and `}`
-fn tail_view(src: &str, body: std::ops::Range<usize>) -> Result<Option<(usize, usize, usize)>> {
-    let mut found = None;
-    let mut cursor = body.start;
-    let mut depth = 0usize;
-    while cursor < body.end {
-        let (kind, end) = scan::token(&src[..body.end], cursor)?;
-        match kind {
-            Kind::Open(_) => depth += 1,
-            Kind::Close(_) => depth = depth.saturating_sub(1),
-            Kind::Ident if depth == 0 && &src[cursor..end] == "view" => {
-                let after = scan::skip_trivia(src, end, body.end)?;
-                if src[after..body.end].starts_with('{') {
-                    let close = scan::find_close(src, after, body.end)?;
-                    if scan::skip_trivia(src, close + 1, body.end)? == body.end {
-                        found = Some((cursor, after, close));
-                    }
-                }
-            }
-            _ => {}
+/// The body of a component or server function ends with one `<view>` (or `<>`) that is closed,
+/// takes no attributes and has nothing after it
+fn check_tail(src: &str, tail: &[Block], end: usize) -> Result<()> {
+    let mut at = tail.first().map_or(end, |b| b.start);
+    for (n, b) in tail.iter().enumerate() {
+        let name = if b.short { "<>" } else { "<view>" };
+        if b.tag == Tag::Style {
+            return Err(Diagnostic::new("`<style>` is not next to the view", b.open.clone())
+                .label("a style goes inside the view")
+                .help("write it in `<view>`, after the markup: `<view><div /><style>div { }</style></view>`"));
         }
-        cursor = end;
+        if !b.closed {
+            return Err(Diagnostic::new(format!("unclosed `{name}`"), b.open.clone())
+                .label(format!("expected `{}` before the end of the component", b.closing())));
+        }
+        if scan::skip_trivia(src, at, b.start)? != b.start {
+            return Err(Diagnostic::new("code between the blocks of a component", at..b.start)
+                .label("only a `<view>` can follow the setup code")
+                .help("put the code before the `<view>`"));
+        }
+        if tail[..n].iter().any(|o| o.tag == b.tag) {
+            return Err(Diagnostic::new("a component has one `<view>` block", b.open.clone()));
+        }
+        if let Some(a) = b.attrs.first() {
+            return Err(Diagnostic::new("`<view>` takes no attributes", a.name_span.clone()));
+        }
+        at = b.end;
     }
-    Ok(found)
+    if scan::skip_trivia(src, at, end)? != end {
+        return Err(Diagnostic::new("code after the view of a component", at..end)
+            .label("`<view>` ends the component")
+            .help("put the code before the `<view>`"));
+    }
+    Ok(())
+}
+
+fn style_lang(b: &Block) -> Result<StyleLang> {
+    let mut lang = StyleLang::Css;
+    for a in &b.attrs {
+        if a.name != "lang" {
+            return Err(Diagnostic::new(
+                format!("`<style>` has no attribute `{}`", a.name),
+                a.name_span.clone(),
+            )
+            .help("the only attribute is `lang`: `<style lang=\"scss\">`"));
+        }
+        let (Some(value), Some(span)) = (&a.value, &a.value_span) else {
+            return Err(Diagnostic::new("`lang` needs a value", a.name_span.clone())
+                .help("`<style lang=\"scss\">`"));
+        };
+        lang = match value.as_str() {
+            "css" => StyleLang::Css,
+            "scss" => StyleLang::Scss,
+            "sass" => StyleLang::Sass,
+            other => {
+                return Err(Diagnostic::new(
+                    format!("unknown style language `{other}`"),
+                    span.clone(),
+                )
+                .label("expected `css`, `scss` or `sass`"));
+            }
+        };
+    }
+    Ok(lang)
+}
+
+/// The `<view>` that ends the body of a server function
+fn server_tail(src: &str, body: std::ops::Range<usize>) -> Result<Option<Block>> {
+    let blocks = crate::blocks::find(src, body.start, body.end);
+    let Some(block) = blocks.into_iter().find(|b| b.tag == Tag::View) else { return Ok(None) };
+    check_tail(src, std::slice::from_ref(&block), body.end)?;
+    Ok(Some(block))
 }
 
 fn parse_component(src: &str, after_kw: usize) -> Result<(Component, usize)> {
@@ -572,62 +644,47 @@ fn parse_component(src: &str, after_kw: usize) -> Result<(Component, usize)> {
         )
         .label("component body expected here")
         .help(
-            "a component looks like `component Name(prop: Type) { setup code; view { <div /> } }`",
+            "a component looks like `component Name(prop: Type) { setup code; <view><div /></view> }`",
         ));
     }
     let open = i;
-    let close = scan::find_close(src, open, src.len())?;
+    let close = crate::blocks::body_close(src, open, src.len())?;
     let body = open + 1..close;
 
-    // `view { }` and an optional `style { }` end the body, in either order.
-    let mut blocks: Vec<(&str, usize, usize, usize)> = Vec::new(); // (keyword, kw, open, close)
-    let mut cursor = body.start;
-    let mut depth = 0usize;
-    while cursor < body.end {
-        let (kind, end) = scan::token(&src[..body.end], cursor)?;
-        match kind {
-            Kind::Open(_) => depth += 1,
-            Kind::Close(_) => depth = depth.saturating_sub(1),
-            Kind::Ident if depth == 0 && matches!(&src[cursor..end], "view" | "style") => {
-                let after = scan::skip_trivia(src, end, body.end)?;
-                if src[after..body.end].starts_with('{') {
-                    let bclose = scan::find_close(src, after, body.end)?;
-                    blocks.push((
-                        if &src[cursor..end] == "view" { "view" } else { "style" },
-                        cursor,
-                        after,
-                        bclose,
-                    ));
-                }
-            }
-            _ => {}
-        }
-        cursor = end;
-    }
-    // Keep only blocks that form the tail of the body.
-    let mut tail: Vec<(&str, usize, usize, usize)> = Vec::new();
-    let mut limit = body.end;
-    for blk in blocks.iter().rev() {
-        if scan::skip_trivia(src, blk.3 + 1, limit)? == limit {
-            tail.push(*blk);
-            limit = blk.1;
-        }
-    }
-    tail.reverse();
-    let Some(&(_, vkw, vopen, vclose)) = tail.iter().find(|b| b.0 == "view") else {
+    // a `<view>` (or `<>`) ends the body; an optional `<style>` stands in it.
+    let tail = crate::blocks::find(src, body.start, body.end);
+    let Some(first) = tail.first() else {
         return Err(Diagnostic::new(
-            format!("component `{name}` has no `view {{ ... }}` block"),
+            format!("component `{name}` has no `<view>` block"),
             name_span.clone(),
         )
-        .label("missing `view`")
-        .help("end the component body with `view { <div>\"hello\"</div> }`"));
+        .label("missing `<view>`")
+        .help("end the component body with `<view><div>\"hello\"</div></view>`"));
     };
-    let style = tail.iter().find(|b| b.0 == "style").map(|b| b.2 + 1..b.3);
-    let setup = body.start..tail[0].1;
+    check_tail(src, &tail, body.end)?;
+    let Some(view_block) = tail.iter().find(|b| b.tag == Tag::View) else {
+        return Err(Diagnostic::new(
+            format!("component `{name}` has no `<view>` block"),
+            name_span.clone(),
+        )
+        .label("missing `<view>`")
+        .help("end the component body with `<view><div>\"hello\"</div></view>`"));
+    };
+    let setup = body.start..first.start;
     validate_block(src, setup.clone())?;
-    let _ = vkw;
-    let mut p = Template { src, pos: vopen + 1, end: vclose };
+    let mut p = Template {
+        src,
+        pos: view_block.content.start,
+        end: view_block.content.end,
+        style_ok: true,
+        style: None,
+    };
     let view = p.children(&Close::Eof)?;
+    let style = p.style.as_ref().map(|b| b.content.clone());
+    let style_lang = match &p.style {
+        Some(b) => style_lang(b)?,
+        None => StyleLang::Css,
+    };
     Ok((
         Component {
             name,
@@ -639,6 +696,7 @@ fn parse_component(src: &str, after_kw: usize) -> Result<(Component, usize)> {
             setup,
             view,
             style,
+            style_lang,
         },
         close + 1,
     ))
@@ -928,6 +986,8 @@ struct Template<'a> {
     src: &'a str,
     pos: usize,
     end: usize,
+    style_ok: bool,
+    style: Option<Block>,
 }
 
 impl Template<'_> {
@@ -986,6 +1046,35 @@ impl Template<'_> {
                         .label("there is no open tag to close here")),
                     };
                 }
+                b'<' if self.at_style() => {
+                    let at = self.pos;
+                    let block =
+                        crate::blocks::open_at(self.src, at, self.end).ok_or_else(|| {
+                            Diagnostic::new("malformed `<style>` tag", at..at + 6)
+                                .help("attributes are written `lang=\"scss\"`")
+                        })?;
+                    if !(self.style_ok && matches!(close, Close::Eof)) {
+                        return Err(Diagnostic::new(
+                            "`<style>` stands directly in `<view>`",
+                            block.open.clone(),
+                        )
+                        .label(
+                            "not inside an element, `if` or `for`, and not in a server function",
+                        ));
+                    }
+                    if !block.closed {
+                        return Err(Diagnostic::new("unclosed `<style>`", block.open.clone())
+                            .label("expected `</style>` before the end of the view"));
+                    }
+                    if self.style.is_some() {
+                        return Err(Diagnostic::new(
+                            "a component has one `<style>` block",
+                            block.open.clone(),
+                        ));
+                    }
+                    self.pos = block.end;
+                    self.style = Some(block);
+                }
                 b'<' => nodes.push(self.element()?),
                 b'"' => nodes.push(Node::Text(self.text()?)),
                 b'{' => {
@@ -1031,6 +1120,12 @@ impl Template<'_> {
                 }
             }
         }
+    }
+
+    fn at_style(&self) -> bool {
+        self.src[self.pos + 1..self.end]
+            .strip_prefix("style")
+            .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-'))
     }
 
     fn tag_name(&self, at: usize) -> Result<(String, usize)> {

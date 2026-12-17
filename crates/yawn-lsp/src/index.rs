@@ -27,6 +27,9 @@ impl Index {
         }
         let mut found = Vec::new();
         walk(&root.join("src"), &mut found);
+        for lib in yawn_rsx::project::libraries(root) {
+            walk(&lib.join("src"), &mut found);
+        }
         for p in found {
             if !self.files.contains_key(&p)
                 && let Ok(text) = fs::read_to_string(&p)
@@ -105,7 +108,7 @@ mod tests {
     #[test]
     fn reads_headers_even_when_the_view_is_broken() {
         let mut ix = Index::default();
-        ix.set("a.rsx".into(), "component Card(title: &'static str, n: Sig<i32>) {\n view { <p> }\n}\ncomponent B() { view { <b/> } }");
+        ix.set("a.rsx".into(), "component Card(title: &'static str, n: Sig<i32>) {\n <view><p></view>\n}\ncomponent B() { <view><b/></view> }");
         let card = ix.find("Card").unwrap();
         assert_eq!(
             card.params,
@@ -117,7 +120,7 @@ mod tests {
     #[test]
     fn keeps_the_doc_comment_above_a_component() {
         let mut ix = Index::default();
-        ix.set("a.rsx".into(), "/// First line\n/// second\npub component Card() {\n view { <p/> }\n}\n// plain\ncomponent B() { view { <b/> } }\n\n/// detached\n\ncomponent C() { view { <b/> } }\n/// one\ncomponent D() { view { <b/> } }");
+        ix.set("a.rsx".into(), "/// First line\n/// second\npub component Card() {\n <view><p/></view>\n}\n// plain\ncomponent B() { <view><b/></view> }\n\n/// detached\n\ncomponent C() { <view><b/></view> }\n/// one\ncomponent D() { <view><b/></view> }");
         assert_eq!(ix.find("Card").unwrap().doc, "First line\nsecond");
         assert_eq!(ix.find("B").unwrap().doc, "");
         assert_eq!(ix.find("C").unwrap().doc, "");

@@ -45,7 +45,11 @@ fn install_gen(
     } else {
         root.join(project::OUT_DIR).join(format!("{stem}.rs"))
     };
-    let rust = if is_entry { project::client_root(root, &rust) } else { rust };
+    let rust = if is_entry {
+        apply_split_reexports(root, project::client_root(root, &rust))
+    } else {
+        rust
+    };
     let guri = Url::from_file_path(&gen_path).ok()?;
     let g = doc.r#gen.get_or_insert_with(|| Gen {
         uri: guri.clone(),
@@ -60,6 +64,81 @@ fn install_gen(
     let out = (g.uri.clone(), g.version, rust, g.opened);
     g.opened = true;
     Some(out)
+}
+
+/// Keeps the split-crate re-exports written by `compile_project` into `.yawn/client.rs` when
+/// `yawn-lsp` sends an in-memory `client.rs` update to rust-analyzer. Without this, split modules
+/// moved out of `rsx/modules.rs` (such as `routes` or `ui`) disappear from rust-analyzer's view.
+fn apply_split_reexports(root: &Path, client: String) -> String {
+    let Ok(disk) = std::fs::read_to_string(root.join(project::CLIENT_ROOT)) else {
+        return client;
+    };
+    apply_split_reexports_from(&disk, client)
+}
+
+fn apply_split_reexports_from(disk: &str, client: String) -> String {
+    const MARKER: &str = "yawn::client!(App);";
+    let (head, tail) = match disk.split_once(MARKER) {
+        Some((h, t)) => (h, t.trim_start_matches(['\r', '\n'])),
+        None => (disk, ""),
+    };
+    let mut reexports: HashMap<&str, &str> = HashMap::new();
+    for line in head.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("pub use yawn_split_")
+            && let Some((_, name)) = rest.trim_end_matches(';').rsplit_once("::")
+        {
+            reexports.insert(name, t);
+        }
+    }
+    if reexports.is_empty() && tail.is_empty() {
+        return client;
+    }
+    let mut lines: Vec<String> = client.lines().map(str::to_string).collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if let Some(after) = line.strip_prefix("#[path = \"").and_then(|r| r.split_once("\"]")) {
+            let rest = after.1.trim();
+            if !rest.is_empty() {
+                let name = rest
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| rest.strip_prefix("pub "))
+                    .unwrap_or(rest)
+                    .strip_prefix("mod ")
+                    .and_then(|r| r.strip_suffix(';'))
+                    .map(str::trim);
+                if let Some(reexport) = name.and_then(|n| reexports.get(n)) {
+                    lines[i] = (*reexport).to_string();
+                }
+            } else if let Some(next) = lines.get(i + 1) {
+                let name = next
+                    .trim()
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| next.trim().strip_prefix("pub "))
+                    .unwrap_or(next.trim())
+                    .strip_prefix("mod ")
+                    .and_then(|r| r.strip_suffix(';'))
+                    .map(str::trim);
+                if let Some(reexport) = name.and_then(|n| reexports.get(n)) {
+                    lines[i] = (*reexport).to_string();
+                    lines[i + 1] = String::new();
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    if !tail.is_empty() {
+        out.push_str(tail);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn recover_empty_expressions(
@@ -105,6 +184,9 @@ struct Doc {
 
 enum Pending {
     Init,
+    /// Hover on a component tag answered for another place (the `use` that imports it): the popup
+    /// stays at the tag
+    TagHover(Range),
     /// Code actions of rust-analyzer plus ours
     CodeAction(Url, Vec<Value>),
     ActionResolve,
@@ -534,6 +616,14 @@ impl Server {
         {
             return;
         }
+        if r.method == "textDocument/hover"
+            && let Some(name) =
+                self.docs.get(&uri).and_then(|d| component_name_at(&d.text.s, offset))
+            && self.index.find(&name).is_none()
+            && self.tag_hover_via_ra(&uri, &r, pos, offset, &name)
+        {
+            return;
+        }
         let Some(doc) = self.docs.get(&uri) else {
             return self.respond(r.id, Value::Null);
         };
@@ -561,7 +651,7 @@ impl Server {
                 };
                 json!({"isIncomplete": true, "items": items})
             } else if r.method == "textDocument/completion" {
-                let html = self.web_items(&ctx, &src, pos);
+                let html = self.web_items(&ctx, &src, pos, offset);
                 let imports = self.component_imports(&uri);
                 Value::Array(complete::complete(&ctx, &text, offset, &self.index, html, &imports))
             } else {
@@ -672,10 +762,24 @@ impl Server {
             .unwrap_or(Value::Null)
     }
 
-    fn web_items(&mut self, ctx: &Ctx, src: &str, pos: Position) -> Option<Vec<Value>> {
+    fn web_items(
+        &mut self,
+        ctx: &Ctx,
+        src: &str,
+        pos: Position,
+        offset: usize,
+    ) -> Option<Vec<Value>> {
         let (op, text) = match ctx {
-            Ctx::Css { .. } => ("cssComplete", mask::css(src)),
-            Ctx::Rust | Ctx::None | Ctx::Class { .. } => return None,
+            Ctx::Css { .. } => (
+                if mask::css_service_lang(src) == "scss" { "scssComplete" } else { "cssComplete" },
+                mask::css_service(src),
+            ),
+            Ctx::Rust
+            | Ctx::None
+            | Ctx::Class { .. }
+            | Ctx::BlockTag { .. }
+            | Ctx::StyleAttr { .. }
+            | Ctx::StyleLang { .. } => return None,
             _ => ("htmlComplete", mask::html(src)),
         };
         let r = self.web()?.call(
@@ -685,7 +789,17 @@ impl Server {
             pos.character,
             std::time::Duration::from_secs(5),
         )?;
-        r.as_array().cloned()
+        let mut items = r.as_array().cloned()?;
+        if matches!(ctx, Ctx::Css { .. }) && mask::in_sass(src, offset) {
+            for it in &mut items {
+                for path in ["/textEdit/newText", "/insertText"] {
+                    if let Some(Value::String(t)) = it.pointer_mut(path) {
+                        *t = t.trim_end_matches(';').to_string();
+                    }
+                }
+            }
+        }
+        Some(items)
     }
 
     fn hover_non_rust(&mut self, ctx: &Ctx, src: &str, pos: Position, offset: usize) -> Value {
@@ -696,7 +810,10 @@ impl Server {
             return component_hover(h);
         }
         let (op, text) = match ctx {
-            Ctx::Css { .. } => ("cssHover", mask::css(src)),
+            Ctx::Css { .. } => (
+                if mask::css_service_lang(src) == "scss" { "scssHover" } else { "cssHover" },
+                mask::css_service(src),
+            ),
             Ctx::Tag { .. } | Ctx::Attr { .. } | Ctx::Event { .. } => {
                 ("htmlHover", mask::html(src))
             }
@@ -732,9 +849,12 @@ impl Server {
             let found = if css.trim().is_empty() {
                 None
             } else {
-                self.web().and_then(|w| {
-                    w.call("cssDiagnostics", &css, 0, 0, std::time::Duration::from_secs(2))
-                })
+                let op = if mask::css_lang(&src) == "scss" {
+                    "scssDiagnostics"
+                } else {
+                    "cssDiagnostics"
+                };
+                self.web().and_then(|w| w.call(op, &css, 0, 0, std::time::Duration::from_secs(2)))
             };
             found
                 .and_then(|v| serde_json::from_value::<Vec<Diagnostic>>(v).ok())
@@ -912,6 +1032,52 @@ impl Server {
             method: "textDocument/publishDiagnostics".into(),
             params: json!({"uri": uri, "diagnostics": []}),
         }));
+    }
+
+    /// Hover on a component that is not written in `.rsx` (a struct of a crate, `Router`): what
+    /// rust-analyzer says about it, asked at the tag in the generated code, or else at the `use` that
+    /// brings the name in
+    fn tag_hover_via_ra(
+        &mut self,
+        uri: &Url,
+        r: &Request,
+        pos: Position,
+        offset: usize,
+        name: &str,
+    ) -> bool {
+        if self.ra_in.is_none() {
+            return false;
+        }
+        let Some(doc) = self.docs.get(uri) else {
+            return false;
+        };
+        let Some(g) = doc.r#gen.as_ref() else {
+            return false;
+        };
+        let mut candidates = vec![pos];
+        if let Some(at) = use_of(&doc.text.s, name) {
+            candidates.push(doc.text.position(at));
+        }
+        let Some(gp) =
+            candidates.into_iter().find_map(|p| src_to_gen(&g.map, &doc.text, &g.text, p))
+        else {
+            return false;
+        };
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let src = &doc.text.s;
+        let from = src[..offset].rfind(|c: char| !word(c)).map_or(0, |n| n + 1);
+        let to = src[offset..].find(|c: char| !word(c)).map_or(src.len(), |n| offset + n);
+        let range = Range::new(doc.text.position(from), doc.text.position(to));
+        let mut params = r.params.clone();
+        params["textDocument"]["uri"] = json!(g.uri);
+        params["position"] = json!(gp);
+        self.pending.insert(r.id.clone(), Pending::TagHover(range));
+        self.send_ra(Message::Request(Request {
+            id: r.id.clone(),
+            method: r.method.clone(),
+            params,
+        }));
+        true
     }
 
     fn prop_hover(
@@ -1285,6 +1451,11 @@ impl Server {
                 res
             }
             Pending::Hover(uri) => {
+                if res.pointer("/contents/value").and_then(Value::as_str)
+                    == Some("```rust\n{unknown}\n```")
+                {
+                    return Value::Null;
+                }
                 if let (Some(doc), Some(range)) = (self.docs.get(&uri), res.get("range").cloned())
                     && let Some(g) = &doc.r#gen
                 {
@@ -1297,6 +1468,12 @@ impl Server {
                             res.as_object_mut().map(|o| o.remove("range"));
                         }
                     }
+                }
+                res
+            }
+            Pending::TagHover(range) => {
+                if res.is_object() {
+                    res["range"] = json!(range);
                 }
                 res
             }
@@ -1534,6 +1711,27 @@ mod project_rust_tests {
     }
 }
 
+/// Where `name` is imported by a `use` of the file
+fn use_of(src: &str, name: &str) -> Option<usize> {
+    let mut at = 0;
+    for line in src.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") {
+            let mut from = 0;
+            while let Some(n) = line[from..].find(name) {
+                let (a, b) = (from + n, from + n + name.len());
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                if !line[..a].ends_with(word) && !line[b..].starts_with(word) {
+                    return Some(at + a);
+                }
+                from = b;
+            }
+        }
+        at += line.len();
+    }
+    None
+}
+
 fn component_name_at(src: &str, offset: usize) -> Option<String> {
     let offset = offset.min(src.len());
     let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -1569,5 +1767,45 @@ mod hover_tests {
         assert_eq!(component_name_at(src, 23).as_deref(), Some("Test"));
         assert_eq!(component_name_at(src, 2), None);
         assert_eq!(component_name_at(src, 12), None);
+    }
+
+    #[test]
+    fn finds_the_use_that_imports_a_name() {
+        let src = "use a::b;\nuse yawn_router::{Link, Router};\ncomponent X() {}\n";
+        let at = super::use_of(src, "Router").unwrap();
+        assert_eq!(&src[at..at + 6], "Router");
+        assert!(at > src.find("yawn_router").unwrap());
+        assert_eq!(super::use_of(src, "Rout"), None);
+        assert_eq!(super::use_of(src, "X"), None);
+    }
+
+    #[test]
+    fn preserves_split_reexports_in_client_root() {
+        let disk = concat!(
+            "pub use yawn_split_app_layer0::i18n;\n",
+            "fn body() {}\n",
+            "#[cfg(not(target_arch = \"wasm32\"))]\n",
+            "pub use yawn_split_app_layer5::server;\n",
+            "\n",
+            "include!(\"rsx/modules.rs\");\n",
+            "\n",
+            "#[cfg(target_arch = \"wasm32\")]\n",
+            "yawn::client!(App);\n",
+            "pub use yawn_split_app_layer10::routes;\n",
+            "pub use yawn_split_app_layer10_2::ui;\n",
+        );
+        let generated = concat!(
+            "#[path = \"/p/src/i18n.rs\"] mod i18n;\n",
+            "fn body() {}\n",
+            "#[cfg(not(target_arch = \"wasm32\"))]\n",
+            "#[path = \"/p/src/server.rs\"]\n",
+            "pub mod server;\n",
+            "include!(\"rsx/modules.rs\");\n",
+            "\n",
+            "#[cfg(target_arch = \"wasm32\")]\n",
+            "yawn::client!(App);\n",
+        );
+        let out = super::apply_split_reexports_from(disk, generated.to_string());
+        assert_eq!(out, disk);
     }
 }

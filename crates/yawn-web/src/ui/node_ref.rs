@@ -59,7 +59,7 @@ impl Element {
 ///         input.focus();
 ///     }
 /// });
-/// view { <input ref={input} /> }
+/// <view><input ref={input} /></view>
 /// ```
 #[derive(Clone, Copy)]
 pub struct NodeRef(Sig<Option<NodeId>>);

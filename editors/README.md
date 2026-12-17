@@ -30,10 +30,10 @@
   (definition, references...) whose target is a generated module, translated to the `.rsx` file. The
   editor's own rust-analyzer still lists the generated file as well. It starts rust-analyzer only when
   a `Yawn.toml` project is found below the opened folder, so other Rust projects are unaffected.
-* **Typing**: `>` after `<div>` inserts `</div>` (not for void tags or `/>`), and Enter between `<div>` and
+* **Typing**: `>` after `<div>` inserts `</div>` (not for void tags or `/>`; `<view>`, `<style>` and `<>` of a component are closed too), and Enter between `<div>` and
   `</div>` opens an indented line (`textDocument/onTypeFormatting`).
-* **CSS**: `style { ... }` in a component is CSS limited to that component's elements (collected into `/pkg/rsx.css`); `:global(...)` leaves a selector alone.
-  `vscode-css-languageservice` completes, shows hover and lints it (diagnostics).
+* **CSS**: `<style>` in the `<view>` of a component is CSS limited to that component's elements (collected into `/pkg/rsx.css`); `:global(...)` leaves a selector alone.
+  `vscode-css-languageservice` completes, shows hover and lints it (diagnostics). `<style lang="scss">` is SCSS, completed and linted by the SCSS service of the same package, and `lang="sass"` is the indented syntax, turned into SCSS for the same service (braces and semicolons are added at the ends of lines), so it is completed and hovered the same way; its errors come from the compiler. `<style>`, `<view>` and the `lang` value are completed too.
   Both services run in a small Node helper (`crates/yawn-lsp/web`, bundled into `dist/web.cjs` and
   embedded in the binary). Node.js (or Bun) must be installed; `YAWN_NODE` overrides the path. Without
   it only Rust and the Yawn-specific completions work (the trace log says so).

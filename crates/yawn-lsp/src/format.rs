@@ -85,15 +85,17 @@ mod tests {
         if rustfmt("fn a(){}").is_none() {
             return; // no rustfmt on this machine
         }
-        let src = "use  a::{b,c};\ncomponent A() {\n    let x   =  1 ;\n    let y=x+1;\n    view {\n        <p   class=\"a\">{x}</p>\n    }\n}\n";
+        let src = "use  a::{b,c};\ncomponent A() {\n    let x   =  1 ;\n    let y=x+1;\n    <view>\n        <p   class=\"a\">{x}</p>\n    </view>\n}\n";
         let out = apply(src);
         assert!(out.contains("use a::{b, c};"), "{out}");
-        assert!(out.contains("    let x = 1;\n    let y = x + 1;\n    view {"), "{out}");
+        assert!(out.contains("    let x = 1;\n    let y = x + 1;\n    <view>"), "{out}");
         assert!(out.contains("<p   class=\"a\">{x}</p>"), "{out}");
     }
 
     #[test]
     fn unparseable_code_is_left_alone() {
-        assert!(apply("component A() {\n    let x =\n    view { <b/> }\n}\n").contains("let x ="));
+        assert!(
+            apply("component A() {\n    let x =\n    <view><b/></view>\n}\n").contains("let x =")
+        );
     }
 }

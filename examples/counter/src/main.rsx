@@ -1,7 +1,7 @@
 component App() {
     let count = signal(0);
 
-    view {
+    <view>
         <main class="card">
             <p class="count">{count}</p>
             <div class="row">
@@ -9,5 +9,5 @@ component App() {
                 <button class="btn primary" on:click={move || count.update(|n| *n += 1)}>"+"</button>
             </div>
         </main>
-    }
+    </view>
 }
