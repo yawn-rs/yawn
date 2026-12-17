@@ -7,6 +7,7 @@ mod format;
 mod index;
 mod js;
 mod mask;
+mod mirror;
 mod ontype;
 mod position;
 pub mod server;

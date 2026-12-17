@@ -2,6 +2,7 @@ use crate::complete;
 use crate::context::{Ctx, context};
 use crate::index::Index;
 use crate::mask;
+use crate::mirror;
 use crate::position::{Text, gen_to_src, src_to_gen};
 use crate::trace::{self, trace};
 use crate::web::Web;
@@ -210,12 +211,15 @@ enum Pending {
         offset: usize,
     },
     Hover(Url),
+    /// Hover for a `.rs` file of the project: only rewrites links and hover actions pointing into
+    /// generated/mirror files
+    RsHover,
     /// rust-analyzer's status for a `.rs` file of the project, written to the log (not sent to the
     /// editor)
     Status,
     /// `completionItem/resolve`: auto-import edits arrive here, in generated-file coordinates
     Resolve(Url),
-    Locations,
+    Locations(Option<Url>),
 }
 
 struct Server {
@@ -513,6 +517,18 @@ impl Server {
                     params: json!({"textDocument": {"uri": uri}}),
                 }));
             }
+            if matches!(
+                r.method.as_str(),
+                "textDocument/definition"
+                    | "textDocument/typeDefinition"
+                    | "textDocument/declaration"
+                    | "textDocument/implementation"
+                    | "textDocument/references"
+            ) {
+                self.pending.insert(r.id.clone(), Pending::Locations(None));
+            } else if r.method == "textDocument/hover" {
+                self.pending.insert(r.id.clone(), Pending::RsHover);
+            }
             return self.send_ra(Message::Request(r));
         }
         let locations = matches!(
@@ -696,8 +712,8 @@ impl Server {
             | "textDocument/declaration"
             | "textDocument/implementation"
             | "textDocument/references"
-            | "textDocument/documentHighlight" => Pending::Locations,
-            _ => Pending::Locations,
+            | "textDocument/documentHighlight" => Pending::Locations(Some(uri.clone())),
+            _ => Pending::Locations(Some(uri.clone())),
         };
         let mapped = (|| {
             if !rust_methods.contains(&r.method.as_str()) || !matches!(ctx, Ctx::Rust) {
@@ -1469,19 +1485,27 @@ impl Server {
                         }
                     }
                 }
+                self.rewrite_hover(&mut res);
+                res
+            }
+            Pending::RsHover => {
+                self.rewrite_hover(&mut res);
                 res
             }
             Pending::TagHover(range) => {
                 if res.is_object() {
                     res["range"] = json!(range);
+                    self.rewrite_hover(&mut res);
                 }
                 res
             }
             Pending::Init | Pending::Status => res,
-            Pending::Locations => {
+            Pending::Locations(origin) => {
                 match &mut res {
-                    Value::Array(a) => a.iter_mut().for_each(|l| self.map_location(l)),
-                    Value::Object(_) => self.map_location(&mut res),
+                    Value::Array(a) => {
+                        a.iter_mut().for_each(|l| self.map_location(l, origin.as_ref()))
+                    }
+                    Value::Object(_) => self.map_location(&mut res, origin.as_ref()),
                     _ => {}
                 }
                 res
@@ -1489,12 +1513,103 @@ impl Server {
         }
     }
 
-    fn map_location(&self, loc: &mut Value) {
+    fn rewrite_hover(&self, res: &mut Value) {
+        if let Some(Value::String(md)) = res.pointer_mut("/contents/value") {
+            *md = mirror::rewrite_links(md, &mut |url| self.relink(url));
+        }
+        if let Some(Value::Array(actions)) = res.get_mut("actions") {
+            for group in actions {
+                if let Some(Value::Array(cmds)) = group.get_mut("commands") {
+                    for cmd in cmds {
+                        if let Some(Value::Array(args)) = cmd.get_mut("arguments") {
+                            for arg in args {
+                                if arg.is_object() {
+                                    self.map_location(arg, None);
+                                } else if let Some(arr) = arg.as_array_mut() {
+                                    arr.iter_mut().for_each(|l| self.map_location(l, None));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn text_of(&self, uri: &Url) -> Option<Text> {
+        match self.docs.get(uri) {
+            Some(d) => Some(Text::new(d.text.s.clone())),
+            None => Some(Text::new(std::fs::read_to_string(uri.to_file_path().ok()?).ok()?)),
+        }
+    }
+
+    /// A `file://` link of a hover that points into generated code, as a link into what the
+    /// user wrote
+    fn relink(&self, link: &str) -> Option<String> {
+        let (base, at) = mirror::split_fragment(link);
+        let url = Url::parse(base).ok()?;
+        if let Some(src) = url.to_file_path().ok().and_then(|p| mirror::source_of(&p)) {
+            let to = Url::from_file_path(&src).ok()?;
+            let Some((line, col)) = at else { return Some(to.to_string()) };
+            let (mirror_text, src_text) = (self.text_of(&url)?, self.text_of(&to)?);
+            let p = Position::new(line, col);
+            let r = mirror::range_in_source(&mirror_text, &src_text, Range::new(p, p));
+            return Some(mirror::with_fragment(to.as_str(), r.start));
+        }
+        let (rsx, map, gen_text, src_text) = self.resolve_generated(&url)?;
+        let Some((line, col)) = at else { return Some(rsx.to_string()) };
+        let (p, _) = gen_to_src(&map, &gen_text, &src_text, Position::new(line, col))?;
+        Some(mirror::with_fragment(rsx.as_str(), p))
+    }
+
+    fn map_location(&self, loc: &mut Value, origin: Option<&Url>) {
+        if let Some(orig_uri) = origin
+            && let Some(r) = loc
+                .get("originSelectionRange")
+                .cloned()
+                .and_then(|r| serde_json::from_value::<Range>(r).ok())
+            && let Some(doc) = self.docs.get(orig_uri)
+            && let Some(g) = &doc.r#gen
+        {
+            match map_range(r, g, &doc.text) {
+                Some(mapped) => loc["originSelectionRange"] = json!(mapped),
+                None => {
+                    loc.as_object_mut().map(|o| o.remove("originSelectionRange"));
+                }
+            }
+        }
         let uri_key = if loc.get("targetUri").is_some() { "targetUri" } else { "uri" };
         let Some(uri) = loc.get(uri_key).and_then(Value::as_str).and_then(|u| Url::parse(u).ok())
         else {
             return;
         };
+        if let Some(src) = uri.to_file_path().ok().and_then(|p| mirror::source_of(&p))
+            && let Ok(to) = Url::from_file_path(&src)
+            && let (Some(mirror_text), Some(src_text)) = (self.text_of(&uri), self.text_of(&to))
+        {
+            loc[uri_key] = json!(to);
+            for key in ["range", "targetRange", "targetSelectionRange"] {
+                if let Some(r) =
+                    loc.get(key).cloned().and_then(|r| serde_json::from_value::<Range>(r).ok())
+                {
+                    loc[key] = json!(mirror::range_in_source(&mirror_text, &src_text, r));
+                }
+            }
+            // Per LSP spec, `targetRange` must enclose `targetSelectionRange`.
+            if let (Some(tr), Some(tsr)) = (
+                loc.get("targetRange")
+                    .cloned()
+                    .and_then(|r| serde_json::from_value::<Range>(r).ok()),
+                loc.get("targetSelectionRange")
+                    .cloned()
+                    .and_then(|r| serde_json::from_value::<Range>(r).ok()),
+            ) {
+                let start = if tr.start <= tsr.start { tr.start } else { tsr.start };
+                let end = if tr.end >= tsr.end { tr.end } else { tsr.end };
+                loc["targetRange"] = json!(Range::new(start, end));
+            }
+            return;
+        }
         let Some((rsx_uri, map, gen_text, src_text)) = self.resolve_generated(&uri) else {
             return;
         };
@@ -1513,7 +1628,7 @@ impl Server {
             }
         };
         loc[uri_key] = json!(rsx_uri);
-        for key in ["range", "targetRange", "targetSelectionRange", "originSelectionRange"] {
+        for key in ["range", "targetRange", "targetSelectionRange"] {
             conv(loc, key);
         }
     }

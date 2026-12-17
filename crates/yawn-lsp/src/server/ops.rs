@@ -463,7 +463,7 @@ impl Server {
                                             || !u.path().contains("/.yawn/")
                                     });
                                 if keep {
-                                    self.map_location(&mut loc);
+                                    self.map_location(&mut loc, None);
                                     part["location"] = loc;
                                 } else {
                                     part.as_object_mut().map(|o| o.remove("location"));
@@ -559,7 +559,7 @@ impl Server {
                         .and_then(|u| Url::parse(u).ok())
                         .is_some_and(|u| self.resolve_generated(&u).is_some());
                     if generated {
-                        self.map_location(&mut l);
+                        self.map_location(&mut l, None);
                         out.push(l);
                     }
                 }
