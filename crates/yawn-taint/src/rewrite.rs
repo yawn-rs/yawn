@@ -29,6 +29,7 @@ pub struct Output {
     pub text: String,
     pub names: BTreeSet<String>,
     pub stubs: Vec<String>,
+    pub lifts: Vec<String>,
 }
 
 pub fn transform(text: &str, taint: &Taint) -> Option<Output> {
@@ -50,7 +51,7 @@ pub fn transform(text: &str, taint: &Taint) -> Option<Output> {
     for e in &edits {
         s.push_str(&text[at..e.at]);
         s.push_str(&e.text);
-        at = e.at;
+        at = e.end;
     }
     s.push_str(&text[at..]);
     out.text = s;
@@ -59,6 +60,7 @@ pub fn transform(text: &str, taint: &Taint) -> Option<Output> {
 
 struct Edit {
     at: usize,
+    end: usize,
     order: u8,
     text: String,
 }
@@ -599,20 +601,37 @@ impl<'a> Cx<'a> {
             else {
                 continue;
             };
+            if let Verdict::Lift { server: srv, client: cli, server_items, logs } = server {
+                out.lifts.extend(logs);
+                let mut replacement =
+                    format!("{} {}", gate_items(srv, NOT_WASM), gate_items(cli, WASM),);
+                if !server_items.is_empty() {
+                    replacement.push(' ');
+                    replacement.push_str(&one_line(server_items));
+                }
+                edits.push(Edit { at: a, end: b, order: 0, text: replacement });
+                continue;
+            }
             let gate = match (&server, &client) {
                 (Verdict::Change(_), Verdict::Change(_)) => NEVER,
                 (Verdict::Change(_), Verdict::Keep) => NOT_WASM,
                 _ => WASM,
             };
-            edits.push(Edit { at: a, order: 0, text: format!("{gate} ") });
+            edits.push(Edit { at: a, end: a, order: 0, text: format!("{gate} ") });
             if let Verdict::Change(Some(stub)) = server {
                 out.stubs.push(item_name(item));
-                edits.push(Edit { at: b, order: 1, text: format!(" {}", gate_items(stub, WASM)) });
+                edits.push(Edit {
+                    at: b,
+                    end: b,
+                    order: 1,
+                    text: format!(" {}", gate_items(stub, WASM)),
+                });
             }
             if let Verdict::Change(Some(stub)) = client {
                 out.stubs.push(item_name(item));
                 edits.push(Edit {
                     at: b,
+                    end: b,
                     order: 2,
                     text: format!(" {}", gate_items(stub, NOT_WASM)),
                 });
@@ -883,6 +902,41 @@ impl<'a> Cx<'a> {
         }
         let header = t.changed;
         ch |= t.changed;
+        // Component body (`impl Comp { pub fn __yawn_body(self) -> ::yawn::ui::View }`):
+        // instead of replacing the whole component with `trap()` on wasm32, automatically lift
+        // the server-tainted subgraph via Escape-Edge Cut.
+        if !self.taint.client_side
+            && i.trait_.is_none()
+            && !header
+            && i.items.len() == 1
+            && let ImplItem::Fn(f) = &i.items[0]
+            && f.sig.ident == "__yawn_body"
+        {
+            let mut srv_impl = i.clone();
+            let mut cli_impl = i.clone();
+            if let (ImplItem::Fn(sf), ImplItem::Fn(cf)) =
+                (&mut srv_impl.items[0], &mut cli_impl.items[0])
+            {
+                let _ = self.regions(&mut cf.block);
+                let body = live_tokens(&cf.block);
+                let key = format!("{owner}::__yawn_body");
+                let forced =
+                    self.taint.force.contains(&key) || self.taint.force.contains("__yawn_body");
+                if !forced && self.mentions(&body) {
+                    let lifted = crate::lift::lift_component(&owner, &sf.block, &cf.block, |ts| {
+                        self.mentions(ts)
+                    });
+                    sf.block = lifted.server_block;
+                    cf.block = lifted.client_block;
+                    return Verdict::Lift {
+                        server: srv_impl.to_token_stream(),
+                        client: cli_impl.to_token_stream(),
+                        server_items: lifted.server_items,
+                        logs: lifted.logs,
+                    };
+                }
+            }
+        }
         for it in i.items.iter_mut() {
             match it {
                 ImplItem::Fn(f) => {
@@ -1387,6 +1441,7 @@ fn flatten_literals(ts: TokenStream) -> TokenStream {
 enum Verdict {
     Keep,
     Change(Option<TokenStream>),
+    Lift { server: TokenStream, client: TokenStream, server_items: TokenStream, logs: Vec<String> },
 }
 
 struct Probe<'a, 'b> {

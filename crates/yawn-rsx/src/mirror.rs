@@ -57,9 +57,16 @@ pub fn taint_state(root: &Path) -> u64 {
     taint_sig(&flags_for(root).1)
 }
 
-fn taint_text(taint: &Option<yawn_taint::rewrite::Taint>, text: &str) -> Option<String> {
+fn taint_text(
+    taint: &Option<yawn_taint::rewrite::Taint>,
+    text: &str,
+    unit: &str,
+) -> Option<String> {
     let t = taint.as_ref()?;
     let out = yawn_taint::rewrite::transform(text, t)?;
+    for lift in &out.lifts {
+        eprintln!("yawn: lift {unit}: {lift}");
+    }
     (out.text != text).then_some(out.text)
 }
 
@@ -73,7 +80,7 @@ pub fn generated(root: &Path, text: String, unit: &str) -> String {
         return text;
     }
     let (hot, taint) = flags_for(root);
-    let text = taint_text(&taint, &text).unwrap_or(text);
+    let text = taint_text(&taint, &text, unit).unwrap_or(text);
     if !hot {
         return text;
     }
@@ -214,7 +221,8 @@ fn transformed(
     taint: &Option<yawn_taint::rewrite::Taint>,
 ) -> Option<String> {
     let original = fs::read_to_string(file).ok()?;
-    let text = taint_text(taint, &original).unwrap_or_else(|| original.clone());
+    let unit = file.strip_prefix(root.join("src")).ok()?.to_string_lossy().into_owned();
+    let text = taint_text(taint, &original, &unit).unwrap_or_else(|| original.clone());
     let changed = text != original;
     let key = hash(&text) ^ taint_sig(taint) ^ (hot as u64);
     if let Ok(c) = cache().lock()
@@ -223,7 +231,6 @@ fn transformed(
     {
         return out.clone();
     }
-    let unit = file.strip_prefix(root.join("src")).ok()?.to_string_lossy().into_owned();
     crate::hotfn::set_tag(tag);
     crate::hotfn::PUBLICIZE.store(true, std::sync::atomic::Ordering::Relaxed);
     let out = if hot {

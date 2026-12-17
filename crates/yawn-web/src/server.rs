@@ -592,7 +592,65 @@ struct Shared {
     hub: Option<Arc<DevHub>>,
 }
 
-async fn shell(State(s): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
+async fn handle_lift(
+    s: &Shared,
+    uri: &Uri,
+    headers: &HeaderMap,
+    lift_id: String,
+    body: axum::body::Bytes,
+) -> Response {
+    let path = uri.path();
+    let request = ssr::Request {
+        url: uri.path_and_query().map_or_else(|| path.to_string(), |p| p.as_str().to_string()),
+        locale: String::new(),
+        cookies: headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string(),
+        headers: headers
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .collect(),
+    };
+    let render = s.renderer.clone();
+    let dev = s.hub.is_some();
+    match tokio::task::spawn_blocking(move || {
+        if dev {
+            crate::dev::refresh_literals();
+            crate::dev::refresh_native();
+        }
+        if let Some(render) = render {
+            let page = render(request.clone());
+            if page.location.is_some() {
+                return (StatusCode::FORBIDDEN, "route guard refused lift").into_response();
+            }
+            if let Some(code) = page.status
+                && code >= 400
+            {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN);
+                return (status, "route guard refused lift").into_response();
+            }
+        }
+        match ssr::with_request(request, || crate::taint::run_lift(&lift_id, &body)) {
+            Some(Ok(json)) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
+            Some(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
+            None => (StatusCode::NOT_FOUND, "unknown lift").into_response(),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn shell(
+    State(s): State<Shared>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     // A path that looks like a file is answered as a missing file.
     let path = uri.path();
     if path == "/favicon.ico" {
@@ -600,6 +658,11 @@ async fn shell(State(s): State<Shared>, uri: Uri, headers: HeaderMap) -> Respons
     }
     if path.starts_with("/__yawn") || path.rsplit('/').next().is_some_and(|seg| seg.contains('.')) {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(lift_id) =
+        headers.get(crate::taint::LIFT_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string)
+    {
+        return handle_lift(&s, &uri, &headers, lift_id, body).await;
     }
     let boot = s.hub.as_ref().map(|h| h.boot());
     let has = |url: &str, file: Option<&PathBuf>| match &s.manifest {
@@ -1132,7 +1195,13 @@ mod tests {
                 }
                 let mut headers = HeaderMap::new();
                 headers.insert(header::COOKIE, HeaderValue::from_static("session=test"));
-                let response = shell(State(shared.clone()), path.parse().unwrap(), headers).await;
+                let response = shell(
+                    State(shared.clone()),
+                    path.parse().unwrap(),
+                    headers,
+                    axum::body::Bytes::new(),
+                )
+                .await;
                 assert_eq!(response.status(), StatusCode::OK);
                 let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
                 let html = String::from_utf8(bytes.to_vec()).unwrap();
@@ -1180,7 +1249,15 @@ mod tests {
             };
             let ask = |path: &'static str| {
                 let shared = shared.clone();
-                async move { shell(State(shared), path.parse().unwrap(), HeaderMap::new()).await }
+                async move {
+                    shell(
+                        State(shared),
+                        path.parse().unwrap(),
+                        HeaderMap::new(),
+                        axum::body::Bytes::new(),
+                    )
+                    .await
+                }
             };
             let ok = ask("/fine").await;
             assert_eq!(ok.status(), StatusCode::OK);
@@ -1277,5 +1354,62 @@ mod tests {
             "the written name is not a file of the build"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lift_request_enforces_route_guard_and_returns_json() {
+        crate::taint::register_lift("test::ReportPreview#lift0", |raw| {
+            let _ = raw;
+            crate::taint::encode_lift(&"17-12".to_string())
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            struct Guarded;
+            impl Component for Guarded {
+                fn render(self) -> crate::ui::View {
+                    let req = ssr::request().unwrap_or_default();
+                    if req.url == "/admin" && !req.cookies.contains("admin=1") {
+                        ssr::redirect("/login");
+                    }
+                    crate::ui::rt::text("ok").into()
+                }
+            }
+            let shared = Shared {
+                doc: Arc::new(doc()),
+                rsx_css: PathBuf::new(),
+                tailwind_css: None,
+                manifest: None,
+                hub: None,
+                renderer: Some(Arc::new(|request| ssr::render(request, Guarded))),
+            };
+
+            // 1. Unauthenticated request to /admin must be refused (403)
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static(crate::taint::LIFT_HEADER),
+                HeaderValue::from_static("test::ReportPreview#lift0"),
+            );
+            let denied = shell(
+                State(shared.clone()),
+                "/admin".parse().unwrap(),
+                headers.clone(),
+                axum::body::Bytes::from_static(b"null"),
+            )
+            .await;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+            // 2. Authenticated request to /admin runs the lifted handler and returns JSON
+            headers.insert(header::COOKIE, HeaderValue::from_static("admin=1"));
+            let ok = shell(
+                State(shared),
+                "/admin".parse().unwrap(),
+                headers,
+                axum::body::Bytes::from_static(b"null"),
+            )
+            .await;
+            assert_eq!(ok.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(ok.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(bytes.as_ref(), br#""17-12""#);
+        });
     }
 }
