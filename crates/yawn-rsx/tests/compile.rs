@@ -436,7 +436,7 @@ fn source_map_roundtrips_as_text() {
 
 #[test]
 fn style_block_is_collected_and_not_part_of_setup() {
-    let src = "component A() {\n    let n = 1;\n    <view><b class=\"x\" /></view>\n    <style>\n        .x { color: red; }\n    </style>\n}\ncomponent B() {\n    <style> p { margin: 0 } </style>\n    <view><p /></view>\n}\n";
+    let src = "component A() {\n    let n = 1;\n    <view><b class=\"x\" /><style>\n        .x { color: red; }\n    </style></view>\n}\ncomponent B() {\n    <view><p /><style> p { margin: 0 } </style></view>\n}\n";
     let c = compile(src, "t.rsx").unwrap();
     let (a, b) =
         (yawn_rsx::scope::attribute("t.rsx", "A"), yawn_rsx::scope::attribute("t.rsx", "B"));
@@ -449,7 +449,7 @@ fn style_block_is_collected_and_not_part_of_setup() {
 #[test]
 fn the_elements_of_a_component_with_style_carry_its_attribute() {
     let attr = yawn_rsx::scope::attribute("t.rsx", "Card");
-    let src = "component Card(title: String, open: Sig<bool>) {\n    <view>\n        <section class=\"card\">\n            <h2>{title}</h2>\n            <p>\"static\"</p>\n            <Badge />\n            <button on:click={move || open.set(true)}>\"x\"</button>\n        </section>\n    </view>\n    <style> .card { padding: 1rem; } </style>\n}\n";
+    let src = "component Card(title: String, open: Sig<bool>) {\n    <view>\n        <section class=\"card\">\n            <h2>{title}</h2>\n            <p>\"static\"</p>\n            <Badge />\n            <button on:click={move || open.set(true)}>\"x\"</button>\n        </section>\n    <style> .card { padding: 1rem; } </style></view>\n}\n";
     let out = ok(src);
     assert!(out.contains(&format!("__rt::attr(__e2, \"{attr}\", \"\");")), "{out}");
     for tag in ["h2", "p", "button"] {
@@ -461,7 +461,7 @@ fn the_elements_of_a_component_with_style_carry_its_attribute() {
 #[test]
 fn an_element_with_dynamic_attributes_carries_it_too() {
     let attr = yawn_rsx::scope::attribute("t.rsx", "A");
-    let src = "component A(on: bool) {\n    <view> <div class={if on { \"a\" } else { \"b\" }} data-x={on}>\"t\"</div> </view>\n    <style> div { x: y } </style>\n}\n";
+    let src = "component A(on: bool) {\n    <view> <div class={if on { \"a\" } else { \"b\" }} data-x={on}>\"t\"</div> <style> div { x: y } </style></view>\n}\n";
     let out = ok(src);
     assert!(out.contains(&format!("<div {attr}=\\\"\\\">")), "{out}");
 }
@@ -471,7 +471,7 @@ fn a_component_without_style_and_a_server_view_are_not_marked() {
     let out = ok("component A() {\n    <view><p>\"x\"</p></view>\n}\n");
     assert!(!out.contains("data-y-"), "{out}");
     let out = ok(
-        "component A() {\n    <view><p>\"x\"</p></view>\n    <style> p { x: y } </style>\n}\ncomponent B() {\n    <view><p>\"x\"</p></view>\n}\n",
+        "component A() {\n    <view><p>\"x\"</p><style> p { x: y } </style></view>\n}\ncomponent B() {\n    <view><p>\"x\"</p></view>\n}\n",
     );
     let attr_a = yawn_rsx::scope::attribute("t.rsx", "A");
     assert_eq!(out.matches(&attr_a).count(), 1, "{out}");
@@ -775,31 +775,31 @@ fn misses(src: &str) -> Vec<String> {
 
 #[test]
 fn a_selector_for_an_element_of_a_child_component_is_reported() {
-    let src = "component Card() {\n    <view><section class=\"card\"><Badge /></section></view>\n    <style> .card { x: y } .tag { color: red } </style>\n}\n";
+    let src = "component Card() {\n    <view><section class=\"card\"><Badge /></section><style> .card { x: y } .tag { color: red } </style></view>\n}\n";
     assert_eq!(misses(src), ["`.tag` matches no element of `Card`"]);
 }
 
 #[test]
 fn selectors_that_find_an_element_are_not_reported() {
-    let src = "component Card(on: bool) {\n    <view>\n        <section id=\"s\" class=\"card big\" class:open={on}>\n            <h2>\"t\"</h2>\n            <Wrap><p class=\"in\" /></Wrap>\n        </section>\n    </view>\n    <style>\n        section.card.big#s > h2 { a: b }\n        .open:hover, .in::after, p[x] { a: b }\n        .card :global(.tag) { a: b }\n        @media print { .card h2 { a: b } }\n    </style>\n}\n";
+    let src = "component Card(on: bool) {\n    <view>\n        <section id=\"s\" class=\"card big\" class:open={on}>\n            <h2>\"t\"</h2>\n            <Wrap><p class=\"in\" /></Wrap>\n        </section>\n    <style>\n        section.card.big#s > h2 { a: b }\n        .open:hover, .in::after, p[x] { a: b }\n        .card :global(.tag) { a: b }\n        @media print { .card h2 { a: b } }\n    </style></view>\n}\n";
     assert!(misses(src).is_empty(), "{:?}", misses(src));
 }
 
 #[test]
 fn a_tag_the_view_does_not_have_is_reported_once() {
-    let src = "component Card() {\n    <view><div class=\"a\" /></view>\n    <style> h3 { a: b } h3 { c: d } .a h3 { e: f } </style>\n}\n";
+    let src = "component Card() {\n    <view><div class=\"a\" /><style> h3 { a: b } h3 { c: d } .a h3 { e: f } </style></view>\n}\n";
     assert_eq!(misses(src), ["`h3` matches no element of `Card`"]);
 }
 
 #[test]
 fn a_class_computed_at_run_time_is_not_second_guessed() {
-    let src = "component Card(c: String) {\n    <view><div class={c} /> <p class=\"x {c}\" /></view>\n    <style> .anything { a: b } p { c: d } .x { e: f } </style>\n}\n";
+    let src = "component Card(c: String) {\n    <view><div class={c} /> <p class=\"x {c}\" /><style> .anything { a: b } p { c: d } .x { e: f } </style></view>\n}\n";
     assert!(misses(src).is_empty(), "{:?}", misses(src));
 }
 
 #[test]
 fn the_report_points_at_the_selector() {
-    let src = "component Card() {\n    <view><b /></view>\n    <style>\n        .tag { x: y }\n    </style>\n}\n";
+    let src = "component Card() {\n    <view><b /><style>\n        .tag { x: y }\n    </style></view>\n}\n";
     let d = yawn_rsx::style_warnings(src, "t.rsx").remove(0);
     assert_eq!(&src[d.span.clone()], ".tag");
 }
@@ -838,9 +838,37 @@ fn the_short_form_is_the_view() {
 }
 
 #[test]
-fn a_style_may_come_before_the_view() {
+fn a_style_may_stand_before_the_markup_in_the_view() {
     let c = compile(
-        "component A() {\n    <style>.x { a: b }</style>\n    <view><b class=\"x\" /></view>\n}\n",
+        "component A() {\n    <view>\n        <style>.x { a: b }</style>\n        <b class=\"x\" />\n    </view>\n}\n",
+        "t.rsx",
+    )
+    .unwrap();
+    assert!(c.css.contains(".x[data-y-"), "{}", c.css);
+}
+
+#[test]
+fn a_style_stands_directly_in_the_view() {
+    let (d, _) = err("component A() {\n    <view><b /></view>\n    <style>a { b: c }</style>\n}\n");
+    assert!(d.message.contains("not next to the view"), "{}", d.message);
+    let (d, _) = err("component A() {\n    <view><div><style>a { b: c }</style></div></view>\n}\n");
+    assert!(d.message.contains("directly in `<view>`"), "{}", d.message);
+    let (d, _) =
+        err("component A(on: bool) {\n    <view>if on { <style>a { b: c }</style> }</view>\n}\n");
+    assert!(d.message.contains("directly in `<view>`"), "{}", d.message);
+    let (d, _) = err(
+        "component A() {\n    <view><b /><style>a { b: c }</style><style>d { e: f }</style></view>\n}\n",
+    );
+    assert!(d.message.contains("one `<style>`"), "{}", d.message);
+    let (d, _) =
+        err("#[get]\nasync fn f() -> View {\n    <view><b /><style>a { b: c }</style></view>\n}\n");
+    assert!(d.message.contains("directly in `<view>`"), "{}", d.message);
+}
+
+#[test]
+fn the_short_form_holds_a_style_too() {
+    let c = compile(
+        "component A() {\n    <><b class=\"x\" /><style>.x { a: b }</style></>\n}\n",
         "t.rsx",
     )
     .unwrap();
@@ -849,7 +877,7 @@ fn a_style_may_come_before_the_view() {
 
 #[test]
 fn a_scss_style_is_compiled_and_then_scoped() {
-    let src = "component A() {\n    <view><div class=\"card\"><h2 /></div></view>\n    <style lang=\"scss\">\n        $gap: 1rem;\n        .card {\n            padding: $gap;\n            h2 { margin: 0; }\n            &:hover { color: red; }\n        }\n    </style>\n}\n";
+    let src = "component A() {\n    <view><div class=\"card\"><h2 /></div><style lang=\"scss\">\n        $gap: 1rem;\n        .card {\n            padding: $gap;\n            h2 { margin: 0; }\n            &:hover { color: red; }\n        }\n    </style></view>\n}\n";
     let c = compile(src, "t.rsx").unwrap();
     let a = yawn_rsx::scope::attribute("t.rsx", "A");
     assert!(c.css.contains(&format!(".card[{a}] {{\n  padding: 1rem;\n}}")), "{}", c.css);
@@ -860,7 +888,7 @@ fn a_scss_style_is_compiled_and_then_scoped() {
 
 #[test]
 fn a_sass_style_is_compiled_from_the_indented_syntax() {
-    let src = "component A() {\n    <view><div class=\"card\" /></view>\n    <style lang=\"sass\">\n        $gap: 1rem\n        .card\n            padding: $gap\n            &:hover\n                color: red\n    </style>\n}\n";
+    let src = "component A() {\n    <view><div class=\"card\" /><style lang=\"sass\">\n        $gap: 1rem\n        .card\n            padding: $gap\n            &:hover\n                color: red\n    </style></view>\n}\n";
     let c = compile(src, "t.rsx").unwrap();
     let a = yawn_rsx::scope::attribute("t.rsx", "A");
     assert!(c.css.contains(&format!(".card[{a}] {{\n  padding: 1rem;\n}}")), "{}", c.css);
@@ -869,18 +897,19 @@ fn a_sass_style_is_compiled_from_the_indented_syntax() {
 
 #[test]
 fn a_style_with_a_language_it_does_not_know_is_an_error() {
-    let src = "component A() {\n    <view><b /></view>\n    <style lang=\"less\">.a { b: c }</style>\n}\n";
+    let src =
+        "component A() {\n    <view><b /><style lang=\"less\">.a { b: c }</style></view>\n}\n";
     let (d, text) = err(src);
     assert_eq!(pointed(src, &d), "less");
     assert!(text.contains("css"), "{text}");
-    let src = "component A() {\n    <view><b /></view>\n    <style scoped>.a { b: c }</style>\n}\n";
+    let src = "component A() {\n    <view><b /><style scoped>.a { b: c }</style></view>\n}\n";
     let (d, _) = err(src);
     assert_eq!(pointed(src, &d), "scoped");
 }
 
 #[test]
 fn a_scss_error_points_at_the_style() {
-    let src = "component A() {\n    <view><b /></view>\n    <style lang=\"scss\">.a { color: $missing; }</style>\n}\n";
+    let src = "component A() {\n    <view><b /><style lang=\"scss\">.a { color: $missing; }</style></view>\n}\n";
     let (d, _) = err(src);
     assert!(pointed(src, &d).contains("$missing"), "{}", pointed(src, &d));
 }
@@ -889,14 +918,12 @@ fn a_scss_error_points_at_the_style() {
 fn the_blocks_of_a_component_are_checked() {
     let (d, _) = err("component A() {\n    <view><b /></view>\n    <view><i /></view>\n}\n");
     assert!(d.message.contains("one `<view>`"), "{}", d.message);
-    let (d, _) = err(
-        "component A() {\n    <view><b /></view>\n    let x = 1;\n    <style>a { b: c }</style>\n}\n",
-    );
-    assert!(d.message.contains("between the blocks"), "{}", d.message);
-    let (d, _) = err("component A() {\n    <view><b /></view>\n    <style>a { b: c }\n}\n");
+    let (d, _) = err("component A() {\n    <view><b /></view>\n    let x = 1;\n    <i />\n}\n");
+    assert!(d.message.contains("after the view"), "{}", d.message);
+    let (d, _) = err("component A() {\n    <view><b /><style>a { b: c }</view>\n}\n");
     assert!(d.message.contains("unclosed `<style>`"), "{}", d.message);
     let (d, _) = err("component A() {\n    <view><b /></view>\n    let x = 1;\n}\n");
-    assert!(d.message.contains("after the blocks"), "{}", d.message);
+    assert!(d.message.contains("after the view"), "{}", d.message);
     let (d, _) = err("component A() {\n    let x = 1;\n}\n");
     assert!(d.message.contains("no `<view>`"), "{}", d.message);
     let (d, _) = err("component A() {\n    <view class=\"a\"><b /></view>\n}\n");
@@ -913,14 +940,14 @@ fn a_comparison_before_the_view_is_code() {
 
 #[test]
 fn the_css_of_a_style_may_hold_quotes_and_slashes() {
-    let src = "component A() {\n    <view><b class=\"x\" /></view>\n    <style>.x::after { content: \"'\"; background: url(//cdn.example/a.png); }</style>\n}\n";
+    let src = "component A() {\n    <view><b class=\"x\" /><style>.x::after { content: \"'\"; background: url(//cdn.example/a.png); }</style></view>\n}\n";
     let c = compile(src, "t.rsx").unwrap();
     assert!(c.css.contains("url(//cdn.example/a.png)"), "{}", c.css);
 }
 
 #[test]
 fn a_style_with_slashes_does_not_hide_the_components_after_it() {
-    let src = "component A() {\n    <view><b /></view>\n    <style>.x { background: url(//cdn.example/a.png); }</style>\n}\ncomponent B(n: u32) {\n    <view><i /></view>\n}\n";
+    let src = "component A() {\n    <view><b /><style>.x { background: url(//cdn.example/a.png); }</style></view>\n}\ncomponent B(n: u32) {\n    <view><i /></view>\n}\n";
     let names: Vec<_> = yawn_rsx::parser::headers(src).into_iter().map(|h| h.name).collect();
     assert_eq!(names, ["A", "B"]);
 }

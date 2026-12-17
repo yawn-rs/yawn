@@ -450,7 +450,13 @@ fn parse_server_fn(src: &str, after_fn: usize, attr: FnAttr) -> Result<(ServerFn
     let view = match tail {
         Some(block) => {
             validate_block(src, body_open + 1..block.start)?;
-            let mut p = Template { src, pos: block.content.start, end: block.content.end };
+            let mut p = Template {
+                src,
+                pos: block.content.start,
+                end: block.content.end,
+                style_ok: false,
+                style: None,
+            };
             let nodes = p.children(&Close::Eof)?;
             Some(ServerView { setup: body_open + 1..block.start, nodes })
         }
@@ -475,45 +481,38 @@ fn parse_server_fn(src: &str, after_fn: usize, attr: FnAttr) -> Result<(ServerFn
     ))
 }
 
-/// The blocks at the end of a body must follow each other with nothing between them, be closed,
-/// and be at most one `<view>` and one `<style>`
+/// The body of a component or server function ends with one `<view>` (or `<>`) that is closed,
+/// takes no attributes and has nothing after it
 fn check_tail(src: &str, tail: &[Block], end: usize) -> Result<()> {
     let mut at = tail.first().map_or(end, |b| b.start);
     for (n, b) in tail.iter().enumerate() {
-        let name = match (b.tag, b.short) {
-            (Tag::View, true) => "<>",
-            (Tag::View, false) => "<view>",
-            (Tag::Style, _) => "<style>",
-        };
+        let name = if b.short { "<>" } else { "<view>" };
+        if b.tag == Tag::Style {
+            return Err(Diagnostic::new("`<style>` is not next to the view", b.open.clone())
+                .label("a style goes inside the view")
+                .help("write it in `<view>`, after the markup: `<view><div /><style>div { }</style></view>`"));
+        }
         if !b.closed {
             return Err(Diagnostic::new(format!("unclosed `{name}`"), b.open.clone())
                 .label(format!("expected `{}` before the end of the component", b.closing())));
         }
         if scan::skip_trivia(src, at, b.start)? != b.start {
             return Err(Diagnostic::new("code between the blocks of a component", at..b.start)
-                .label("only `<view>` and `<style>` can follow each other here")
-                .help("put the code before the first block"));
+                .label("only a `<view>` can follow the setup code")
+                .help("put the code before the `<view>`"));
         }
         if tail[..n].iter().any(|o| o.tag == b.tag) {
-            return Err(Diagnostic::new(
-                format!(
-                    "a component has one `{}` block",
-                    if b.tag == Tag::View { "<view>" } else { "<style>" }
-                ),
-                b.open.clone(),
-            ));
+            return Err(Diagnostic::new("a component has one `<view>` block", b.open.clone()));
         }
-        if b.tag == Tag::View
-            && let Some(a) = b.attrs.first()
-        {
+        if let Some(a) = b.attrs.first() {
             return Err(Diagnostic::new("`<view>` takes no attributes", a.name_span.clone()));
         }
         at = b.end;
     }
     if scan::skip_trivia(src, at, end)? != end {
-        return Err(Diagnostic::new("code after the blocks of a component", at..end)
-            .label("`<view>` and `<style>` end the component")
-            .help("put the code before the first block"));
+        return Err(Diagnostic::new("code after the view of a component", at..end)
+            .label("`<view>` ends the component")
+            .help("put the code before the `<view>`"));
     }
     Ok(())
 }
@@ -652,7 +651,7 @@ fn parse_component(src: &str, after_kw: usize) -> Result<(Component, usize)> {
     let close = crate::blocks::body_close(src, open, src.len())?;
     let body = open + 1..close;
 
-    // `<view>` (or `<>`) and an optional `<style>` end the body, in either order.
+    // a `<view>` (or `<>`) ends the body; an optional `<style>` stands in it.
     let tail = crate::blocks::find(src, body.start, body.end);
     let Some(first) = tail.first() else {
         return Err(Diagnostic::new(
@@ -671,16 +670,21 @@ fn parse_component(src: &str, after_kw: usize) -> Result<(Component, usize)> {
         .label("missing `<view>`")
         .help("end the component body with `<view><div>\"hello\"</div></view>`"));
     };
-    let style_block = tail.iter().find(|b| b.tag == Tag::Style);
-    let style = style_block.map(|b| b.content.clone());
-    let style_lang = match style_block {
+    let setup = body.start..first.start;
+    validate_block(src, setup.clone())?;
+    let mut p = Template {
+        src,
+        pos: view_block.content.start,
+        end: view_block.content.end,
+        style_ok: true,
+        style: None,
+    };
+    let view = p.children(&Close::Eof)?;
+    let style = p.style.as_ref().map(|b| b.content.clone());
+    let style_lang = match &p.style {
         Some(b) => style_lang(b)?,
         None => StyleLang::Css,
     };
-    let setup = body.start..first.start;
-    validate_block(src, setup.clone())?;
-    let mut p = Template { src, pos: view_block.content.start, end: view_block.content.end };
-    let view = p.children(&Close::Eof)?;
     Ok((
         Component {
             name,
@@ -982,6 +986,8 @@ struct Template<'a> {
     src: &'a str,
     pos: usize,
     end: usize,
+    style_ok: bool,
+    style: Option<Block>,
 }
 
 impl Template<'_> {
@@ -1040,6 +1046,35 @@ impl Template<'_> {
                         .label("there is no open tag to close here")),
                     };
                 }
+                b'<' if self.at_style() => {
+                    let at = self.pos;
+                    let block =
+                        crate::blocks::open_at(self.src, at, self.end).ok_or_else(|| {
+                            Diagnostic::new("malformed `<style>` tag", at..at + 6)
+                                .help("attributes are written `lang=\"scss\"`")
+                        })?;
+                    if !(self.style_ok && matches!(close, Close::Eof)) {
+                        return Err(Diagnostic::new(
+                            "`<style>` stands directly in `<view>`",
+                            block.open.clone(),
+                        )
+                        .label(
+                            "not inside an element, `if` or `for`, and not in a server function",
+                        ));
+                    }
+                    if !block.closed {
+                        return Err(Diagnostic::new("unclosed `<style>`", block.open.clone())
+                            .label("expected `</style>` before the end of the view"));
+                    }
+                    if self.style.is_some() {
+                        return Err(Diagnostic::new(
+                            "a component has one `<style>` block",
+                            block.open.clone(),
+                        ));
+                    }
+                    self.pos = block.end;
+                    self.style = Some(block);
+                }
                 b'<' => nodes.push(self.element()?),
                 b'"' => nodes.push(Node::Text(self.text()?)),
                 b'{' => {
@@ -1085,6 +1120,12 @@ impl Template<'_> {
                 }
             }
         }
+    }
+
+    fn at_style(&self) -> bool {
+        self.src[self.pos + 1..self.end]
+            .strip_prefix("style")
+            .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-'))
     }
 
     fn tag_name(&self, at: usize) -> Result<(String, usize)> {

@@ -1,5 +1,6 @@
-//! The blocks that end the body of a component: `<view>…</view>` (or `<>…</>`) and
-//! `<style>…</style>`. The compiler and the language server read them the same way.
+//! The block that ends the body of a component, `<view>…</view>` (or `<>…</>`), and the
+//! `<style>…</style>` that stands directly in it. The compiler and the language server read them
+//! the same way.
 
 use crate::scan::{self, Kind};
 use std::ops::Range;
@@ -125,7 +126,35 @@ pub fn body_close(src: &str, open: usize, limit: usize) -> Result<usize, crate::
     scan::find_close(src, open, limit)
 }
 
-fn open_at(src: &str, start: usize, to: usize) -> Option<Block> {
+/// The `<style>` blocks that stand in the content of `view` outside of any `{ }`, in order. The
+/// text of a style is raw, so what it holds does not end the search early.
+pub fn styles(src: &str, view: &Block) -> Vec<Block> {
+    let to = view.content.end;
+    let mut out = Vec::new();
+    let mut i = view.content.start;
+    let mut depth = 0usize;
+    while i < to {
+        let Ok((kind, end)) = scan::token(&src[..to], i) else { break };
+        match kind {
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => depth = depth.saturating_sub(1),
+            Kind::Punct if depth == 0 && &src[i..end] == "<" => {
+                if let Some(block) = open_at(src, i, to)
+                    && block.tag == Tag::Style
+                {
+                    i = block.end;
+                    out.push(block);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i = end;
+    }
+    out
+}
+
+pub fn open_at(src: &str, start: usize, to: usize) -> Option<Block> {
     let after = start + 1;
     let (tag, short, name_end) = if src[after..to].starts_with('>') {
         (Tag::View, true, after)
@@ -208,16 +237,16 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_view_and_the_style_after_the_setup_code() {
-        let body = "let a = 1; if a < 2 { x(); }\n<view><p>\"x\"</p></view>\n<style lang=\"scss\">p { a { color: red } }</style>";
+    fn finds_the_view_after_the_setup_code_and_the_style_in_it() {
+        let body = "let a = 1; if a < 2 { x(); }\n<view><p>\"x\"</p>\n<style lang=\"scss\">p { a { color: red } }</style></view>";
         let blocks = all(body);
-        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks.len(), 1);
         assert_eq!((blocks[0].tag, blocks[0].short, blocks[0].closed), (Tag::View, false, true));
-        assert_eq!(&body[blocks[0].content.clone()], "<p>\"x\"</p>");
-        assert_eq!(blocks[1].tag, Tag::Style);
-        assert_eq!(blocks[1].attr("lang").and_then(|a| a.value.as_deref()), Some("scss"));
-        assert_eq!(&body[blocks[1].content.clone()], "p { a { color: red } }");
-        assert_eq!(blocks[1].end, body.len());
+        let styles = styles(body, &blocks[0]);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].attr("lang").and_then(|a| a.value.as_deref()), Some("scss"));
+        assert_eq!(&body[styles[0].content.clone()], "p { a { color: red } }");
+        assert_eq!(styles[0].end, blocks[0].content.end);
     }
 
     #[test]
@@ -245,8 +274,9 @@ mod tests {
     }
 
     #[test]
-    fn the_body_ends_after_a_style_with_quotes_and_slashes() {
-        let src = "{ <view><p /></view> <style>a::after { content: \"'\"; b: url(//x/y); }</style> } rest";
+    fn the_body_ends_after_a_view_with_a_style_of_quotes_and_slashes() {
+        let src =
+            "{ <view><p /><style>a::after { content: \"'\"; b: url(//x/y); }</style></view> } rest";
         let close = body_close(src, 0, src.len()).unwrap();
         assert_eq!(&src[close..], "} rest");
         assert!(body_close("{ <view></view> ", 0, 16).is_err());
@@ -255,9 +285,16 @@ mod tests {
     #[test]
     fn the_style_is_raw_text() {
         let body =
-            "<view><p /></view>\n<style>.a::after { content: \"'\"; } .b { margin: 0 }</style>";
-        let blocks = all(body);
-        assert_eq!(blocks.len(), 2);
-        assert!(blocks[1].closed);
+            "<view><p /><style>.a::after { content: \"'\"; } .b { margin: 0 }</style><b /></view>";
+        let view = &all(body)[0];
+        let styles = styles(body, view);
+        assert_eq!(styles.len(), 1);
+        assert!(styles[0].closed);
+    }
+
+    #[test]
+    fn a_style_in_braces_is_not_found() {
+        let body = "<view>{ a <style> b }</view>";
+        assert!(styles(body, &all(body)[0]).is_empty());
     }
 }
