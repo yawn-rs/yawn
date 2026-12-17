@@ -126,6 +126,12 @@ pub fn request() -> Option<Request> {
     CURRENT.with(|c| c.borrow().clone())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_request<R>(request: Request, f: impl FnOnce() -> R) -> R {
+    let _scope = Scope(CURRENT.with(|c| c.borrow_mut().replace(request)), false);
+    f()
+}
+
 /// Sets the status of the response the server sends for the page being rendered (200 until it is
 /// called). Does nothing in the browser.
 pub fn status(code: u16) {
