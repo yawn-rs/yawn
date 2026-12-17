@@ -48,9 +48,9 @@ fn label(id: u32, prefix: String) -> String {
 component Adder() {
     let total = signal(0);
 
-    view {
+    <view>
         <button on:click={move || yawn::task::spawn(add(total.get(), 1), move |r| total.set(r.unwrap_or(-1)))}>"{total}"</button>
-    }
+    </view>
 }
 
 /// Markup the server renders and the client shows
@@ -58,14 +58,14 @@ component Adder() {
 fn greeting(name: String) -> View {
     let shout = name.to_uppercase();
     let long = shout.len() > 3;
-    view {
+    <view>
         <p class="hello">
             "hi " {shout.clone()}
             if long {
                 <b>"long"</b>
             }
         </p>
-    }
+    </view>
 }
 
 #[get]
@@ -73,11 +73,11 @@ fn checked(name: String) -> Result<View, String> {
     if name.is_empty() {
         return Err("empty".into());
     }
-    view { <i>{name.clone()}</i> }
+    <view> <i>{name.clone()}</i> </view>
 }
 
 /// The same with the markup as `Html`, for a caller that wants the string
 #[get]
 fn greeting_html(name: String) -> Html {
-    view { <u>{name.clone()}</u> }
+    <view> <u>{name.clone()}</u> </view>
 }

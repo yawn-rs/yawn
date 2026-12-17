@@ -7,9 +7,9 @@
 //!
 //! component Counter() {
 //!     let count = signal(0);
-//!     view {
+//!     <view>
 //!         <button on:click={move || count.update(|c| *c += 1)}>"clicked {count} times"</button>
-//!     }
+//!     </view>
 //! }
 //! ```
 //!
@@ -21,6 +21,7 @@
 pub mod api;
 pub mod assets;
 pub mod ast;
+pub mod blocks;
 pub mod codegen;
 pub mod diag;
 pub mod ext_impl;
@@ -45,13 +46,48 @@ pub use sourcemap::SourceMap;
 pub struct Compiled {
     pub rust: String,
     pub map: SourceMap,
-    /// CSS from the file's `style { }` blocks, one commented section per component
+    /// CSS from the file's `<style>` blocks, one commented section per component
     pub css: String,
     /// Whether the file declares server functions, so that its module has `__yawn_server_fns`
     pub server_fns: bool,
 }
 
-/// The selectors of the `style { }` blocks of a file that match no element of their component.
+/// The CSS of a `<style>` block: what is written in it for `css`, what `grass` makes of it for
+/// `scss` and `sass`
+fn style_css(
+    source: &str,
+    span: &std::ops::Range<usize>,
+    lang: ast::StyleLang,
+) -> Result<String, Diagnostic> {
+    let text = &source[span.clone()];
+    let syntax = match lang {
+        ast::StyleLang::Css => return Ok(text.trim().to_string()),
+        ast::StyleLang::Scss => grass::InputSyntax::Scss,
+        ast::StyleLang::Sass => grass::InputSyntax::Sass,
+    };
+    let text = if lang == ast::StyleLang::Sass { dedent(text) } else { text.to_string() };
+    let options =
+        grass::Options::default().input_syntax(syntax).style(grass::OutputStyle::Expanded);
+    grass::from_string(text, &options).map(|css| css.trim().to_string()).map_err(|e| {
+        let message = e.to_string();
+        let first = message.lines().next().unwrap_or("").trim_start_matches("Error: ").to_string();
+        Diagnostic::new(first, span.clone()).label("this style does not compile")
+    })
+}
+
+/// `text` without the indentation all its lines share, which the indented syntax needs
+fn dedent(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().skip_while(|l| l.trim().is_empty()).collect();
+    let indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    lines.iter().map(|l| l.get(indent..).unwrap_or("")).collect::<Vec<_>>().join("\n")
+}
+
+/// The selectors of the `<style>` blocks of a file that match no element of their component.
 /// A file that does not parse has none, its error comes from [`compile`].
 pub fn style_warnings(source: &str, path: &str) -> Vec<Diagnostic> {
     let Ok(file) = parser::parse(source) else { return Vec::new() };
@@ -59,6 +95,7 @@ pub fn style_warnings(source: &str, path: &str) -> Vec<Diagnostic> {
     for item in &file.items {
         if let ast::Item::Component(c) = item
             && let Some(span) = &c.style
+            && c.style_lang == ast::StyleLang::Css
         {
             let css = &source[span.clone()];
             let lead = css.len() - css.trim_start().len();
@@ -100,7 +137,7 @@ pub fn compile_with(
             && let Some(span) = &c.style
         {
             let attr = scope::attribute(path, &c.name);
-            let scoped = scope::scope(source[span.clone()].trim(), &attr);
+            let scoped = scope::scope(&style_css(source, span, c.style_lang)?, &attr);
             css.push_str(&format!("/* {path}: {} */\n{scoped}\n", c.name));
         }
     }

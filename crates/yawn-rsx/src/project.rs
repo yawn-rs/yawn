@@ -158,7 +158,7 @@ fn server_root(root: &Path, fn_modules: &[Vec<String>]) -> String {
     )
 }
 
-/// Combined CSS of all `style { }` blocks; served by the dev server as `/pkg/rsx.css`
+/// Combined CSS of all `<style>` blocks; served by the dev server as `/pkg/rsx.css`
 pub const CSS_FILE: &str = "target/yawn/dist/pkg/rsx.css";
 
 /// A diagnostic together with the file it belongs to
@@ -180,7 +180,7 @@ impl FileDiagnostic {
     }
 }
 
-/// The selectors in `style { }` blocks that match no element of their component, in every `.rsx`
+/// The selectors in `<style>` blocks that match no element of their component, in every `.rsx`
 /// file of the project
 pub fn style_warnings(root: &Path) -> Vec<FileDiagnostic> {
     let mut out = Vec::new();
@@ -1396,10 +1396,14 @@ mod path_mod_tests {
         fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nkit = { path = \"../kit\" }\nplain = { path = \"../plain\" }\nserde = \"1\"\n").unwrap();
         fs::write(app.join("Yawn.toml"), "").unwrap();
         fs::write(lib.join("Yawn.toml"), "").unwrap();
-        fs::write(lib.join("src/card.rsx"), "component Card() {\n    view { <div></div> }\n}\n")
-            .unwrap();
+        fs::write(
+            lib.join("src/card.rsx"),
+            "component Card() {\n    <view><div></div></view>\n}\n",
+        )
+        .unwrap();
         // a plain path dependency has no Yawn.toml: it isn't touched
-        fs::write(plain.join("src/x.rsx"), "component X() {\n    view { <i></i> }\n}\n").unwrap();
+        fs::write(plain.join("src/x.rsx"), "component X() {\n    <view><i></i></view>\n}\n")
+            .unwrap();
         let libs = libraries(&app);
         assert_eq!(libs, vec![fs::canonicalize(&lib).unwrap()]);
         let report = compile_project_with(&app, false).unwrap();
@@ -1522,13 +1526,13 @@ mod path_mod_tests {
         .unwrap();
         fs::write(
             root.join("src/main.rsx"),
-            "mod util;\ncomponent App() { view { <p>\"x\"</p> } }\n",
+            "mod util;\ncomponent App() { <view><p>\"x\"</p></view> }\n",
         )
         .unwrap();
         fs::write(root.join("src/util.rs"), "pub fn n() -> u32 { 1 }\n").unwrap();
         fs::write(
             root.join("src/ui/card.rsx"),
-            "use crate::util;\ncomponent Card() { view { <p>{util::n()}</p> } }\n",
+            "use crate::util;\ncomponent Card() { <view><p>{util::n()}</p></view> }\n",
         )
         .unwrap();
         compile_project_with(&root, true).unwrap();

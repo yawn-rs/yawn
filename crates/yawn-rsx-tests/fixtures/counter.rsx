@@ -33,7 +33,7 @@ component Counter() {
         log.update(|l| l.push(Entry { id, text }));
     };
 
-    view {
+    <view>
         <main class="card">
             <h1>"Counter"</h1>
             <p class="count" class:big={count.get() >= 10}>{count}</p>
@@ -58,5 +58,5 @@ component Counter() {
                 }
             </ul>
         </main>
-    }
+    </view>
 }

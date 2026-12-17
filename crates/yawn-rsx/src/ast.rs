@@ -102,7 +102,7 @@ pub struct ServerFn {
     pub ret: Option<Span>,
     /// The body, braces included
     pub body: Span,
-    /// A function that returns `Html` may end in `view { .. }`: the markup it returns
+    /// A function that returns `Html` may end in `<view>`: the markup it returns
     pub view: Option<ServerView>,
 }
 
@@ -127,8 +127,18 @@ pub struct Component {
     /// Rust statements that run once when the component is created
     pub setup: Span,
     pub view: Vec<Node>,
-    /// Inner range of the `style { ... }` block (CSS limited to the elements of the component), if any
+    /// Inner range of the `<style>` block (CSS limited to the elements of the component), if any
     pub style: Option<Span>,
+    pub style_lang: StyleLang,
+}
+
+/// The language of a `<style>` block
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StyleLang {
+    #[default]
+    Css,
+    Scss,
+    Sass,
 }
 
 #[derive(Debug, Clone)]

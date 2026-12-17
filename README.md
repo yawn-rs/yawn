@@ -24,11 +24,11 @@ component Counter() {
     let count = signal(0i32);
     let double = memo(move || count.get() * 2);
 
-    view {
+    <view>
         <button on:click={move || count.update(|c| *c += 1)}>"Clicked {count} times"</button>
         <p>"double = {double}"</p>
         if count.get() >= 10 { <p>"that's a lot"</p> }
-    }
+    </view>
 }
 ```
 

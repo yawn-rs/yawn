@@ -4,7 +4,7 @@
 //! // main.rsx
 //! use yawn_router::{Router, Routes};
 //! component App() {
-//!     view { <Router routes={Routes::new().layout::<Shell>("", |r| r.at::<Home>("/").at::<About>("/about"))} /> }
+//!     <view><Router routes={Routes::new().layout::<Shell>("", |r| r.at::<Home>("/").at::<About>("/about"))} /></view>
 //! }
 //! ```
 //!

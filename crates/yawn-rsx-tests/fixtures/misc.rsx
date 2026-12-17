@@ -8,12 +8,12 @@ thread_local! {
 
 /// Wraps whatever is placed between its tags.
 component Card(title: &'static str, children: Children) {
-    view {
+    <view>
         <section class="card">
             <h2>"{title}"</h2>
             <slot />
         </section>
-    }
+    </view>
 }
 
 /// Counts effect runs and drops, to check that branches dispose what they created.
@@ -24,38 +24,38 @@ component Probe(tick: Sig<u32>) {
     });
     on_cleanup(|| PROBE_ALIVE.with(|a| a.set(a.get() - 1)));
     PROBE_ALIVE.with(|a| a.set(a.get() + 1));
-    view {
+    <view>
         <i class="probe" on:click={move || tick.update(|t| *t += 1)}>"probe {tick}"</i>
-    }
+    </view>
 }
 
 component Panel() {
     let n = signal(0);
-    view {
+    <view>
         <Card title="Panel">
             <p class="inner">"inside {n}"</p>
             <button on:click={move || n.update(|v| *v += 1)}>"more"</button>
         </Card>
-    }
+    </view>
 }
 
 component Toggle() {
     let on = signal(true);
     let tick = signal(0u32);
-    view {
+    <view>
         <button class="toggle" on:click={move || on.update(|v| *v = !*v)}>"toggle"</button>
         <button class="tick" on:click={move || tick.update(|t| *t += 1)}>"tick"</button>
         if on.get() {
             <Probe tick={tick} />
         }
-    }
+    </view>
 }
 
 component Form() {
     let name = signal(String::new());
     let clicks = signal(0u32);
     let level = signal(0u8);
-    view {
+    <view>
         <input class="name" prop:value={name.get()} placeholder="your name" on:input={move |e: Event| name.set(e.value)} />
         <p class="hello" title="hello {name}">"Hello, {name}!"</p>
         <button class="go" disabled={name.get().is_empty()} on:click={move || clicks.update(|c| *c += 1)}>"go"</button>
@@ -83,7 +83,7 @@ component Form() {
             }
             n => { <s class="m">"even {n}"</s> },
         }
-    }
+    </view>
 }
 
 #[derive(Clone)]
@@ -98,7 +98,7 @@ component Items() {
     let items = signal_always(
         (1..4).map(|id| Item { id, label: format!("item {id}"), done: signal(false) }).collect::<Vec<_>>(),
     );
-    view {
+    <view>
         <button class="add" on:click={move || {
             let id = next.peek();
             next.set(id + 1);
@@ -117,12 +117,12 @@ component Items() {
                 </li>
             }
         </ul>
-    }
+    </view>
 }
 
 component Grid() {
     let rows = signal_always(vec![(1u32, vec!["a", "b"]), (2, vec!["c"])]);
-    view {
+    <view>
         for (id, cells) in rows.get() key *id {
             <div class="r" data-row={id}>
                 for cell in cells key *cell {
@@ -130,14 +130,14 @@ component Grid() {
                 }
             </div>
         }
-    }
+    </view>
 }
 
 /// Two named slots and the default one; the body slot sits in an `if`, so it is built each time
 /// the box opens.
 component Folding(head: Children, body: Children, children: Children) {
     let open = signal(false);
-    view {
+    <view>
         <div class="fold">
             <button class="head" on:click={move || open.update(|o| *o = !*o)}>
                 <slot name="head" />
@@ -151,12 +151,12 @@ component Folding(head: Children, body: Children, children: Children) {
                 <slot />
             </footer>
         </div>
-    }
+    </view>
 }
 
 component FoldingUse() {
     let n = signal(0);
-    view {
+    <view>
         <Folding>
             <b slot="head">"Title"</b>
             <template slot="body">
@@ -165,24 +165,24 @@ component FoldingUse() {
             </template>
             <button class="bump" on:click={move || n.update(|v| *v += 1)}>"bump"</button>
         </Folding>
-    }
+    </view>
 }
 
 // A `Class` prop takes a literal, a built string or a signal, and follows the signal.
 component Badge(class: Class) {
-    view {
+    <view>
         <i class="{class} badge">"b"</i>
-    }
+    </view>
 }
 
 component BadgeUse() {
     let tone = signal("red".to_string());
-    view {
+    <view>
         <Badge class="plain" />
         <Badge class="built {1 + 1}" />
         <Badge class={tone.into()} />
         <button class="flip" on:click={move || tone.set("blue".to_string())}>"flip"</button>
-    }
+    </view>
 }
 
 /// Builds an input and a conditional link with `ref`, and leaves the handles in `HANDLES`.
@@ -191,12 +191,12 @@ component Handles() {
     let input = node_ref();
     let link = node_ref();
     HANDLES.with(|h| *h.borrow_mut() = Some((input, link, show)));
-    view {
+    <view>
         <div>
             <input ref={input} id="in" class="field" />
             if show.get() {
                 <a ref={link} id="lnk" href="/x">"x"</a>
             }
         </div>
-    }
+    </view>
 }

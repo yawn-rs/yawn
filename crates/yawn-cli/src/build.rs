@@ -313,7 +313,7 @@ pub fn run(args: &BuildArgs) -> Result<ExitCode, CliError> {
             return Err(CliError::new(format!("{} error(s) in .rsx files", diags.len())));
         }
     }
-    // CSS of the components' `style { }` blocks, written by the compile above
+    // CSS of the components' `<style>` blocks, written by the compile above
     let rsx_css = root.join(yawn_rsx::project::CSS_FILE);
     if rsx_css.is_file() {
         std::fs::copy(&rsx_css, pkg.join("rsx.css"))?;

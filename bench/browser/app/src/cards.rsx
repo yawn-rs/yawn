@@ -1,7 +1,7 @@
 // A static-heavy block: 200 cards with about a dozen fixed elements and one dynamic number each.
 // This is what most of a landing page looks like.
 component Card(n: usize) {
-    view {
+    <view>
         <div class="card">
             <h3 class="t">"Card title"</h3>
             <p class="d">"Some static description text that never changes, a sentence or two long."</p>
@@ -15,15 +15,15 @@ component Card(n: usize) {
                 <span class="m">"{n}"</span>
             </div>
         </div>
-    }
+    </view>
 }
 
 component Cards() {
-    view {
+    <view>
         <section id="cards">
             for i in 0..200usize key *i {
                 <Card n={i} />
             }
         </section>
-    }
+    </view>
 }

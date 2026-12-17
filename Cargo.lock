@@ -3505,6 +3505,7 @@ dependencies = [
 name = "yawn-rsx"
 version = "0.2.1"
 dependencies = [
+ "grass",
  "huss-transform",
  "proc-macro2",
  "quote",

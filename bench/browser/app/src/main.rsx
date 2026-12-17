@@ -12,7 +12,7 @@ component App() {
     let ping = signal(0u32);
     let cards = signal(false);
 
-    view {
+    <view>
         <div id="controls">
             <button id="ping" on:click={move || ping.update(|p| *p += 1)}>"ping"</button>
             <span id="pingv">"{ping}"</span>
@@ -40,5 +40,5 @@ component App() {
         if cards.get() {
             <Cards />
         }
-    }
+    </view>
 }

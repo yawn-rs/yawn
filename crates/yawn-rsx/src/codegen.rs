@@ -150,7 +150,7 @@ struct Gen<'a> {
     known: &'a Registry,
     path: &'a str,
     /// The attribute that marks the elements of the component being generated, when it has a
-    /// `style { }` block
+    /// `<style>` block
     scope: Option<String>,
 }
 

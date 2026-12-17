@@ -473,7 +473,7 @@ mod tests {
             .unwrap();
         fs::write(
             lib.join("src/card.rsx"),
-            "component Card(title: String, size: u32 = 4) {\n    view { <div class=\"card\">{title}</div> }\n}\n",
+            "component Card(title: String, size: u32 = 4) {\n    <view><div class=\"card\">{title}</div></view>\n}\n",
         )
         .unwrap();
         assert!(git(&lib, &["init", "-q"]));
@@ -493,7 +493,7 @@ mod tests {
         fs::write(app.join("Yawn.toml"), "").unwrap();
         fs::write(
             app.join("src/main.rsx"),
-            "use gitlib::Card;\n\ncomponent App() {\n    view { <Card title=\"hi\" /> }\n}\n",
+            "use gitlib::Card;\n\ncomponent App() {\n    <view><Card title=\"hi\" /></view>\n}\n",
         )
         .unwrap();
         if let Err(e) = find(&app) {

@@ -51,7 +51,7 @@ pub fn locate(d: &FileDiagnostic) -> Located {
     }
 }
 
-/// The selectors of `style { }` blocks that match no element of their component, as warnings
+/// The selectors of `<style>` blocks that match no element of their component, as warnings
 pub fn style_warnings(root: &Path) -> Vec<Located> {
     project::style_warnings(root)
         .iter()
@@ -114,7 +114,7 @@ mod tests {
         let root = temp("remap");
         fs::write(
             root.join("src/a.rsx"),
-            "component A() {\n    let n = signal(1);\n    view { <p>{n}</p> }\n}\n",
+            "component A() {\n    let n = signal(1);\n    <view><p>{n}</p></view>\n}\n",
         )
         .unwrap();
         compile(&root).unwrap();
@@ -139,10 +139,10 @@ mod tests {
         let root = temp("entry");
         fs::write(
             root.join("src/main.rsx"),
-            "use crate::card::Card;\n\ncomponent App() {\n    view { <Card /> }\n}\n",
+            "use crate::card::Card;\n\ncomponent App() {\n    <view><Card /></view>\n}\n",
         )
         .unwrap();
-        fs::write(root.join("src/card.rsx"), "component Card() { view { <b /> } }\n").unwrap();
+        fs::write(root.join("src/card.rsx"), "component Card() { <view><b /></view> }\n").unwrap();
         compile(&root).unwrap();
         let client = fs::read_to_string(root.join(project::CLIENT_ROOT)).unwrap();
         assert!(
@@ -184,17 +184,20 @@ mod tests {
             "[package]\nname = \"t\"\nversion = \"0.1.0\"\n[dependencies]\nyawn-web = \"0.1\"\n",
         )
         .unwrap();
-        fs::write(root.join("src/main.rsx"), "component App() { view { <b /> } }\n").unwrap();
-        fs::write(root.join("src/routes/layout.rsx"), "component Layout() { view { <main /> } }\n")
-            .unwrap();
+        fs::write(root.join("src/main.rsx"), "component App() { <view><b /></view> }\n").unwrap();
+        fs::write(
+            root.join("src/routes/layout.rsx"),
+            "component Layout() { <view><main /></view> }\n",
+        )
+        .unwrap();
         fs::write(
             root.join("src/routes/index.rsx"),
-            "component Index() { view { <p>\"home\"</p> } }\n",
+            "component Index() { <view><p>\"home\"</p></view> }\n",
         )
         .unwrap();
         fs::write(
             root.join("src/routes/users/[id].rsx"),
-            "component Id() { view { <p>\"user\"</p> } }\n",
+            "component Id() { <view><p>\"user\"</p></view> }\n",
         )
         .unwrap();
         compile(&root).unwrap();
@@ -232,7 +235,7 @@ mod tests {
     #[test]
     fn hand_written_crate_roots_are_never_overwritten() {
         let root = temp("handwritten");
-        fs::write(root.join("src/main.rsx"), "component App() { view { <b /> } }\n").unwrap();
+        fs::write(root.join("src/main.rsx"), "component App() { <view><b /></view> }\n").unwrap();
         fs::write(root.join("src/lib.rs"), "// mine\n").unwrap();
         let errs = compile(&root).unwrap_err();
         assert!(
@@ -247,7 +250,7 @@ mod tests {
     #[test]
     fn main_rsx_needs_an_app_component() {
         let root = temp("noapp");
-        fs::write(root.join("src/main.rsx"), "component Other() { view { <b /> } }\n").unwrap();
+        fs::write(root.join("src/main.rsx"), "component Other() { <view><b /></view> }\n").unwrap();
         let errs = compile(&root).unwrap_err();
         assert!(
             errs[0].diagnostic.message.contains("component App()"),
@@ -262,7 +265,7 @@ mod tests {
         let root = temp("errors");
         fs::write(
             root.join("src/b.rsx"),
-            "component B() {\n    view {\n        <p>oops</p>\n    }\n}\n",
+            "component B() {\n    <view>\n        <p>oops</p>\n    </view>\n}\n",
         )
         .unwrap();
         let errs = compile(&root).unwrap_err();
@@ -275,7 +278,7 @@ mod tests {
     #[test]
     fn unchanged_output_is_not_rewritten() {
         let root = temp("stable");
-        fs::write(root.join("src/c.rsx"), "component C() { view { <b /> } }\n").unwrap();
+        fs::write(root.join("src/c.rsx"), "component C() { <view><b /></view> }\n").unwrap();
         assert!(compile(&root).unwrap().written > 0);
         assert_eq!(
             compile(&root).unwrap().written,
@@ -288,8 +291,8 @@ mod tests {
     #[test]
     fn removed_rsx_files_lose_their_generated_module() {
         let root = temp("stale");
-        fs::write(root.join("src/d.rsx"), "component D() { view { <b /> } }\n").unwrap();
-        fs::write(root.join("src/e.rsx"), "component E() { view { <b /> } }\n").unwrap();
+        fs::write(root.join("src/d.rsx"), "component D() { <view><b /></view> }\n").unwrap();
+        fs::write(root.join("src/e.rsx"), "component E() { <view><b /></view> }\n").unwrap();
         compile(&root).unwrap();
         fs::remove_file(root.join("src/e.rsx")).unwrap();
         compile(&root).unwrap();
@@ -302,7 +305,7 @@ mod tests {
     #[test]
     fn module_conflicts_are_reported() {
         let root = temp("conflict");
-        fs::write(root.join("src/f.rsx"), "component F() { view { <b /> } }\n").unwrap();
+        fs::write(root.join("src/f.rsx"), "component F() { <view><b /></view> }\n").unwrap();
         fs::write(root.join("src/f.rs"), "").unwrap();
         let errs = compile(&root).unwrap_err();
         assert!(
