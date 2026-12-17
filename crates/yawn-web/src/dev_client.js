@@ -73,7 +73,7 @@
   var stylesReady = Promise.resolve();
   function swapCss(href, rev, quiet) {
     var old = [].slice.call(document.querySelectorAll('link[rel=stylesheet]'))
-      .filter(function (l) { return new URL(l.href).pathname === href; });
+      .filter(function (l) { var u = new URL(l.href); return u.origin === location.origin && u.pathname === href; });
     if (!old.length) old = [null];
     var ready = Promise.all(old.map(function (o) {
       return new Promise(function (resolve, reject) {
@@ -219,7 +219,10 @@
           return [link.dataset.yawnBoot, await r.text()];
         }))
       ]);
-      Array.from(page.querySelectorAll('link[rel=stylesheet]')).forEach(function (link) { swapCss(new URL(link.getAttribute('href'), location.href).pathname, rev, true); });
+      Array.from(page.querySelectorAll('link[rel=stylesheet]')).forEach(function (link) {
+        var u = new URL(link.getAttribute('href'), location.href);
+        if (u.origin === location.origin) swapCss(u.pathname, rev, true);
+      });
       await stylesReady;
       var module = loaded[0], previous = window.__yawnModule;
       if (!previous || !previous.__yawn_dispose || !module.__yawn_dispose) throw new Error('Client cannot be replaced');
