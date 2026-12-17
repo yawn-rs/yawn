@@ -103,21 +103,21 @@
     </context>
 
     <context id="view-block">
-      <start>\bview\s*\{</start>
-      <end>\}</end>
+      <start>&lt;(?:view)?&gt;</start>
+      <end>&lt;/(?:view)?&gt;</end>
       <include>
-        <context sub-pattern="0" where="start" style-ref="keyword"/>
-        <context sub-pattern="0" where="end" style-ref="bracket"/>
+        <context sub-pattern="0" where="start" style-ref="tag"/>
+        <context sub-pattern="0" where="end" style-ref="tag"/>
         <context ref="view-content"/>
       </include>
     </context>
 
     <context id="style-block">
-      <start>\bstyle\s*\{</start>
-      <end>\}</end>
+      <start>&lt;style(?:\s+lang="[a-z]*")?&gt;</start>
+      <end>&lt;/style&gt;</end>
       <include>
-        <context sub-pattern="0" where="start" style-ref="keyword"/>
-        <context sub-pattern="0" where="end" style-ref="bracket"/>
+        <context sub-pattern="0" where="start" style-ref="tag"/>
+        <context sub-pattern="0" where="end" style-ref="tag"/>
         <context ref="css:css"/>
       </include>
     </context>

@@ -178,6 +178,16 @@ static int read_ident(TSLexer *l, char *buf, int cap) {
   return n;
 }
 
+// After a `/` that was just consumed: whether `style>` follows, which makes it the end of a `<style>`.
+static bool style_end(TSLexer *l) {
+  const char *w = "style>";
+  for (int i = 0; w[i]; i++) {
+    if (l->lookahead != (int32_t)w[i]) return false;
+    adv(l);
+  }
+  return true;
+}
+
 // Core: consume Rust (or CSS when `css`) text until a stop condition at nesting depth 0.
 // The token ends (mark_end) where the stop begins. Returns true if a non-empty token was made.
 static bool scan(TSLexer *l, Stop stop, bool css, bool split_js, State *st) {
@@ -196,7 +206,31 @@ static bool scan(TSLexer *l, Stop stop, bool css, bool split_js, State *st) {
     else if (!is_ws(c)) line_start = false;
     int32_t before = prev_sig;
     if (!is_ws(c)) prev_sig = c;
-    if (c == '"' || (css && c == '\'')) { adv(l); skip_string(l, c); any = true; marked = true; l->mark_end(l); continue; }
+    if (css) {
+      // the text of a `<style>` is not read at all: it ends at `</style>`
+      adv(l);
+      if (c == '<' && l->lookahead == '/') {
+        adv(l);
+        if (style_end(l)) return marked;
+      }
+      any = true; marked = true; l->mark_end(l);
+      continue;
+    }
+    if (stop == STOP_VIEW && c == '<' && depth == 0 && (before == 0 || before == ';' || before == '}' || before == '{')) {
+      // `<view>`, `<>` and `<style` start the blocks that end a component
+      adv(l);
+      bool block = l->lookahead == '>';
+      if (!block && is_id_start(l->lookahead)) {
+        char id[8];
+        int n = read_ident(l, id, sizeof id);
+        block = ((n == 4 && strcmp(id, "view") == 0) || (n == 5 && strcmp(id, "style") == 0)) &&
+                (is_ws(l->lookahead) || l->lookahead == '>');
+      }
+      if (block) return marked;
+      any = true; marked = true; l->mark_end(l);
+      continue;
+    }
+    if (c == '"') { adv(l); skip_string(l, c); any = true; marked = true; l->mark_end(l); continue; }
     if (c == '\'' && !css) { skip_char_or_lifetime(l); any = true; marked = true; l->mark_end(l); continue; }
     if (c == '/') {
       adv(l);
@@ -246,10 +280,6 @@ static bool scan(TSLexer *l, Stop stop, bool css, bool split_js, State *st) {
           // lower-case one): it is the keyword all the same, and must not swallow the components after it
           while (is_ws(l->lookahead)) adv(l);
           if ((l->lookahead >= 'A' && l->lookahead <= 'Z') || at_line_start) return marked;
-        }
-        if (stop == STOP_VIEW && ((n == 4 && strcmp(id, "view") == 0) || (n == 5 && strcmp(id, "style") == 0))) {
-          while (is_ws(l->lookahead)) adv(l);
-          if (l->lookahead == '{') return marked;
         }
         if (stop == STOP_KEY && n == 3 && strcmp(id, "key") == 0 && any) {
           if (is_ws(l->lookahead)) return marked;
