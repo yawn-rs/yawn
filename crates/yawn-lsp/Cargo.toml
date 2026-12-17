@@ -10,6 +10,9 @@ include = ["src/**", "data/tailwind-classes.txt", "web/dist/web.cjs"]
 categories = ["development-tools", "web-programming"]
 rust-version.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "yawn-lsp"
 path = "src/main.rs"

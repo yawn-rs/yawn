@@ -57,6 +57,8 @@ pub enum Command {
     Upgrade(UpgradeArgs),
     /// Show the environment Yawn sees
     Info,
+    /// Run the language server of `.rsx` files over stdio, for editors
+    Lsp,
 }
 
 #[derive(Args, Debug)]
@@ -119,6 +121,12 @@ pub fn execute(cli: Cli, caps: &Caps) -> Result<ExitCode, CliError> {
         }
         Some(Command::Upgrade(args)) => crate::upgrade::run(args.check)?,
         Some(Command::Clean) => commands::clean()?,
+        Some(Command::Lsp) => {
+            return match yawn_lsp::server::run() {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(e) => Err(CliError::new(format!("language server: {e}"))),
+            };
+        }
         Some(Command::Rsx) => return commands::rsx(cli.global.json),
         Some(Command::Hot(args)) => return crate::hot::run(&args),
         Some(Command::Build(args)) => return crate::build::run(&args),
@@ -144,6 +152,11 @@ mod tests {
         let c = parse(&["info"]).unwrap();
         assert_eq!(c.global.level, Level::Info);
         assert_eq!(c.global.color, ColorChoice::Auto);
+    }
+
+    #[test]
+    fn lsp_is_a_subcommand() {
+        assert!(matches!(parse(&["lsp"]).unwrap().command, Some(Command::Lsp)));
     }
 
     #[test]
