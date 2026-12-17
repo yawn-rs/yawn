@@ -51,6 +51,7 @@ pub struct WebBackend {
     templates: HashMap<usize, Node>,
     /// Elements handed out by `element_by_id`, so asking again doesn't take another slot
     by_id: HashMap<String, NodeId>,
+    last_title: Option<String>,
     doc: dom::Document,
 }
 
@@ -64,6 +65,7 @@ impl WebBackend {
             next_listener: 0,
             templates: HashMap::new(),
             by_id: HashMap::new(),
+            last_title: None,
             doc: document(),
         }
     }
@@ -92,6 +94,7 @@ impl WebBackend {
             next_listener,
             templates: HashMap::new(),
             by_id: HashMap::new(),
+            last_title: None,
             doc: document(),
         }
     }
@@ -382,7 +385,11 @@ impl Backend for WebBackend {
     }
 
     fn set_title(&mut self, title: &str) {
-        document().set_title(title);
+        if self.last_title.as_deref() == Some(title) {
+            return;
+        }
+        self.last_title = Some(title.to_string());
+        self.doc.set_title(title);
     }
 
     fn element_by_id(&mut self, id: &str) -> Option<NodeId> {
