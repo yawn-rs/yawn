@@ -300,6 +300,7 @@ pub fn rewrite(
     let s = source.as_bytes();
     let mut out = String::new();
     let (mut depth, mut i, mut copied, mut count) = (0usize, 0usize, 0usize, 0usize);
+    let mut parens = 0usize;
     while i < s.len() {
         let j = skip(s, i);
         if j != i {
@@ -309,7 +310,10 @@ pub fn rewrite(
         match s[i] {
             b'{' => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
+            b'(' | b'[' => parens += 1,
+            b')' | b']' => parens = parens.saturating_sub(1),
             b'i' if depth == 0
+                && parens == 0
                 && source[i..].starts_with("impl")
                 && (i == 0 || !is_ident(s[i - 1]))
                 && source[i + 4..].starts_with([' ', '<']) =>
@@ -400,6 +404,20 @@ mod tests {
         let src = "impl Profile { fn a(&self) {} }\nimpl Default for Profile { fn default() -> Self { loop {} } }\n";
         assert_eq!(rewrite(src, &set(&["Profile"]), &set(&["Profile"])).unwrap(), None);
         assert_eq!(rewrite(src, &set(&[]), &set(&[])).unwrap(), None);
+    }
+
+    #[test]
+    fn an_impl_trait_in_a_signature_is_not_an_impl_block() {
+        let src = "pub fn url(path: impl ::core::fmt::Display) -> String {\n    path.to_string()\n}\npub fn all(n: &[impl Clone]) -> impl Iterator<Item = u8> {\n    1..2\n}\nimpl Profile {\n    fn a(&self) {}\n}\n";
+        let out = rewrite(src, &set(&["Profile"]), &set(&[])).unwrap().unwrap();
+        assert!(out.starts_with("pub fn url(path: impl ::core::fmt::Display) -> String {"));
+        assert!(out.contains("pub fn all(n: &[impl Clone]) -> impl Iterator<Item = u8> {"));
+        assert!(out.contains("impl __ProfileExt1 for Profile {"));
+        assert_eq!(
+            rewrite(&src[..src.find("impl Profile").unwrap()], &set(&["Profile"]), &set(&[]))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
