@@ -56,10 +56,21 @@ pub fn patch_glue(pkg: &Path) -> bool {
 
 /// Whether this machine can link side modules: `rust-lld` ships with rustup's `rustc` component
 pub fn available() -> Result<(), String> {
-    if Dynamic::new(Path::new("."), Path::new("."), &[]).linker().is_none() {
-        return Err("rust-lld not found".into());
-    }
-    Ok(())
+    rust_lld().map(|_| ()).ok_or_else(|| "rust-lld not found".into())
+}
+
+fn rust_lld() -> Option<PathBuf> {
+    let out = |args: &[&str]| {
+        Command::new("rustc")
+            .args(args)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let sysroot = out(&["--print", "sysroot"])?;
+    let host = out(&["-vV"])?.lines().find_map(|l| l.strip_prefix("host: ").map(str::to_string))?;
+    let lld = Path::new(sysroot.trim()).join("lib/rustlib").join(host).join("bin/rust-lld");
+    lld.is_file().then_some(lld)
 }
 
 /// A route file in a crate of its own
@@ -1397,19 +1408,7 @@ impl Dynamic {
 
     pub fn linker(&mut self) -> Option<PathBuf> {
         if self.lld.is_none() {
-            let out = |args: &[&str]| {
-                Command::new("rustc")
-                    .args(args)
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            };
-            let sysroot = out(&["--print", "sysroot"])?;
-            let host = out(&["-vV"])?
-                .lines()
-                .find_map(|l| l.strip_prefix("host: ").map(str::to_string))?;
-            let lld = Path::new(sysroot.trim()).join("lib/rustlib").join(host).join("bin/rust-lld");
-            lld.is_file().then(|| self.lld = Some(lld))?;
+            self.lld = rust_lld();
         }
         self.lld.clone()
     }
