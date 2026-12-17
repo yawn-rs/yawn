@@ -278,6 +278,18 @@ impl Server {
         }
         let root = doc.root.clone();
         let word_range = range_json(&doc.text, a, b);
+        let in_dependency = root.as_ref().is_some_and(|root| {
+            self.index.find(&name).is_some() && self.index.path_of(&name, root).is_none()
+        });
+        if in_dependency
+            && matches!(r.method.as_str(), "textDocument/prepareRename" | "textDocument/rename")
+        {
+            self.respond_error(
+                r.id.clone(),
+                "this component is declared in a dependency: rename it there",
+            );
+            return true;
+        }
         match r.method.as_str() {
             "textDocument/definition"
             | "textDocument/declaration"

@@ -6,7 +6,7 @@ pub struct Comp {
     pub name_at: (usize, usize),
     /// From the `component` keyword (or `pub`) to the closing brace
     pub full: (usize, usize),
-    /// The Rust between the opening brace and the first `view` / `style` block
+    /// The Rust between the opening brace and the first `<view>` / `<style>` block
     pub setup: (usize, usize),
     pub params: String,
 }
@@ -71,7 +71,7 @@ pub fn components(src: &str) -> Vec<Comp> {
                     j = e;
                 }
                 let Some(open) = open else { break };
-                let close = scan::find_close(src, open, src.len()).unwrap_or(src.len());
+                let close = yawn_rsx::blocks::body_close(src, open, src.len()).unwrap_or(src.len());
                 let setup_end = first_block(src, open + 1, close);
                 out.push(Comp {
                     name: src[n0..n1].to_string(),
@@ -92,27 +92,7 @@ pub fn components(src: &str) -> Vec<Comp> {
 }
 
 fn first_block(src: &str, from: usize, to: usize) -> usize {
-    let mut i = from;
-    let mut depth = 0usize;
-    while i < to {
-        let Ok((kind, end)) = scan::token(&src[..to], i) else {
-            break;
-        };
-        match kind {
-            Kind::Open(_) => depth += 1,
-            Kind::Close(_) => depth = depth.saturating_sub(1),
-            Kind::Ident if depth == 0 && matches!(&src[i..end], "view" | "style") => {
-                if let Ok(after) = scan::skip_trivia(src, end, to)
-                    && src[after..to].starts_with('{')
-                {
-                    return i;
-                }
-            }
-            _ => {}
-        }
-        i = end;
-    }
-    to
+    yawn_rsx::blocks::find(src, from, to).first().map_or(to, |b| b.start)
 }
 
 /// Byte ranges of every identifier `name` in `src`
@@ -148,7 +128,7 @@ mod tests {
 
     #[test]
     fn finds_components_with_setup_and_params() {
-        let src = "use a::B;\npub component Card(title: String, n: i32) {\n    let x = 1;\n    view { <b>{x}</b> }\n}\ncomponent Other() { view { <i/> } }\n";
+        let src = "use a::B;\npub component Card(title: String, n: i32) {\n    let x = 1;\n    <view><b>{x}</b></view>\n}\ncomponent Other() { <view><i/></view> }\n";
         let c = components(src);
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].name, "Card");
@@ -161,7 +141,7 @@ mod tests {
 
     #[test]
     fn params_of_a_generic_component() {
-        let src = "component List<F: Fn(u8) -> u8>(items: Vec<u8>, f: F) where F: Fn(u8) { let a = 1; view { <b/> } }";
+        let src = "component List<F: Fn(u8) -> u8>(items: Vec<u8>, f: F) where F: Fn(u8) { let a = 1; <view><b/></view> }";
         let c = components(src);
         assert_eq!(c[0].params, "items: Vec<u8>, f: F");
         assert_eq!(src[c[0].setup.0..c[0].setup.1].trim(), "let a = 1;");
@@ -169,7 +149,7 @@ mod tests {
 
     #[test]
     fn occurrences_skip_strings_and_comments() {
-        let src = "use x::Card; // Card\ncomponent A() { view { <Card /> \"Card\" } }";
+        let src = "use x::Card; // Card\ncomponent A() { <view><Card /> \"Card\"</view> }";
         assert_eq!(occurrences(src, "Card").len(), 2);
     }
 

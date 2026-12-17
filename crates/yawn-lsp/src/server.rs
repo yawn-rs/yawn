@@ -105,6 +105,9 @@ struct Doc {
 
 enum Pending {
     Init,
+    /// Hover on a component tag answered for another place (the `use` that imports it): the popup
+    /// stays at the tag
+    TagHover(Range),
     /// Code actions of rust-analyzer plus ours
     CodeAction(Url, Vec<Value>),
     ActionResolve,
@@ -534,6 +537,14 @@ impl Server {
         {
             return;
         }
+        if r.method == "textDocument/hover"
+            && let Some(name) =
+                self.docs.get(&uri).and_then(|d| component_name_at(&d.text.s, offset))
+            && self.index.find(&name).is_none()
+            && self.tag_hover_via_ra(&uri, &r, pos, offset, &name)
+        {
+            return;
+        }
         let Some(doc) = self.docs.get(&uri) else {
             return self.respond(r.id, Value::Null);
         };
@@ -674,8 +685,16 @@ impl Server {
 
     fn web_items(&mut self, ctx: &Ctx, src: &str, pos: Position) -> Option<Vec<Value>> {
         let (op, text) = match ctx {
-            Ctx::Css { .. } => ("cssComplete", mask::css(src)),
-            Ctx::Rust | Ctx::None | Ctx::Class { .. } => return None,
+            Ctx::Css { .. } => (
+                if mask::css_lang(src) == "scss" { "scssComplete" } else { "cssComplete" },
+                mask::css(src),
+            ),
+            Ctx::Rust
+            | Ctx::None
+            | Ctx::Class { .. }
+            | Ctx::BlockTag { .. }
+            | Ctx::StyleAttr { .. }
+            | Ctx::StyleLang { .. } => return None,
             _ => ("htmlComplete", mask::html(src)),
         };
         let r = self.web()?.call(
@@ -696,7 +715,10 @@ impl Server {
             return component_hover(h);
         }
         let (op, text) = match ctx {
-            Ctx::Css { .. } => ("cssHover", mask::css(src)),
+            Ctx::Css { .. } => (
+                if mask::css_lang(src) == "scss" { "scssHover" } else { "cssHover" },
+                mask::css(src),
+            ),
             Ctx::Tag { .. } | Ctx::Attr { .. } | Ctx::Event { .. } => {
                 ("htmlHover", mask::html(src))
             }
@@ -732,9 +754,12 @@ impl Server {
             let found = if css.trim().is_empty() {
                 None
             } else {
-                self.web().and_then(|w| {
-                    w.call("cssDiagnostics", &css, 0, 0, std::time::Duration::from_secs(2))
-                })
+                let op = if mask::css_lang(&src) == "scss" {
+                    "scssDiagnostics"
+                } else {
+                    "cssDiagnostics"
+                };
+                self.web().and_then(|w| w.call(op, &css, 0, 0, std::time::Duration::from_secs(2)))
             };
             found
                 .and_then(|v| serde_json::from_value::<Vec<Diagnostic>>(v).ok())
@@ -912,6 +937,52 @@ impl Server {
             method: "textDocument/publishDiagnostics".into(),
             params: json!({"uri": uri, "diagnostics": []}),
         }));
+    }
+
+    /// Hover on a component that is not written in `.rsx` (a struct of a crate, `Router`): what
+    /// rust-analyzer says about it, asked at the tag in the generated code, or else at the `use` that
+    /// brings the name in
+    fn tag_hover_via_ra(
+        &mut self,
+        uri: &Url,
+        r: &Request,
+        pos: Position,
+        offset: usize,
+        name: &str,
+    ) -> bool {
+        if self.ra_in.is_none() {
+            return false;
+        }
+        let Some(doc) = self.docs.get(uri) else {
+            return false;
+        };
+        let Some(g) = doc.r#gen.as_ref() else {
+            return false;
+        };
+        let mut candidates = vec![pos];
+        if let Some(at) = use_of(&doc.text.s, name) {
+            candidates.push(doc.text.position(at));
+        }
+        let Some(gp) =
+            candidates.into_iter().find_map(|p| src_to_gen(&g.map, &doc.text, &g.text, p))
+        else {
+            return false;
+        };
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let src = &doc.text.s;
+        let from = src[..offset].rfind(|c: char| !word(c)).map_or(0, |n| n + 1);
+        let to = src[offset..].find(|c: char| !word(c)).map_or(src.len(), |n| offset + n);
+        let range = Range::new(doc.text.position(from), doc.text.position(to));
+        let mut params = r.params.clone();
+        params["textDocument"]["uri"] = json!(g.uri);
+        params["position"] = json!(gp);
+        self.pending.insert(r.id.clone(), Pending::TagHover(range));
+        self.send_ra(Message::Request(Request {
+            id: r.id.clone(),
+            method: r.method.clone(),
+            params,
+        }));
+        true
     }
 
     fn prop_hover(
@@ -1285,6 +1356,11 @@ impl Server {
                 res
             }
             Pending::Hover(uri) => {
+                if res.pointer("/contents/value").and_then(Value::as_str)
+                    == Some("```rust\n{unknown}\n```")
+                {
+                    return Value::Null;
+                }
                 if let (Some(doc), Some(range)) = (self.docs.get(&uri), res.get("range").cloned())
                     && let Some(g) = &doc.r#gen
                 {
@@ -1297,6 +1373,12 @@ impl Server {
                             res.as_object_mut().map(|o| o.remove("range"));
                         }
                     }
+                }
+                res
+            }
+            Pending::TagHover(range) => {
+                if res.is_object() {
+                    res["range"] = json!(range);
                 }
                 res
             }
@@ -1534,6 +1616,27 @@ mod project_rust_tests {
     }
 }
 
+/// Where `name` is imported by a `use` of the file
+fn use_of(src: &str, name: &str) -> Option<usize> {
+    let mut at = 0;
+    for line in src.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") {
+            let mut from = 0;
+            while let Some(n) = line[from..].find(name) {
+                let (a, b) = (from + n, from + n + name.len());
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                if !line[..a].ends_with(word) && !line[b..].starts_with(word) {
+                    return Some(at + a);
+                }
+                from = b;
+            }
+        }
+        at += line.len();
+    }
+    None
+}
+
 fn component_name_at(src: &str, offset: usize) -> Option<String> {
     let offset = offset.min(src.len());
     let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -1569,5 +1672,15 @@ mod hover_tests {
         assert_eq!(component_name_at(src, 23).as_deref(), Some("Test"));
         assert_eq!(component_name_at(src, 2), None);
         assert_eq!(component_name_at(src, 12), None);
+    }
+
+    #[test]
+    fn finds_the_use_that_imports_a_name() {
+        let src = "use a::b;\nuse yawn_router::{Link, Router};\ncomponent X() {}\n";
+        let at = super::use_of(src, "Router").unwrap();
+        assert_eq!(&src[at..at + 6], "Router");
+        assert!(at > src.find("yawn_router").unwrap());
+        assert_eq!(super::use_of(src, "Rout"), None);
+        assert_eq!(super::use_of(src, "X"), None);
     }
 }

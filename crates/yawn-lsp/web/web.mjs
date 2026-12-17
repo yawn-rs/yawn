@@ -3,7 +3,7 @@
 // everything that is not HTML (or not CSS) has been blanked out, so positions equal the .rsx positions.
 import { createInterface } from 'node:readline';
 import { getLanguageService as html } from 'vscode-html-languageservice';
-import { getCSSLanguageService as css } from 'vscode-css-languageservice';
+import { getCSSLanguageService as css, getSCSSLanguageService as scss } from 'vscode-css-languageservice';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import ts from 'typescript';
 import libs from './libs.gen.mjs';
@@ -63,6 +63,7 @@ function jsHover({ text, line, character, names = [] }) {
 
 const htmlLs = html();
 const cssLs = css();
+const scssLs = scss();
 const markdown = { documentation: ['markdown', 'plaintext'], contentFormat: ['markdown', 'plaintext'] };
 
 function run({ op, text, line = 0, character = 0, names }) {
@@ -88,6 +89,18 @@ function run({ op, text, line = 0, character = 0, names }) {
       const doc = TextDocument.create('file:///v.css', 'css', 0, text);
       return cssLs.doValidation(doc, cssLs.parseStylesheet(doc));
     }
+    case 'scssComplete': {
+      const doc = TextDocument.create('file:///v.scss', 'scss', 0, text);
+      return scssLs.doComplete(doc, position, scssLs.parseStylesheet(doc)).items;
+    }
+    case 'scssHover': {
+      const doc = TextDocument.create('file:///v.scss', 'scss', 0, text);
+      return scssLs.doHover(doc, position, scssLs.parseStylesheet(doc));
+    }
+    case 'scssDiagnostics': {
+      const doc = TextDocument.create('file:///v.scss', 'scss', 0, text);
+      return scssLs.doValidation(doc, scssLs.parseStylesheet(doc));
+    }
     case 'jsComplete':
       return jsComplete({ text, line, character, names });
     case 'jsHover':
@@ -98,6 +111,7 @@ function run({ op, text, line = 0, character = 0, names }) {
 }
 
 cssLs.configure({ validate: true });
+scssLs.configure({ validate: true });
 createInterface({ input: process.stdin }).on('line', (l) => {
   let id = null;
   try {

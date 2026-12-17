@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn maps_both_ways() {
-        let src = "component A() {\n    let n = signal(0);\n    view { <p>{n}</p> }\n}\n";
+        let src = "component A() {\n    let n = signal(0);\n    <view><p>{n}</p></view>\n}\n";
         let c = yawn_rsx::compile(src, "t.rsx").unwrap();
         let (s, g) = (Text::new(src.into()), Text::new(c.rust.clone()));
         let at = Position::new(1, 8); // `n` in `let n`

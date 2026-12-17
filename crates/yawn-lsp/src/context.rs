@@ -15,8 +15,14 @@ pub enum Ctx {
     Event { start: usize },
     /// Between nodes in a view (could start `if`, `for`, a string, a tag)
     Children { start: usize },
-    /// Inside a `style { }` block
+    /// Inside a `<style>` block
     Css { start: usize, prop: Option<String>, in_block: bool },
+    /// After a `<` that starts a block of the component: `<view>`, `<style>` or `<>`
+    BlockTag { start: usize },
+    /// Inside the opening tag of `<style>`, where an attribute name goes
+    StyleAttr { start: usize },
+    /// Inside the value of `lang="..."` of `<style>`
+    StyleLang { start: usize },
     /// Strings and everything else: nothing to offer
     None,
 }
@@ -32,6 +38,7 @@ pub fn context(src: &str, offset: usize) -> Ctx {
         return Ctx::Rust;
     };
     match kind {
+        Block::Ready(ctx) => ctx,
         Block::Setup => Ctx::Rust,
         Block::Style => css_context(src, open + 1, offset),
         Block::View => view_context(src, open + 1, offset),
@@ -39,6 +46,7 @@ pub fn context(src: &str, offset: usize) -> Ctx {
 }
 
 enum Block {
+    Ready(Ctx),
     Setup,
     View,
     Style,
@@ -77,7 +85,7 @@ fn enclosing_block(src: &str, offset: usize) -> Option<(Block, usize)> {
                 if j >= src.len() || offset <= j {
                     return None;
                 }
-                let body_end = scan::find_close(src, j, src.len()).unwrap_or(src.len());
+                let body_end = yawn_rsx::blocks::body_close(src, j, src.len()).unwrap_or(src.len());
                 if offset > body_end {
                     i = body_end + 1;
                     depth = 0;
@@ -93,36 +101,82 @@ fn enclosing_block(src: &str, offset: usize) -> Option<(Block, usize)> {
 }
 
 fn inside_component(src: &str, from: usize, to: usize, offset: usize) -> (Block, usize) {
-    let mut found = (Block::Setup, from);
+    for b in yawn_rsx::blocks::find(src, from, to) {
+        if offset >= b.content.start && offset <= b.content.end {
+            let kind = match b.tag {
+                yawn_rsx::blocks::Tag::View => Block::View,
+                yawn_rsx::blocks::Tag::Style => Block::Style,
+            };
+            return (kind, b.content.start - 1);
+        }
+        if offset > b.start && offset < b.content.start {
+            return (Block::Ready(open_tag(src, b.start, offset)), from);
+        }
+        if offset > b.content.end && offset < b.end {
+            return (Block::Ready(Ctx::None), from);
+        }
+    }
+    if let Some(ctx) = setup_tag(src, from, offset) {
+        return (Block::Ready(ctx), from);
+    }
+    (Block::Setup, from)
+}
+
+/// The `<` of a block that is being typed at the start of a statement of the component body
+fn setup_tag(src: &str, from: usize, offset: usize) -> Option<Ctx> {
+    let lt = src[from..offset].rfind(['<', '>', '{', '}', ';'])? + from;
+    if !src[lt..].starts_with('<') {
+        return None;
+    }
+    let before = src[from..lt].trim_end();
+    let after_block = ["</view>", "</style>", "</>"].iter().any(|t| before.ends_with(t));
+    if !(before.is_empty() || before.ends_with([';', '}', '{']) || after_block) {
+        return None;
+    }
     let mut depth = 0usize;
     let mut i = from;
-    while i < to {
-        let Ok((kind, end)) = scan::token(&src[..to], i) else {
-            break;
-        };
+    while i < lt {
+        let (kind, end) = scan::token(&src[..lt], i).ok()?;
         match kind {
             Kind::Open(_) => depth += 1,
-            Kind::Close(_) => depth = depth.saturating_sub(1),
-            Kind::Ident if depth == 0 && matches!(&src[i..end], "view" | "style") => {
-                if let Ok(after) = scan::skip_trivia(src, end, to)
-                    && src[after..to].starts_with('{')
-                    && after < offset
-                {
-                    let close = scan::find_close(src, after, to).unwrap_or(to);
-                    if offset <= close {
-                        let b = if &src[i..end] == "view" { Block::View } else { Block::Style };
-                        return (b, after);
-                    }
-                    found = (Block::Setup, from);
-                    i = close + 1;
-                    continue;
-                }
-            }
+            Kind::Close(_) => depth = depth.checked_sub(1)?,
             _ => {}
         }
         i = end;
     }
-    found
+    if depth != 0 {
+        return None;
+    }
+    Some(open_tag(src, lt, offset))
+}
+
+/// The cursor is in the opening tag that starts at `lt`
+fn open_tag(src: &str, lt: usize, offset: usize) -> Ctx {
+    let text = &src[lt + 1..offset];
+    let name_len =
+        text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(text.len());
+    if name_len == text.len() {
+        return Ctx::BlockTag { start: lt + 1 };
+    }
+    if &text[..name_len] != "style" {
+        return Ctx::None;
+    }
+    let rest = &text[name_len..];
+    if rest.matches('"').count() % 2 == 1 {
+        let quote = rest.rfind('"').unwrap_or(0);
+        let before = rest[..quote].trim_end();
+        let value = &rest[quote + 1..];
+        if before.ends_with('=') && before[..before.len() - 1].trim_end().ends_with("lang") {
+            let word = value.rfind(|c: char| !c.is_ascii_alphanumeric()).map_or(0, |i| i + 1);
+            return Ctx::StyleLang { start: lt + 1 + name_len + quote + 1 + word };
+        }
+        return Ctx::None;
+    }
+    if rest.ends_with('"') {
+        return Ctx::None;
+    }
+    let word = rest.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).map_or(0, |i| i + 1);
+    Ctx::StyleAttr { start: lt + 1 + name_len + word }
 }
 
 fn css_context(src: &str, from: usize, offset: usize) -> Ctx {
@@ -368,32 +422,42 @@ mod tests {
     #[test]
     fn rust_in_setup_expressions_and_top_level() {
         assert_eq!(at("use std::|\ncomponent A() {}"), Ctx::Rust);
-        assert_eq!(at("component A() { let x = foo.| ; view { <b/> } }"), Ctx::Rust);
-        assert_eq!(at("component A() { view { <p>{foo.|}</p> } }"), Ctx::Rust);
-        assert_eq!(at("component A() { view { <p class={a.|} /> } }"), Ctx::Rust);
-        assert_eq!(at("component A() { view { <p {..a.|} /> } }"), Ctx::Rust, "spread");
-        assert!(matches!(at("component A() { view { <p {..a} cl| /> } }"), Ctx::Attr { .. }));
-        assert_eq!(at("component A() { view { if a.| { <b/> } } }"), Ctx::Rust);
-        assert_eq!(at("component A() { view { for x in a.| key x { <b/> } } }"), Ctx::Rust);
-        assert_eq!(at("component A() { view { <p>\"v {a.|}\"</p> } }"), Ctx::Rust, "interpolation");
+        assert_eq!(at("component A() { let x = foo.| ; <view><b/></view> }"), Ctx::Rust);
+        assert_eq!(at("component A() { <view><p>{foo.|}</p></view> }"), Ctx::Rust);
+        assert_eq!(at("component A() { <view><p class={a.|} /></view> }"), Ctx::Rust);
+        assert_eq!(at("component A() { <view><p {..a.|} /></view> }"), Ctx::Rust, "spread");
+        assert!(matches!(at("component A() { <view><p {..a} cl| /></view> }"), Ctx::Attr { .. }));
+        assert_eq!(at("component A() { <view>if a.| { <b/> }</view> }"), Ctx::Rust);
+        assert_eq!(at("component A() { <view>for x in a.| key x { <b/> }</view> }"), Ctx::Rust);
+        assert_eq!(
+            at("component A() { <view><p>\"v {a.|}\"</p></view> }"),
+            Ctx::Rust,
+            "interpolation"
+        );
     }
 
     #[test]
     fn markup_positions() {
-        assert!(matches!(at("component A() { view { <di| } }"), Ctx::Tag { .. }));
-        assert!(matches!(at("component A() { view { <div cl| } }"), Ctx::Attr { .. }));
-        assert!(matches!(at("component A() { view { <div class=\"a\" | } }"), Ctx::Attr { .. }));
-        assert!(matches!(at("component A() { view { <button on:cl| } }"), Ctx::Event { .. }));
-        assert!(matches!(at("component A() { view { <div></div> | } }"), Ctx::Children { .. }));
-        assert_eq!(at("component A() { view { <div id=\"x|\" /> } }"), Ctx::None);
+        assert!(matches!(at("component A() { <view><di|</view> }"), Ctx::Tag { .. }));
+        assert!(matches!(at("component A() { <view><div cl|</view> }"), Ctx::Attr { .. }));
+        assert!(matches!(
+            at("component A() { <view><div class=\"a\" |</view> }"),
+            Ctx::Attr { .. }
+        ));
+        assert!(matches!(at("component A() { <view><button on:cl|</view> }"), Ctx::Event { .. }));
+        assert!(matches!(at("component A() { <view><div></div> |</view> }"), Ctx::Children { .. }));
+        assert_eq!(at("component A() { <view><div id=\"x|\" /></view> }"), Ctx::None);
         assert_eq!(
-            at("component A() { view { <div class=\"flex p-|\" /> } }"),
-            Ctx::Class { start: 40 }
+            at("component A() { <view><div class=\"flex p-|\" /></view> }"),
+            Ctx::Class { start: 39 }
         );
-        assert!(matches!(at("component A() { view { <div class=\"|\" /> } }"), Ctx::Class { .. }));
-        assert_eq!(at("component A() { view { <div class=\"a {x.|}\" /> } }"), Ctx::Rust);
-        assert_eq!(at("component A() { view { <div class=\"a\" id=\"x|\" /> } }"), Ctx::None);
-        match at("component A() { view { <Card ti| /> } }") {
+        assert!(matches!(
+            at("component A() { <view><div class=\"|\" /></view> }"),
+            Ctx::Class { .. }
+        ));
+        assert_eq!(at("component A() { <view><div class=\"a {x.|}\" /></view> }"), Ctx::Rust);
+        assert_eq!(at("component A() { <view><div class=\"a\" id=\"x|\" /></view> }"), Ctx::None);
+        match at("component A() { <view><Card ti| /></view> }") {
             Ctx::Attr { tag, .. } => assert_eq!(tag, "Card"),
             c => panic!("{c:?}"),
         }
@@ -402,24 +466,60 @@ mod tests {
     #[test]
     fn css_positions() {
         assert!(matches!(
-            at("component A() { view { <b/> } style { .x { col| } } }"),
+            at("component A() { <view> <b/> </view> <style> .x { col| } </style> }"),
             Ctx::Css { prop: None, in_block: true, .. }
         ));
-        match at("component A() { view { <b/> } style { .x { display: fl| } } }") {
+        match at("component A() { <view> <b/> </view> <style> .x { display: fl| } </style> }") {
             Ctx::Css { prop, .. } => assert_eq!(prop.as_deref(), Some("display")),
             c => panic!("{c:?}"),
         }
         assert!(matches!(
-            at("component A() { style { .x| } view { <b/> } }"),
+            at("component A() { <style> .x| </style> <view><b/></view> }"),
             Ctx::Css { in_block: false, .. }
         ));
     }
 
     #[test]
     fn a_tag_right_after_a_closing_tag() {
-        let hero = "component HeroTitle() {\n    let plain = true;\n    view {\n        if plain {\n            {t(\"a\")}\n        } else {\n            {before.get()}\n            <span class=\"x\" data-text={word.get()} style=\"--pop-main: #7c68e6;\">{word.get()}</span><Test|/>\n            {after.get()}\n        }\n    }\n}\n";
+        let hero = "component HeroTitle() {\n    let plain = true;\n    <view>\n        if plain {\n            {t(\"a\")}\n        } else {\n            {before.get()}\n            <span class=\"x\" data-text={word.get()} style=\"--pop-main: #7c68e6;\">{word.get()}</span><Test|/>\n            {after.get()}\n        }\n    </view>\n}\n";
         assert!(matches!(at(hero), Ctx::Tag { .. }), "{:?}", at(hero));
-        assert!(matches!(at("component A() { view { <b>\"x\"</b><Te| } }"), Ctx::Tag { .. }));
-        assert!(matches!(at("component A() { view { <b>{x}</b><Te| } }"), Ctx::Tag { .. }));
+        assert!(matches!(at("component A() { <view><b>\"x\"</b><Te|</view> }"), Ctx::Tag { .. }));
+        assert!(matches!(at("component A() { <view><b>{x}</b><Te|</view> }"), Ctx::Tag { .. }));
+    }
+
+    #[test]
+    fn the_blocks_of_a_component_are_completed_as_they_are_typed() {
+        let start = |text: &str, from: &str| text.find(from).unwrap() + from.len();
+        let t = "component A() { let n = 1; <|";
+        assert_eq!(at(t), Ctx::BlockTag { start: start(t, "<") });
+        let t = "component A() { let n = 1; <vi|";
+        assert_eq!(at(t), Ctx::BlockTag { start: start(t, "<") });
+        let t = "component A() { <view></view> <st|";
+        assert_eq!(at(t), Ctx::BlockTag { start: start(t, "</view> <") });
+        let t = "component A() { <view></view> <style |";
+        assert_eq!(at(t), Ctx::StyleAttr { start: start(t, "<style ") });
+        let t = "component A() { <view></view> <style la|";
+        assert_eq!(at(t), Ctx::StyleAttr { start: start(t, "<style ") });
+        let t = "component A() { <view></view> <style lang=\"|";
+        assert_eq!(at(t), Ctx::StyleLang { start: start(t, "lang=\"") });
+        let t = "component A() { <view></view> <style lang=\"sc|";
+        assert_eq!(at(t), Ctx::StyleLang { start: start(t, "lang=\"") });
+        assert_eq!(
+            at("component A() { <view></view> <style lang=\"scss\"|>x</style> }"),
+            Ctx::None
+        );
+        assert_eq!(at("component A() { let a = b <| c; }"), Ctx::Rust);
+        assert_eq!(at("component A() { if x { <| } <view></view> }"), Ctx::Rust);
+        assert_eq!(at("component A() { f(a < b|); <view></view> }"), Ctx::Rust);
+    }
+
+    #[test]
+    fn style_and_view_content_follow_the_new_tags() {
+        assert!(matches!(
+            at("component A() { <view></view> <style lang=\"scss\">.a { | }</style> }"),
+            Ctx::Css { in_block: true, .. }
+        ));
+        assert!(matches!(at("component A() { <>|</> }"), Ctx::Children { .. }));
+        assert!(matches!(at("component A() { <><di|</> }"), Ctx::Tag { .. }));
     }
 }
