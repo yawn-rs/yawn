@@ -6,7 +6,7 @@ pub struct Comp {
     pub name_at: (usize, usize),
     /// From the `component` keyword (or `pub`) to the closing brace
     pub full: (usize, usize),
-    /// The Rust between the opening brace and the first `<view>` / `<style>` block
+    /// The Rust between the opening brace and the `<view>`
     pub setup: (usize, usize),
     pub params: String,
 }

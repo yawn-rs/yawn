@@ -159,6 +159,34 @@ pub fn complete(
                     *it = item(text, *start, offset, &name, 10, None, insert);
                 }
             }
+            html.retain(|i| i["label"] != "style");
+            for (label, insert, doc) in [
+                (
+                    "style",
+                    "style>\n\t$0\n</style>",
+                    "styles limited to the elements of the component",
+                ),
+                (
+                    "style lang=\"scss\"",
+                    "style lang=\"scss\">\n\t$0\n</style>",
+                    "SCSS styles limited to the elements of the component",
+                ),
+                (
+                    "style lang=\"sass\"",
+                    "style lang=\"sass\">\n\t$0\n</style>",
+                    "Sass (indented) styles limited to the elements of the component",
+                ),
+            ] {
+                html.push(item(
+                    text,
+                    *start,
+                    offset,
+                    label,
+                    KIND_KEYWORD,
+                    Some(doc.into()),
+                    insert.into(),
+                ));
+            }
             if !html.iter().any(|i| i["label"] == "slot") {
                 html.push(item(
                     text,
@@ -387,24 +415,6 @@ pub fn complete(
                 KIND_KEYWORD,
                 Some("the markup of the component, short for <view>".into()),
                 ">\n\t$0\n</>".into(),
-            ),
-            item(
-                text,
-                *start,
-                offset,
-                "style",
-                KIND_KEYWORD,
-                Some("styles limited to the elements of the component".into()),
-                "style>\n\t$0\n</style>".into(),
-            ),
-            item(
-                text,
-                *start,
-                offset,
-                "style lang=\"scss\"",
-                KIND_KEYWORD,
-                Some("SCSS styles limited to the elements of the component".into()),
-                "style lang=\"scss\">\n\t$0\n</style>".into(),
             ),
         ],
         Ctx::StyleAttr { start } => vec![item(

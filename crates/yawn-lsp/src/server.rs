@@ -651,7 +651,7 @@ impl Server {
                 };
                 json!({"isIncomplete": true, "items": items})
             } else if r.method == "textDocument/completion" {
-                let html = self.web_items(&ctx, &src, pos);
+                let html = self.web_items(&ctx, &src, pos, offset);
                 let imports = self.component_imports(&uri);
                 Value::Array(complete::complete(&ctx, &text, offset, &self.index, html, &imports))
             } else {
@@ -762,11 +762,17 @@ impl Server {
             .unwrap_or(Value::Null)
     }
 
-    fn web_items(&mut self, ctx: &Ctx, src: &str, pos: Position) -> Option<Vec<Value>> {
+    fn web_items(
+        &mut self,
+        ctx: &Ctx,
+        src: &str,
+        pos: Position,
+        offset: usize,
+    ) -> Option<Vec<Value>> {
         let (op, text) = match ctx {
             Ctx::Css { .. } => (
-                if mask::css_lang(src) == "scss" { "scssComplete" } else { "cssComplete" },
-                mask::css(src),
+                if mask::css_service_lang(src) == "scss" { "scssComplete" } else { "cssComplete" },
+                mask::css_service(src),
             ),
             Ctx::Rust
             | Ctx::None
@@ -783,7 +789,17 @@ impl Server {
             pos.character,
             std::time::Duration::from_secs(5),
         )?;
-        r.as_array().cloned()
+        let mut items = r.as_array().cloned()?;
+        if matches!(ctx, Ctx::Css { .. }) && mask::in_sass(src, offset) {
+            for it in &mut items {
+                for path in ["/textEdit/newText", "/insertText"] {
+                    if let Some(Value::String(t)) = it.pointer_mut(path) {
+                        *t = t.trim_end_matches(';').to_string();
+                    }
+                }
+            }
+        }
+        Some(items)
     }
 
     fn hover_non_rust(&mut self, ctx: &Ctx, src: &str, pos: Position, offset: usize) -> Value {
@@ -795,8 +811,8 @@ impl Server {
         }
         let (op, text) = match ctx {
             Ctx::Css { .. } => (
-                if mask::css_lang(src) == "scss" { "scssHover" } else { "cssHover" },
-                mask::css(src),
+                if mask::css_service_lang(src) == "scss" { "scssHover" } else { "cssHover" },
+                mask::css_service(src),
             ),
             Ctx::Tag { .. } | Ctx::Attr { .. } | Ctx::Event { .. } => {
                 ("htmlHover", mask::html(src))

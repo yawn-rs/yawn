@@ -103,11 +103,21 @@ fn enclosing_block(src: &str, offset: usize) -> Option<(Block, usize)> {
 fn inside_component(src: &str, from: usize, to: usize, offset: usize) -> (Block, usize) {
     for b in yawn_rsx::blocks::find(src, from, to) {
         if offset >= b.content.start && offset <= b.content.end {
-            let kind = match b.tag {
-                yawn_rsx::blocks::Tag::View => Block::View,
-                yawn_rsx::blocks::Tag::Style => Block::Style,
-            };
-            return (kind, b.content.start - 1);
+            if b.tag == yawn_rsx::blocks::Tag::Style {
+                return (Block::Ready(Ctx::None), from);
+            }
+            for style in yawn_rsx::blocks::styles(src, &b) {
+                if offset >= style.content.start && offset <= style.content.end {
+                    return (Block::Style, style.content.start - 1);
+                }
+                if offset > style.start && offset < style.content.start {
+                    return (Block::Ready(open_tag(src, style.start, offset)), from);
+                }
+            }
+            if let Some(ctx) = style_tag_being_typed(src, b.content.start, offset) {
+                return (Block::Ready(ctx), from);
+            }
+            return (Block::View, b.content.start - 1);
         }
         if offset > b.start && offset < b.content.start {
             return (Block::Ready(open_tag(src, b.start, offset)), from);
@@ -120,6 +130,17 @@ fn inside_component(src: &str, from: usize, to: usize, offset: usize) -> (Block,
         return (Block::Ready(ctx), from);
     }
     (Block::Setup, from)
+}
+
+/// `<style lang="` typed in a view, where the tag has no `>` yet
+fn style_tag_being_typed(src: &str, from: usize, offset: usize) -> Option<Ctx> {
+    let lt = src[from..offset].rfind('<')? + from;
+    let text = &src[lt + 1..offset];
+    let rest = text.strip_prefix("style")?;
+    if rest.contains('>') || !rest.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    Some(open_tag(src, lt, offset))
 }
 
 /// The `<` of a block that is being typed at the start of a statement of the component body
@@ -466,15 +487,15 @@ mod tests {
     #[test]
     fn css_positions() {
         assert!(matches!(
-            at("component A() { <view> <b/> </view> <style> .x { col| } </style> }"),
+            at("component A() { <view> <b/> <style> .x { col| } </style> </view> }"),
             Ctx::Css { prop: None, in_block: true, .. }
         ));
-        match at("component A() { <view> <b/> </view> <style> .x { display: fl| } </style> }") {
+        match at("component A() { <view> <b/> <style> .x { display: fl| } </style> </view> }") {
             Ctx::Css { prop, .. } => assert_eq!(prop.as_deref(), Some("display")),
             c => panic!("{c:?}"),
         }
         assert!(matches!(
-            at("component A() { <style> .x| </style> <view><b/></view> }"),
+            at("component A() { <view> <style> .x| </style> <b/> </view> }"),
             Ctx::Css { in_block: false, .. }
         ));
     }
@@ -494,18 +515,18 @@ mod tests {
         assert_eq!(at(t), Ctx::BlockTag { start: start(t, "<") });
         let t = "component A() { let n = 1; <vi|";
         assert_eq!(at(t), Ctx::BlockTag { start: start(t, "<") });
-        let t = "component A() { <view></view> <st|";
-        assert_eq!(at(t), Ctx::BlockTag { start: start(t, "</view> <") });
-        let t = "component A() { <view></view> <style |";
+        let t = "component A() { <view><b /> <st|</view> }";
+        assert!(matches!(at(t), Ctx::Tag { .. }), "{:?}", at(t));
+        let t = "component A() { <view> <style |</view> }";
         assert_eq!(at(t), Ctx::StyleAttr { start: start(t, "<style ") });
-        let t = "component A() { <view></view> <style la|";
+        let t = "component A() { <view> <style la|</view> }";
         assert_eq!(at(t), Ctx::StyleAttr { start: start(t, "<style ") });
-        let t = "component A() { <view></view> <style lang=\"|";
+        let t = "component A() { <view> <style lang=\"|</view> }";
         assert_eq!(at(t), Ctx::StyleLang { start: start(t, "lang=\"") });
-        let t = "component A() { <view></view> <style lang=\"sc|";
+        let t = "component A() { <view> <style lang=\"sc|</view> }";
         assert_eq!(at(t), Ctx::StyleLang { start: start(t, "lang=\"") });
         assert_eq!(
-            at("component A() { <view></view> <style lang=\"scss\"|>x</style> }"),
+            at("component A() { <view> <style lang=\"scss\"|>x</style></view> }"),
             Ctx::None
         );
         assert_eq!(at("component A() { let a = b <| c; }"), Ctx::Rust);
@@ -516,7 +537,7 @@ mod tests {
     #[test]
     fn style_and_view_content_follow_the_new_tags() {
         assert!(matches!(
-            at("component A() { <view></view> <style lang=\"scss\">.a { | }</style> }"),
+            at("component A() { <view><b /> <style lang=\"scss\">.a { | }</style></view> }"),
             Ctx::Css { in_block: true, .. }
         ));
         assert!(matches!(at("component A() { <>|</> }"), Ctx::Children { .. }));

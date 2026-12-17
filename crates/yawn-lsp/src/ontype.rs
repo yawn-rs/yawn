@@ -122,7 +122,13 @@ mod tests {
     #[test]
     fn the_blocks_of_a_component_are_closed() {
         assert_eq!(typed("component A() {\n    <view>|\n}", ">"), vec!["</view>"]);
-        assert_eq!(typed("component A() {\n    <style lang=\"scss\">|\n}", ">"), vec!["</style>"]);
+        assert_eq!(
+            typed(
+                "component A() {\n    <view>\n        <style lang=\"scss\">|\n    </view>\n}",
+                ">"
+            ),
+            vec!["</style>"]
+        );
         assert_eq!(typed("component A() {\n    <>|\n}", ">"), vec!["</>"]);
         assert!(typed("component A() {\n    <>|</>\n}", ">").is_empty());
         assert!(typed("component A() { let v: Vec<>| }", ">").is_empty());
