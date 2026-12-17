@@ -126,6 +126,77 @@
       else node.setAttribute(name, after);
     });
   }
+  var assetRev = 0, assetObs = null;
+  function bustAssetUrl(url, rev) {
+    if (!url || url.indexOf('/assets/') === -1) return null;
+    try {
+      var u = new URL(url, location.href);
+      if (u.origin !== location.origin || !u.pathname.startsWith('/assets/')) return null;
+      if (u.searchParams.get('v') === String(rev)) return null;
+      u.searchParams.set('v', String(rev));
+      return u.pathname + u.search + u.hash;
+    } catch (_) { return null; }
+  }
+  function bustAssetEl(el, rev) {
+    if (!el || el.nodeType !== 1) return;
+    var tag = el.tagName;
+    if (tag === 'IMG' || tag === 'SOURCE' || tag === 'VIDEO' || tag === 'AUDIO') {
+      var src = el.getAttribute('src');
+      var next = bustAssetUrl(src, rev);
+      if (next) el.setAttribute('src', next);
+      var ss = el.getAttribute('srcset');
+      if (ss && ss.indexOf('/assets/') !== -1) {
+        var nextSs = ss.split(',').map(function (part) {
+          var m = part.trim().match(/^(\S+)([\s\S]*)$/);
+          if (!m) return part;
+          var b = bustAssetUrl(m[1], rev);
+          return b ? b + m[2] : part;
+        }).join(', ');
+        if (nextSs !== ss) el.setAttribute('srcset', nextSs);
+      }
+      if (tag === 'VIDEO') {
+        var poster = bustAssetUrl(el.getAttribute('poster'), rev);
+        if (poster) el.setAttribute('poster', poster);
+      }
+    } else if (tag === 'LINK') {
+      var rel = (el.getAttribute('rel') || '').toLowerCase();
+      if (rel.indexOf('icon') !== -1) {
+        var href = bustAssetUrl(el.getAttribute('href'), rev);
+        if (href) el.setAttribute('href', href);
+      }
+    }
+    var style = el.getAttribute('style');
+    if (style && style.indexOf('/assets/') !== -1) {
+      var nextStyle = style.replace(/url\((['"]?)(\/assets\/[^)'"]+)\1\)/g, function (m, q, u) {
+        var b = bustAssetUrl(u, rev);
+        return b ? 'url(' + q + b + q + ')' : m;
+      });
+      if (nextStyle !== style) el.setAttribute('style', nextStyle);
+    }
+  }
+  function refreshAssets(rev) {
+    assetRev = rev;
+    document.querySelectorAll('img[src], img[srcset], source[src], source[srcset], video[src], video[poster], audio[src], link[rel*="icon"][href], [style*="/assets/"]').forEach(function (el) {
+      bustAssetEl(el, rev);
+    });
+    if (!assetObs && typeof MutationObserver !== 'undefined') {
+      assetObs = new MutationObserver(function (list) {
+        if (!assetRev) return;
+        list.forEach(function (m) {
+          m.addedNodes.forEach(function (n) {
+            if (n.nodeType !== 1) return;
+            bustAssetEl(n, assetRev);
+            if (n.querySelectorAll) {
+              n.querySelectorAll('img[src], img[srcset], source[src], source[srcset], video[src], video[poster], audio[src], [style*="/assets/"]').forEach(function (el) {
+                bustAssetEl(el, assetRev);
+              });
+            }
+          });
+        });
+      });
+      assetObs.observe(document.documentElement, { childList: true, subtree: true });
+    }
+  }
   var patchQueue = Promise.resolve(), applied = boot.rev;
   function softReload(rev) {
     patchQueue = patchQueue.then(async function () {
@@ -162,6 +233,7 @@
       await module.default({module_or_path: loaded[1]});
       window.__yawnModule = module;
       boot.rev = applied = rev;
+      refreshAssets(rev);
       scrollTo(x, y);
       if (id) { var focus = document.getElementById(id); if (focus) focus.focus({preventScroll: true}); }
       hideError(); hideProgress(); beacon(rev, 'client');
