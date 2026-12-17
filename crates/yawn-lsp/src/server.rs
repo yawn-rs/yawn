@@ -1485,17 +1485,22 @@ impl Server {
                         }
                     }
                 }
-                self.rewrite_hover(&mut res);
+                let pkg = self
+                    .docs
+                    .get(&uri)
+                    .and_then(|d| d.root.as_deref())
+                    .and_then(yawn_rsx::manifest::package_name);
+                self.rewrite_hover(&mut res, pkg.as_deref());
                 res
             }
             Pending::RsHover => {
-                self.rewrite_hover(&mut res);
+                self.rewrite_hover(&mut res, None);
                 res
             }
             Pending::TagHover(range) => {
                 if res.is_object() {
                     res["range"] = json!(range);
-                    self.rewrite_hover(&mut res);
+                    self.rewrite_hover(&mut res, None);
                 }
                 res
             }
@@ -1513,9 +1518,10 @@ impl Server {
         }
     }
 
-    fn rewrite_hover(&self, res: &mut Value) {
+    fn rewrite_hover(&self, res: &mut Value, pkg: Option<&str>) {
         if let Some(Value::String(md)) = res.pointer_mut("/contents/value") {
-            *md = mirror::rewrite_links(md, &mut |url| self.relink(url));
+            let rewritten = mirror::rewrite_links(md, &mut |url| self.relink(url));
+            *md = mirror::clean_crate_names(&rewritten, pkg);
         }
         if let Some(Value::Array(actions)) = res.get_mut("actions") {
             for group in actions {

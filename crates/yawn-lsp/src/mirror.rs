@@ -114,6 +114,77 @@ pub fn with_fragment(base: &str, at: Position) -> String {
     format!("{base}#L{},{}", at.line + 1, at.character + 1)
 }
 
+/// Replaces internal split-crate names (`yawn_split_<pkg>_layer0::egg`) and `yawn_app` in
+/// hover markdown with the user's package name (`<pkg>::egg`).
+pub fn clean_crate_names(md: &str, pkg: Option<&str>) -> String {
+    let pkg_ident = pkg.map(|p| p.replace('-', "_"));
+    let mut out = String::with_capacity(md.len());
+    let mut rest = md;
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    while !rest.is_empty() {
+        let next_split = rest.find("yawn_split_");
+        let next_app = pkg_ident.as_ref().and_then(|_| rest.find("yawn_app"));
+        let at = match (next_split, next_app) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        out.push_str(&rest[..at]);
+        let before_word = out.chars().next_back().is_some_and(is_word);
+        let tail = &rest[at..];
+        let len = tail.find(|c: char| !is_word(c)).unwrap_or(tail.len());
+        let ident = &tail[..len];
+        rest = &tail[len..];
+        if before_word {
+            out.push_str(ident);
+            continue;
+        }
+        if ident == "yawn_app"
+            && let Some(p) = &pkg_ident
+        {
+            out.push_str(p);
+            continue;
+        }
+        if let Some(after) = ident.strip_prefix("yawn_split_")
+            && let Some((found_pkg, dir)) = split_pkg_dir(after, pkg_ident.as_deref())
+        {
+            out.push_str(found_pkg);
+            if dir.starts_with("routes_")
+                && let Some(after_route) = rest.strip_prefix("::route::")
+            {
+                out.push_str("::routes::");
+                rest = after_route;
+            }
+            continue;
+        }
+        out.push_str(ident);
+    }
+    out
+}
+
+fn split_pkg_dir<'a>(after: &'a str, pkg: Option<&str>) -> Option<(&'a str, &'a str)> {
+    if let Some(p) = pkg
+        && let Some(dir) = after.strip_prefix(p).and_then(|r| r.strip_prefix('_'))
+        && !dir.is_empty()
+    {
+        return Some((&after[..p.len()], dir));
+    }
+    for marker in ["_layer", "_routes_", "_group", "_g"] {
+        if let Some(i) = after.find(marker)
+            && i > 0
+        {
+            let dir = &after[i + 1..];
+            if marker != "_g" || dir[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Some((&after[..i], dir));
+            }
+        }
+    }
+    None
+}
+
 /// Replaces each `file://` address of a markdown text by what `f` answers for it
 pub fn rewrite_links(md: &str, f: &mut dyn FnMut(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(md.len());
@@ -192,5 +263,25 @@ mod tests {
             out,
             "go to [`hello`](file:///a/src/egg.rs#L3,8) or https://x.y and (file:///z.rs)"
         );
+    }
+
+    #[test]
+    fn cleans_split_crate_names_in_hover() {
+        assert_eq!(
+            clean_crate_names("```rust\nyawn_split_dashboard_layer0::egg\n```", Some("dashboard")),
+            "```rust\ndashboard::egg\n```"
+        );
+        assert_eq!(
+            clean_crate_names("yawn_split_dashboard_layer0\n\npub mod egg", None),
+            "dashboard\n\npub mod egg"
+        );
+        assert_eq!(
+            clean_crate_names(
+                "yawn_split_dashboard_routes_addons::route::addons",
+                Some("dashboard")
+            ),
+            "dashboard::routes::addons"
+        );
+        assert_eq!(clean_crate_names("yawn_app::App", Some("my-app")), "my_app::App");
     }
 }
