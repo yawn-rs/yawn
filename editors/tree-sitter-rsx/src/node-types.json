@@ -69,10 +69,6 @@
           "named": true
         },
         {
-          "type": "style_block",
-          "named": true
-        },
-        {
           "type": "type_parameters",
           "named": true
         },
@@ -135,6 +131,10 @@
         },
         {
           "type": "string",
+          "named": true
+        },
+        {
+          "type": "style_block",
           "named": true
         }
       ]
@@ -221,6 +221,10 @@
         {
           "type": "string",
           "named": true
+        },
+        {
+          "type": "style_block",
+          "named": true
         }
       ]
     }
@@ -268,6 +272,10 @@
         {
           "type": "string",
           "named": true
+        },
+        {
+          "type": "style_block",
+          "named": true
         }
       ]
     }
@@ -314,6 +322,10 @@
         },
         {
           "type": "string",
+          "named": true
+        },
+        {
+          "type": "style_block",
           "named": true
         }
       ]
@@ -632,6 +644,10 @@
         },
         {
           "type": "string",
+          "named": true
+        },
+        {
+          "type": "style_block",
           "named": true
         },
         {

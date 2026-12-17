@@ -39,9 +39,7 @@ module.exports = grammar({
       optional($.where_clause),
       '{',
       repeat(choice($.rust_setup, $.js_block)),
-      optional($.style_block),
       $.view_block,
-      optional($.style_block),
       '}',
     ),
 
@@ -78,6 +76,7 @@ module.exports = grammar({
     view_short_close: _ => '</>',
 
     _node: $ => choice(
+      $.style_block,
       $.start_tag,
       $.end_tag,
       $.self_closing_tag,

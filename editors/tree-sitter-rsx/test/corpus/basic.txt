@@ -11,8 +11,8 @@ pub component Counter(step: Sig<i32>) {
         <input disabled>
         if count.get() > 1 { <b>"x"</b> } else if true { <u>"z"</u> } else { <i>"y"</i> }
         for x in xs.get() key x.id { <li>"{x}"</li> }
+        <style> .a { color: red; } </style>
     </view>
-    <style> .a { color: red; } </style>
 }
 
 ---
@@ -90,11 +90,11 @@ pub component Counter(step: Sig<i32>) {
             (rust_expr)))
         (end_tag
           (tag_name)))
-      (view_close))
-    (style_block
-      (style_open)
-      (css_content)
-      (style_close))))
+      (style_block
+        (style_open)
+        (css_content)
+        (style_close))
+      (view_close))))
 
 ==================
 parameters with lifetimes, generics and closures
@@ -227,15 +227,15 @@ component Button(attrs: Attrs = Attrs::default()) {
       (view_close))))
 
 ==================
-short view and a scss style before it
+short view and a scss style in it
 ==================
 component Card() {
     let gap = 1;
-    <style lang="scss">
-        $a: 1rem;
-        .card { a { b: url(//x/y); } }
-    </style>
     <>
+        <style lang="scss">
+            $a: 1rem;
+            .card { a { b: url(//x/y); } }
+        </style>
         <p>"x"</p>
     </>
 }
@@ -247,15 +247,15 @@ component Card() {
     name: (component_name)
     (params)
     (rust_setup)
-    (style_block
-      (style_open
-        (style_attribute
-          (attribute_name)
-          (lang_value)))
-      (css_content)
-      (style_close))
     (view_block
       (view_short_open)
+      (style_block
+        (style_open
+          (style_attribute
+            (attribute_name)
+            (lang_value)))
+        (css_content)
+        (style_close))
       (start_tag
         (tag_name))
       (string

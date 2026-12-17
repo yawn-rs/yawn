@@ -217,13 +217,13 @@ static bool scan(TSLexer *l, Stop stop, bool css, bool split_js, State *st) {
       continue;
     }
     if (stop == STOP_VIEW && c == '<' && depth == 0 && (before == 0 || before == ';' || before == '}' || before == '{')) {
-      // `<view>`, `<>` and `<style` start the blocks that end a component
+      // `<view>` and `<>` start the block that ends a component
       adv(l);
       bool block = l->lookahead == '>';
       if (!block && is_id_start(l->lookahead)) {
         char id[8];
         int n = read_ident(l, id, sizeof id);
-        block = ((n == 4 && strcmp(id, "view") == 0) || (n == 5 && strcmp(id, "style") == 0)) &&
+        block = n == 4 && strcmp(id, "view") == 0 &&
                 (is_ws(l->lookahead) || l->lookahead == '>');
       }
       if (block) return marked;

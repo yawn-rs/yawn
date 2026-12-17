@@ -94,6 +94,7 @@
 
     <context id="view-content">
       <include>
+        <context ref="style-block"/>
         <context ref="def:c-like-comment" style-ref="comment"/>
         <context ref="control"/>
         <context ref="open-tag"/>
@@ -126,7 +127,6 @@
     <context id="rsx">
       <include>
         <context ref="view-block"/>
-        <context ref="style-block"/>
         <context id="component">
           <match>\b(component)\s+([A-Z][A-Za-z0-9_]*)</match>
           <include>
