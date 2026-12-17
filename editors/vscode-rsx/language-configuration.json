@@ -1,0 +1,22 @@
+{
+  "comments": { "lineComment": "//", "blockComment": ["/*", "*/"] },
+  "brackets": [["{", "}"], ["[", "]"], ["(", ")"], ["<view>", "</view>"], ["<style>", "</style>"], ["<>", "</>"]],
+  "autoClosingPairs": [
+    { "open": "{", "close": "}" },
+    { "open": "[", "close": "]" },
+    { "open": "(", "close": ")" },
+    { "open": "\"", "close": "\"", "notIn": ["comment"] }
+  ],
+  "surroundingPairs": [["{", "}"], ["[", "]"], ["(", ")"], ["\"", "\""], ["<", ">"]],
+  "indentationRules": {
+    "increaseIndentPattern": "^.*(\\{[^}\"']*|\\([^)\"']*|\\[[^\\]\"']*|<(?!(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)\\b)[A-Za-z][A-Za-z0-9_-]*(\\s[^>]*[^/])?>|<>)$",
+    "decreaseIndentPattern": "^\\s*(\\}|\\]|\\)|</[A-Za-z0-9_-]*>|</>)"
+  },
+  "onEnterRules": [
+    {
+      "beforeText": "^\\s*<([A-Za-z][A-Za-z0-9_-]*)(\\s[^>]*[^/])?>\\s*$",
+      "afterText": "^\\s*</[A-Za-z0-9_-]*>\\s*$",
+      "action": { "indent": "indentOutdent" }
+    }
+  ]
+}

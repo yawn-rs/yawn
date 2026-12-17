@@ -1,0 +1,86 @@
+{
+  "name": "yawn-rsx",
+  "displayName": "Yawn RSX",
+  "description": "Yawn .rsx: syntax highlighting and the yawn language server (completion, hover, diagnostics, rust-analyzer behind a source map).",
+  "version": "0.1.0",
+  "publisher": "yawn-rs",
+  "license": "MIT OR Apache-2.0",
+  "repository": { "type": "git", "url": "https://github.com/yawn-rs/yawn", "directory": "editors/vscode-rsx" },
+  "engines": { "vscode": "^1.82.0" },
+  "categories": ["Programming Languages"],
+  "keywords": ["yawn", "rsx", "rust", "wasm", "web"],
+  "main": "./src/extension.js",
+  "activationEvents": ["onLanguage:rsx"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "rsx",
+        "aliases": ["Yawn RSX", "rsx"],
+        "extensions": [".rsx"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "rsx",
+        "scopeName": "source.rsx",
+        "path": "./syntaxes/rsx.tmLanguage.json",
+        "embeddedLanguages": {
+          "meta.embedded.block.rust": "rust",
+          "meta.embedded.block.css": "css",
+          "meta.embedded.block.scss": "scss",
+          "meta.embedded.block.sass": "sass",
+          "meta.embedded.block.javascript": "javascript"
+        }
+      }
+    ],
+    "configuration": {
+      "title": "Yawn",
+      "properties": {
+        "yawn.server.path": {
+          "type": "string",
+          "default": "",
+          "description": "The language server command. Empty: `yawn-lsp` if it is on PATH, otherwise `yawn lsp`."
+        },
+        "yawn.server.args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Arguments for `yawn.server.path`."
+        },
+        "yawn.rustAnalyzer.path": {
+          "type": "string",
+          "default": "",
+          "description": "The rust-analyzer binary the server starts (`YAWN_RUST_ANALYZER`). Empty: `rust-analyzer` on PATH."
+        },
+        "yawn.node.path": {
+          "type": "string",
+          "default": "",
+          "description": "The Node.js (or Bun) binary for HTML and CSS completion (`YAWN_NODE`). Empty: `node` on PATH."
+        },
+        "yawn.trace.server": {
+          "type": "string",
+          "enum": ["off", "messages", "verbose"],
+          "default": "off",
+          "description": "Traces the messages between VS Code and the language server."
+        }
+      }
+    },
+    "commands": [
+      { "command": "yawn.restartServer", "title": "Yawn: Restart Language Server" }
+    ]
+  },
+  "scripts": {
+    "package": "vsce package",
+    "test": "node test/grammar.test.js"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.0.0",
+    "tm-grammars": "^1.0.0",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.1.0"
+  }
+}
