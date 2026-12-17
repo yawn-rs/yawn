@@ -3461,6 +3461,7 @@ dependencies = [
  "signal-hook 0.4.6",
  "syn 3.0.10",
  "wasm-bindgen-cli-support",
+ "yawn-lsp",
  "yawn-rsx",
  "yawn-split",
  "yawn-taint",

@@ -2,9 +2,10 @@
 
 | part | what |
 |---|---|
-| `crates/yawn-lsp` | language server (stdio). Shared by every editor |
+| `crates/yawn-lsp` | language server (stdio). Shared by every editor; `yawn lsp` and the `yawn-lsp` binary run it |
 | `editors/tree-sitter-rsx` | grammar + queries: highlighting of markup, Rust and CSS (injected), brackets, indents |
-| `editors/zed-rsx` | Zed extension: language, queries, starts `yawn-lsp` |
+| `editors/zed-rsx` | Zed extension: language, queries, starts the server |
+| `editors/vscode-rsx` | VS Code extension: TextMate grammar (Rust, markup, CSS, SCSS, Sass, `js`), starts the server |
 
 ## How it works
 * **Rust**: `yawn-lsp` starts rust-analyzer and shows it every `.rsx` file as the Rust module the
@@ -44,7 +45,7 @@
 
 ## Install
 ```sh
-cargo install --path crates/yawn-lsp          # puts `yawn-lsp` on PATH
+cargo install yawn-cli                         # the server is `yawn lsp`; from a checkout: cargo install --path crates/yawn-cli
 editors/zed-rsx/scripts/install-zed.sh           # prepares the grammar for Zed
 # Zed: command palette -> "zed: install dev extension" -> the directory the script prints
 ```
@@ -57,7 +58,8 @@ Open the project once with `yawn dev` or `yawn rsx` before editing: they create
 outside `target/` because rust-analyzer doesn't follow modules into `target/`).
 
 ## Other editors
-* Any LSP client: run `yawn-lsp` over stdio for files matching `*.rsx` (language id `rsx`).
+* VS Code: `editors/vscode-rsx` (see its README); it runs `yawn lsp`.
+* Any LSP client: run `yawn lsp` (or `yawn-lsp`) over stdio for files matching `*.rsx` (language id `rsx`).
 * Neovim / Helix: use `editors/tree-sitter-rsx` (`grammar.js`, `src/`, `queries/`) for highlighting
   and the command above for the server.
 
@@ -74,7 +76,7 @@ rust-analyzer, every request with the context it was classified in, and what rus
 reinstalling the server restart it in Zed (`editor: restart language server`).
 
 ## Developing the server
-`cargo install --path crates/yawn-lsp --force`. The HTML/CSS bundle is checked in
+`cargo install --path crates/yawn-cli --force`. The HTML/CSS bundle is checked in
 (`crates/yawn-lsp/web/dist/web.cjs`); after changing `web/web.mjs` or its dependencies run
 `npm install && npm run build` in `crates/yawn-lsp/web`.
 

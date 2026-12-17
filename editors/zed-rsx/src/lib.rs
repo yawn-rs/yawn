@@ -13,10 +13,14 @@ impl zed::Extension for Rsx {
     }
 
     fn language_server_command(&mut self, _id: &zed::LanguageServerId, worktree: &zed::Worktree) -> zed::Result<zed::Command> {
-        let command = worktree
-            .which("yawn-lsp")
-            .ok_or("`yawn-lsp` is not on PATH. Install it with: cargo install --path crates/yawn-lsp (from the Yawn repository)")?;
-        Ok(zed::Command { command, args: Vec::new(), env: worktree.shell_env() })
+        let (command, args) = match (worktree.which("yawn-lsp"), worktree.which("yawn")) {
+            (Some(command), _) => (command, Vec::new()),
+            (None, Some(command)) => (command, vec!["lsp".to_string()]),
+            (None, None) => {
+                return Err("`yawn` is not on PATH. Install it with: cargo install yawn-cli".into());
+            }
+        };
+        Ok(zed::Command { command, args, env: worktree.shell_env() })
     }
 
     /// Rust completions come from rust-analyzer. Without this Zed shows their labels as plain text:

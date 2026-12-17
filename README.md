@@ -59,6 +59,7 @@ yawn dev                                      # http://127.0.0.1:3000
 | `yawn upgrade` | installs the latest release of `yawn` (`--check` only says whether there is one) |
 | `yawn rsx` | compiles the `.rsx` files and prints errors only |
 | `yawn info` | shows the environment Yawn sees |
+| `yawn lsp` | the language server of `.rsx` files over stdio; the VS Code and Zed extensions start it (`editors/`) |
 
 ## Assets
 

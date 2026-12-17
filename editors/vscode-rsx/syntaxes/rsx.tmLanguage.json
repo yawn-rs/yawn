@@ -1,0 +1,503 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Yawn RSX",
+  "scopeName": "source.rsx",
+  "patterns": [
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#component"
+    },
+    {
+      "include": "source.rust"
+    }
+  ],
+  "repository": {
+    "comment": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.rsx",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.rsx",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "component": {
+      "begin": "\\b(pub\\s+)?(component)\\s+([A-Z][A-Za-z0-9_]*)",
+      "beginCaptures": {
+        "1": {
+          "name": "storage.modifier.rsx"
+        },
+        "2": {
+          "name": "storage.type.component.rsx"
+        },
+        "3": {
+          "name": "entity.name.type.component.rsx"
+        }
+      },
+      "end": "(?<=\\})",
+      "patterns": [
+        {
+          "include": "#body"
+        },
+        {
+          "include": "source.rust"
+        }
+      ]
+    },
+    "body": {
+      "begin": "\\{",
+      "end": "\\}",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.section.block.begin.rsx"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.block.end.rsx"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#view"
+        },
+        {
+          "include": "#js"
+        },
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#braces"
+        },
+        {
+          "include": "source.rust"
+        }
+      ]
+    },
+    "braces": {
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [
+        {
+          "include": "#js"
+        },
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#braces"
+        },
+        {
+          "include": "source.rust"
+        }
+      ]
+    },
+    "view": {
+      "begin": "(<)(view)?(>)",
+      "end": "(</)(view)?(>)",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.tag.begin.rsx"
+        },
+        "2": {
+          "name": "entity.name.tag.view.rsx"
+        },
+        "3": {
+          "name": "punctuation.definition.tag.end.rsx"
+        }
+      },
+      "contentName": "meta.view.rsx",
+      "patterns": [
+        {
+          "include": "#markup"
+        }
+      ]
+    },
+    "markup": {
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#style"
+        },
+        {
+          "include": "#close-tag"
+        },
+        {
+          "include": "#component-tag"
+        },
+        {
+          "include": "#html-tag"
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "include": "#js"
+        },
+        {
+          "include": "#expression"
+        },
+        {
+          "include": "#control"
+        }
+      ]
+    },
+    "style": {
+      "patterns": [
+        {
+          "begin": "(<)(style)(\\s+lang\\s*=\\s*\"scss\"\\s*)(>)",
+          "end": "(</)(style)(>)",
+          "contentName": "meta.embedded.block.scss",
+          "patterns": [
+            {
+              "include": "source.css.scss"
+            }
+          ],
+          "beginCaptures": {
+            "1": {
+              "name": "punctuation.definition.tag.begin.rsx"
+            },
+            "2": {
+              "name": "entity.name.tag.rsx"
+            },
+            "3": {
+              "name": "entity.other.attribute-name.rsx"
+            },
+            "4": {
+              "name": "punctuation.definition.tag.end.rsx"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.definition.tag.begin.rsx"
+            },
+            "2": {
+              "name": "entity.name.tag.rsx"
+            },
+            "3": {
+              "name": "punctuation.definition.tag.end.rsx"
+            }
+          }
+        },
+        {
+          "begin": "(<)(style)(\\s+lang\\s*=\\s*\"sass\"\\s*)(>)",
+          "end": "(</)(style)(>)",
+          "contentName": "meta.embedded.block.sass",
+          "patterns": [
+            {
+              "include": "source.sass"
+            }
+          ],
+          "beginCaptures": {
+            "1": {
+              "name": "punctuation.definition.tag.begin.rsx"
+            },
+            "2": {
+              "name": "entity.name.tag.rsx"
+            },
+            "3": {
+              "name": "entity.other.attribute-name.rsx"
+            },
+            "4": {
+              "name": "punctuation.definition.tag.end.rsx"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.definition.tag.begin.rsx"
+            },
+            "2": {
+              "name": "entity.name.tag.rsx"
+            },
+            "3": {
+              "name": "punctuation.definition.tag.end.rsx"
+            }
+          }
+        },
+        {
+          "begin": "(<)(style)(\\s+lang\\s*=\\s*\"css\"\\s*)?(>)",
+          "end": "(</)(style)(>)",
+          "contentName": "meta.embedded.block.css",
+          "patterns": [
+            {
+              "include": "source.css"
+            }
+          ],
+          "beginCaptures": {
+            "1": {
+              "name": "punctuation.definition.tag.begin.rsx"
+            },
+            "2": {
+              "name": "entity.name.tag.rsx"
+            },
+            "3": {
+              "name": "entity.other.attribute-name.rsx"
+            },
+            "4": {
+              "name": "punctuation.definition.tag.end.rsx"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.definition.tag.begin.rsx"
+            },
+            "2": {
+              "name": "entity.name.tag.rsx"
+            },
+            "3": {
+              "name": "punctuation.definition.tag.end.rsx"
+            }
+          }
+        }
+      ]
+    },
+    "close-tag": {
+      "match": "(</)([A-Za-z][A-Za-z0-9_-]*)\\s*(>)",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.tag.begin.rsx"
+        },
+        "2": {
+          "name": "entity.name.tag.rsx"
+        },
+        "3": {
+          "name": "punctuation.definition.tag.end.rsx"
+        }
+      }
+    },
+    "component-tag": {
+      "begin": "(<)([A-Z][A-Za-z0-9_]*)",
+      "end": "(/?)(>)",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.definition.tag.begin.rsx"
+        },
+        "2": {
+          "name": "entity.name.type.component.rsx"
+        }
+      },
+      "endCaptures": {
+        "1": {
+          "name": "punctuation.definition.tag.end.rsx"
+        },
+        "2": {
+          "name": "punctuation.definition.tag.end.rsx"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#attributes"
+        }
+      ]
+    },
+    "html-tag": {
+      "begin": "(<)([a-z][a-z0-9_-]*)",
+      "end": "(/?)(>)",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.definition.tag.begin.rsx"
+        },
+        "2": {
+          "name": "entity.name.tag.rsx"
+        }
+      },
+      "endCaptures": {
+        "1": {
+          "name": "punctuation.definition.tag.end.rsx"
+        },
+        "2": {
+          "name": "punctuation.definition.tag.end.rsx"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#attributes"
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "name": "entity.other.attribute-name.directive.rsx",
+          "match": "\\b(?:on|class|prop|attr|bind|style):[A-Za-z_][A-Za-z0-9_-]*"
+        },
+        {
+          "name": "entity.other.attribute-name.rsx",
+          "match": "[A-Za-z_][A-Za-z0-9_-]*"
+        },
+        {
+          "name": "keyword.operator.assignment.rsx",
+          "match": "="
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "include": "#js"
+        },
+        {
+          "include": "#expression"
+        }
+      ]
+    },
+    "string": {
+      "name": "string.quoted.double.rsx",
+      "begin": "\"",
+      "end": "\"",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.begin.rsx"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.end.rsx"
+        }
+      },
+      "patterns": [
+        {
+          "name": "constant.character.escape.rsx",
+          "match": "\\\\."
+        },
+        {
+          "name": "meta.interpolation.rsx",
+          "begin": "\\{",
+          "end": "\\}",
+          "contentName": "meta.embedded.block.rust",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.embedded.begin.rsx"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.embedded.end.rsx"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#braces"
+            },
+            {
+              "include": "source.rust"
+            }
+          ]
+        }
+      ]
+    },
+    "expression": {
+      "name": "meta.expression.rsx",
+      "begin": "\\{",
+      "end": "\\}",
+      "contentName": "meta.embedded.block.rust",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.section.embedded.begin.rsx"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.embedded.end.rsx"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#js"
+        },
+        {
+          "include": "#braces"
+        },
+        {
+          "include": "source.rust"
+        }
+      ]
+    },
+    "control": {
+      "begin": "\\b(if|for|while|match|else)\\b",
+      "end": "(?<=\\})",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.control.rsx"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#control-body"
+        },
+        {
+          "name": "keyword.control.rsx",
+          "match": "\\bkey\\b"
+        },
+        {
+          "include": "source.rust"
+        }
+      ]
+    },
+    "control-body": {
+      "begin": "\\{",
+      "end": "\\}",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.section.block.begin.rsx"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.block.end.rsx"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#markup"
+        }
+      ]
+    },
+    "js": {
+      "begin": "\\b(js)\\s*(\\([^)]*\\))?\\s*(\\{)",
+      "end": "\\}",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.other.js.rsx"
+        },
+        "2": {
+          "name": "meta.js-captures.rsx"
+        },
+        "3": {
+          "name": "punctuation.section.embedded.begin.rsx"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.embedded.end.rsx"
+        }
+      },
+      "contentName": "meta.embedded.block.javascript",
+      "patterns": [
+        {
+          "include": "source.js"
+        }
+      ]
+    }
+  },
+  "injections": {
+    "L:source.rsx - comment - string - meta.embedded.block.javascript - meta.embedded.block.css - meta.embedded.block.scss - meta.embedded.block.sass": {
+      "patterns": [
+        {
+          "include": "#js"
+        }
+      ]
+    }
+  }
+}
