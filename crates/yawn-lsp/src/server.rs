@@ -45,7 +45,11 @@ fn install_gen(
     } else {
         root.join(project::OUT_DIR).join(format!("{stem}.rs"))
     };
-    let rust = if is_entry { project::client_root(root, &rust) } else { rust };
+    let rust = if is_entry {
+        apply_split_reexports(root, project::client_root(root, &rust))
+    } else {
+        rust
+    };
     let guri = Url::from_file_path(&gen_path).ok()?;
     let g = doc.r#gen.get_or_insert_with(|| Gen {
         uri: guri.clone(),
@@ -60,6 +64,81 @@ fn install_gen(
     let out = (g.uri.clone(), g.version, rust, g.opened);
     g.opened = true;
     Some(out)
+}
+
+/// Keeps the split-crate re-exports written by `compile_project` into `.yawn/client.rs` when
+/// `yawn-lsp` sends an in-memory `client.rs` update to rust-analyzer. Without this, split modules
+/// moved out of `rsx/modules.rs` (such as `routes` or `ui`) disappear from rust-analyzer's view.
+fn apply_split_reexports(root: &Path, client: String) -> String {
+    let Ok(disk) = std::fs::read_to_string(root.join(project::CLIENT_ROOT)) else {
+        return client;
+    };
+    apply_split_reexports_from(&disk, client)
+}
+
+fn apply_split_reexports_from(disk: &str, client: String) -> String {
+    const MARKER: &str = "yawn::client!(App);";
+    let (head, tail) = match disk.split_once(MARKER) {
+        Some((h, t)) => (h, t.trim_start_matches(['\r', '\n'])),
+        None => (disk, ""),
+    };
+    let mut reexports: HashMap<&str, &str> = HashMap::new();
+    for line in head.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("pub use yawn_split_")
+            && let Some((_, name)) = rest.trim_end_matches(';').rsplit_once("::")
+        {
+            reexports.insert(name, t);
+        }
+    }
+    if reexports.is_empty() && tail.is_empty() {
+        return client;
+    }
+    let mut lines: Vec<String> = client.lines().map(str::to_string).collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if let Some(after) = line.strip_prefix("#[path = \"").and_then(|r| r.split_once("\"]")) {
+            let rest = after.1.trim();
+            if !rest.is_empty() {
+                let name = rest
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| rest.strip_prefix("pub "))
+                    .unwrap_or(rest)
+                    .strip_prefix("mod ")
+                    .and_then(|r| r.strip_suffix(';'))
+                    .map(str::trim);
+                if let Some(reexport) = name.and_then(|n| reexports.get(n)) {
+                    lines[i] = (*reexport).to_string();
+                }
+            } else if let Some(next) = lines.get(i + 1) {
+                let name = next
+                    .trim()
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| next.trim().strip_prefix("pub "))
+                    .unwrap_or(next.trim())
+                    .strip_prefix("mod ")
+                    .and_then(|r| r.strip_suffix(';'))
+                    .map(str::trim);
+                if let Some(reexport) = name.and_then(|n| reexports.get(n)) {
+                    lines[i] = (*reexport).to_string();
+                    lines[i + 1] = String::new();
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    if !tail.is_empty() {
+        out.push_str(tail);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn recover_empty_expressions(
@@ -1682,5 +1761,35 @@ mod hover_tests {
         assert!(at > src.find("yawn_router").unwrap());
         assert_eq!(super::use_of(src, "Rout"), None);
         assert_eq!(super::use_of(src, "X"), None);
+    }
+
+    #[test]
+    fn preserves_split_reexports_in_client_root() {
+        let disk = concat!(
+            "pub use yawn_split_app_layer0::i18n;\n",
+            "fn body() {}\n",
+            "#[cfg(not(target_arch = \"wasm32\"))]\n",
+            "pub use yawn_split_app_layer5::server;\n",
+            "\n",
+            "include!(\"rsx/modules.rs\");\n",
+            "\n",
+            "#[cfg(target_arch = \"wasm32\")]\n",
+            "yawn::client!(App);\n",
+            "pub use yawn_split_app_layer10::routes;\n",
+            "pub use yawn_split_app_layer10_2::ui;\n",
+        );
+        let generated = concat!(
+            "#[path = \"/p/src/i18n.rs\"] mod i18n;\n",
+            "fn body() {}\n",
+            "#[cfg(not(target_arch = \"wasm32\"))]\n",
+            "#[path = \"/p/src/server.rs\"]\n",
+            "pub mod server;\n",
+            "include!(\"rsx/modules.rs\");\n",
+            "\n",
+            "#[cfg(target_arch = \"wasm32\")]\n",
+            "yawn::client!(App);\n",
+        );
+        let out = super::apply_split_reexports_from(disk, generated.to_string());
+        assert_eq!(out, disk);
     }
 }
