@@ -980,9 +980,9 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "huss-core"
-version = "0.1.14"
+version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d17a8d77e8b4c64b90fb512e3e63c85075bb638cf81c1021fcc98b07970a317"
+checksum = "8f98d3d176e0095f6e9916e990f18abbd83059adcce8f06de14134db71f6eee2"
 dependencies = [
  "huss-runtime",
  "huss-split",
@@ -994,15 +994,15 @@ dependencies = [
 
 [[package]]
 name = "huss-runtime"
-version = "0.1.14"
+version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7140a5e52cdee8ed95650df69c759fe14fae7947ccefaffaf81a8239256f808"
+checksum = "4faf5730242e48c250dce54b7d054f66cdad4342292bdf459ba162b269ce4b8c"
 
 [[package]]
 name = "huss-split"
-version = "0.1.14"
+version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f9674fef7e017aed4f2bcf915b7bff907a2695e13c58ae6bcbaa897f34f5a1e"
+checksum = "1434a77823d5dd78dbb7999e81f2c5beae46ea47874e25f89bd01dfce6b55ca0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1011,9 +1011,9 @@ dependencies = [
 
 [[package]]
 name = "huss-transform"
-version = "0.1.14"
+version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a6c20c2e5d006c3ac57aac3c582a0478901e96eaafb12538bb7de792a19e342"
+checksum = "3b129b81845e3119c034fb3b2ccb7759776aa6a678d429b1c6bcca3f88b77cdd"
 dependencies = [
  "proc-macro2",
  "quote",
