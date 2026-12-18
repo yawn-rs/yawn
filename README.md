@@ -61,63 +61,6 @@ yawn dev                                      # http://127.0.0.1:3000
 | `yawn info` | shows the environment Yawn sees |
 | `yawn lsp` | the language server of `.rsx` files over stdio; the VS Code and Zed extensions start it (`editors/`) |
 
-## Assets
-
-`asset("icons/logo.webp")` names a file of `assets/` by its path below that directory. It is a
-`yawn::assets::Asset`, which stands for the URL of the file wherever a string does (`src={asset("logo.png")}`,
-`head::stylesheet(asset("main.scss"))`), and `yawn build` serves it under a name with the hash of its
-content. `asset` is a `const fn`, so `const LOGO: Asset = asset("logo.png");` works. A path to a file that
-does not exist is an error of `yawn rsx`, `yawn dev` and `yawn build`, with the closest name suggested,
-and the language server completes the path. The path has to be a literal; to pick a file at run time,
-match on the value and call `asset` with a literal in every arm. Plain strings such as
-`"/assets/main.css"` keep working and are not checked.
-
-A `.scss` file in `assets/` is compiled to the `.css` of the same name: `asset("main.scss")` is served
-at `/assets/main.css`. A file whose name starts with `_` is a
-partial for `@use` and is not served. `yawn dev` builds a stylesheet again when any `.scss` file
-changes and swaps it in the open page.
-
-Files that must keep their name and place (`robots.txt`, `favicon.ico`, `.well-known/`) go in `public/`.
-They are served at `/` as they are, copied as they are into the output of `yawn build`, and never
-get a hash. A route of the app wins over a file of `public/` with the same path, and a file of
-`public/` wins over a page. `[dev] public` picks another directory.
-
-`yawn build` says which files of `assets/` nothing in `src/`, a component library or `Yawn.toml`
-refers to. A file counts as referred to by its URL, by the part of a URL before a `{`
-(`"/assets/icons/{name}.png"` covers `icons/`), by an `asset("...")` call, or by a referred-to
-stylesheet or script that mentions it. `[build] prune_assets = true` leaves the rest out of the output.
-
-A project to read and run is in [`examples/`](examples/README.md).
-
-## Performance
-
-Measured on one machine (i5-12400F), reactivity only, on a 15-scenario suite: by geometric mean of
-time ratios about 13x faster than `dioxus-signals 0.7.10` and about 6x faster than
-`sycamore-reactive 0.9.4`. Memo and effect nodes use 3-5x less memory than in Dioxus (a bare signal
-takes about 17% more). Method, caveats and every number are in [`bench/results.md`](bench/results.md).
-
-## Development
-
-```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
-cargo clippy -p yawn-web --target wasm32-unknown-unknown     # the browser backend
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo run --release -p yawn-reactivity --example perf
-```
-
-```sh
-cargo install --path crates/yawn-cli                         # the `yawn` command from this checkout
-yawn new ../my-app --yawn-path ./crates/yawn-web              # a project that builds against it
-```
-
-A change to the reactivity API needs a semantics test in `crates/yawn-reactivity/tests/`.
-
-To release, set the new version in `Cargo.toml` (`[workspace.package]` and the three entries of
-`[workspace.dependencies]`), commit, tag `vX.Y.Z` and push the tag. The `release` workflow builds the
-`yawn` binaries that `cargo binstall` downloads, attaches them to the GitHub release and publishes
-the crates.
-
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Issues and pull requests are welcome.
