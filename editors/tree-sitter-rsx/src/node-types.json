@@ -462,6 +462,10 @@
           "named": true
         },
         {
+          "type": "js_block",
+          "named": true
+        },
+        {
           "type": "rust_toplevel",
           "named": true
         }

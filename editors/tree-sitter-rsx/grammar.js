@@ -26,7 +26,7 @@ module.exports = grammar({
   extras: $ => [/\s/, $.comment],
 
   rules: {
-    source_file: $ => repeat(choice($.rust_toplevel, $.component)),
+    source_file: $ => repeat(choice($.rust_toplevel, $.component, $.js_block)),
 
     comment: _ => token(choice(seq('//', /[^\n]*/), seq('/*', /[^*]*\*+([^/*][^*]*\*+)*/, '/'))),
 
@@ -114,7 +114,7 @@ module.exports = grammar({
 
     string: $ => seq('"', repeat(choice($.string_content, $.interpolation, $.escape)), token.immediate('"')),
     string_content: $ => $._string_text,
-    escape: _ => token.immediate(/\\./),
+    escape: _ => token.immediate(/\\(u\{[0-9a-fA-F_]*\}|.)/),
     interpolation: $ => seq(token.immediate('{'), optional($.rust_expr), '}'),
 
     if_node: $ => seq('if', $.rust_head, '{', repeat($._node), '}', optional($.else_clause)),

@@ -14,6 +14,10 @@
           {
             "type": "SYMBOL",
             "name": "component"
+          },
+          {
+            "type": "SYMBOL",
+            "name": "js_block"
           }
         ]
       }
@@ -848,7 +852,7 @@
       "type": "IMMEDIATE_TOKEN",
       "content": {
         "type": "PATTERN",
-        "value": "\\\\."
+        "value": "\\\\(u\\{[0-9a-fA-F_]*\\}|.)"
       }
     },
     "interpolation": {

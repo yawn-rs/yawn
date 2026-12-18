@@ -370,7 +370,7 @@ bool tree_sitter_rsx_external_scanner_scan(void *p, TSLexer *l, const bool *vali
   else if (valid[JS_CAPTURE]) { tok = JS_CAPTURE; stop = STOP_UNMATCHED; }
   else return false;
   if (tok == RUST_TOPLEVEL && eof(l)) return false;
-  if (!scan(l, stop, css, tok == RUST_EXPR || tok == RUST_SETUP, st)) return false;
+  if (!scan(l, stop, css, tok == RUST_EXPR || tok == RUST_SETUP || tok == RUST_TOPLEVEL, st)) return false;
   l->result_symbol = tok;
   return true;
 }
