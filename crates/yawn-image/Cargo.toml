@@ -1,6 +1,6 @@
 [package]
 name = "yawn-image"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "An <Image> component for Yawn that serves resized images in the format the browser accepts"
 license = "MIT OR Apache-2.0"
@@ -14,10 +14,10 @@ rust-version = "1.91"
 avif = ["dep:ravif", "dep:rgb"]
 
 [dependencies]
-yawn-web = { path = "../yawn-web", version = "0.2.1", default-features = false }
+yawn-web = { path = "../yawn-web", version = "0.3.0", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-yawn-web = { path = "../yawn-web", version = "0.2.1", default-features = false, features = ["server", "http"] }
+yawn-web = { path = "../yawn-web", version = "0.3.0", default-features = false, features = ["server", "http"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 fast_image_resize = "5"
 webp = { version = "0.3", default-features = false }
