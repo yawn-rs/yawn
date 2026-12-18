@@ -309,20 +309,18 @@ pub fn sorted(scope: &Scope, recs: &BTreeMap<String, Recorded>, names: &[String]
 
 const SUFFIX: &str = "ov";
 
-/// A crate of the overlay is a second version of itself: its own identity, so it can sit next to
-/// the one the crates between it and its callers were built against
+/// Gives an overlay crate a distinct output filename (`extra-filename`) without changing
+/// `-C metadata=`. Keeping `metadata` identical preserves the crate's `StableCrateId` (and
+/// therefore every `TypeId` and symbol hash), so types defined in an overlay crate stay compatible
+/// with un-rebuilt crates in the running host binary.
 fn reidentify(argv: &mut [String]) {
     let mut i = 0;
     while i < argv.len() {
         let hit = |a: &str, key: &str| a.strip_prefix(key).map(str::to_string);
         if argv[i] == "-C" && i + 1 < argv.len() {
-            if let Some(v) = hit(&argv[i + 1], "metadata=") {
-                argv[i + 1] = format!("metadata={v}{SUFFIX}");
-            } else if let Some(v) = hit(&argv[i + 1], "extra-filename=") {
+            if let Some(v) = hit(&argv[i + 1], "extra-filename=") {
                 argv[i + 1] = format!("extra-filename={v}{SUFFIX}");
             }
-        } else if let Some(v) = hit(&argv[i], "-Cmetadata=") {
-            argv[i] = format!("-Cmetadata={v}{SUFFIX}");
         } else if let Some(v) = hit(&argv[i], "-Cextra-filename=") {
             argv[i] = format!("-Cextra-filename={v}{SUFFIX}");
         }
@@ -474,6 +472,8 @@ pub fn run(
         for (name, ok, seen) in ran {
             let is_overlay_err = |msg: &str| {
                 msg.contains("different versions of crate")
+                    || msg.contains("colliding StableCrateId")
+                    || msg.contains("found possibly newer version of crate")
                     || (msg.contains("can't find crate for") && msg.contains("yawn_split_"))
             };
             let diag_mismatch = seen.iter().any(|p| match p {
@@ -518,4 +518,38 @@ pub fn run(
         out.push((name, rlib, is_full));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reidentify_renames_extra_filename_without_changing_metadata() {
+        let mut argv: Vec<String> = [
+            "rustc",
+            "-C",
+            "metadata=abc123",
+            "-C",
+            "extra-filename=-abc123",
+            "-Cmetadata=def456",
+            "-Cextra-filename=-def456",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        reidentify(&mut argv);
+        assert_eq!(
+            argv,
+            vec![
+                "rustc",
+                "-C",
+                "metadata=abc123",
+                "-C",
+                "extra-filename=-abc123ov",
+                "-Cmetadata=def456",
+                "-Cextra-filename=-def456ov",
+            ]
+        );
+    }
 }
