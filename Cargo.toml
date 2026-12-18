@@ -27,3 +27,12 @@ yawn-web = { path = "crates/yawn-web", version = "0.2.1", default-features = fal
 
 [profile.release]
 debug = false
+
+[profile.dev.package.yawn-taint]
+opt-level = 3
+
+[profile.dev.package.object]
+opt-level = 3
+
+[profile.dev.package.rustc-demangle]
+opt-level = 3
