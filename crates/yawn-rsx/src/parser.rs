@@ -1300,6 +1300,13 @@ impl Template<'_> {
         let b = self.src.as_bytes();
         while i < inner.end {
             match b[i] {
+                b'\\' if b.get(i + 1) == Some(&b'u') && b.get(i + 2) == Some(&b'{') => {
+                    if let Some(rel) = b[i + 3..inner.end].iter().position(|&c| c == b'}') {
+                        i = i + 3 + rel + 1;
+                    } else {
+                        i += 2;
+                    }
+                }
                 b'\\' => i += 2,
                 b'{' if b.get(i + 1) == Some(&b'{') => i += 2,
                 b'}' if b.get(i + 1) == Some(&b'}') => i += 2,

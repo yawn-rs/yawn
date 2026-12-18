@@ -159,6 +159,33 @@ fn loop_variables_are_cloned_per_closure() {
 }
 
 #[test]
+fn setup_locals_are_auto_cloned_for_props_and_reactive_closures() {
+    let out = ok(
+        r#"component A() {
+            let title = String::from("hi");
+            let count = signal(0);
+            <view>
+                if count.get() > 0 {
+                    <Card title={title} n={count.get()} />
+                }
+                <Footer title={title} />
+            </view>
+        }"#,
+    );
+    assert!(out.contains("let title = ::core::clone::Clone::clone(&title);"), "{out}");
+    assert!(out.contains("title: ::core::clone::Clone::clone(&(title)),"), "{out}");
+}
+
+#[test]
+fn unicode_escapes_in_strings_are_not_interpolations() {
+    let out = ok(
+        r#"component A() { let x = signal(1); <view><input placeholder="\u{221e}" /><span>"\u{25c0} {x.get()}"</span></view> }"#,
+    );
+    assert!(out.contains(r#"\u{221e}"#), "{out}");
+    assert!(out.contains(r#"\u{25c0}"#), "{out}");
+}
+
+#[test]
 fn if_else_if_else() {
     let out = ok(
         "component A() { let n = signal(0); <view>if n.get() == 0 { <b>\"0\"</b> } else if n.get() == 1 { <b>\"1\"</b> } else { <b>\"2\"</b> }</view> }",

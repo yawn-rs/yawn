@@ -147,6 +147,7 @@ struct Gen<'a> {
     counter: usize,
     loops: Vec<String>,
     params: Vec<String>,
+    locals: Vec<String>,
     known: &'a Registry,
     path: &'a str,
     /// The attribute that marks the elements of the component being generated, when it has a
@@ -208,6 +209,7 @@ pub fn generate(
         counter: 0,
         loops: Vec::new(),
         params: Vec::new(),
+        locals: Vec::new(),
         known,
         path: source_path,
         scope: None,
@@ -499,6 +501,7 @@ impl Gen<'_> {
         w.verbatim(&c.setup);
         w.nl();
         let outer_params = self.params.len();
+        let outer_locals = self.locals.len();
         if c.generics.is_none() {
             for p in &c.params {
                 let ty = &self.src[p.ty.clone()];
@@ -513,10 +516,12 @@ impl Gen<'_> {
                 }
             }
         }
+        self.locals.extend(setup_locals(&self.src[c.setup.clone()]));
         let root = self.fresh("__f");
         self.w.raw(&format!("let mut {root} = {RT}::Frag::new();"));
         self.children(&c.view, &format!("&mut {root}"))?;
         self.params.truncate(outer_params);
+        self.locals.truncate(outer_locals);
         self.w.nl();
         self.w.raw(&format!("{root}.finish()"));
         if dynamic {
@@ -628,6 +633,11 @@ impl Gen<'_> {
         body: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let mut used = self.used_loops(spans);
+        for v in self.bare_prop_locals(spans) {
+            if !used.contains(&v) {
+                used.push(v);
+            }
+        }
         for s in slots {
             if !used.contains(s) {
                 used.push(s.clone());
@@ -660,8 +670,35 @@ impl Gen<'_> {
             .collect()
     }
 
+    fn bare_prop_locals(&self, spans: &[Span]) -> Vec<String> {
+        self.locals
+            .iter()
+            .filter(|v| {
+                let cloned_call = format!("{v}.clone()");
+                spans.iter().any(|s| {
+                    let t = self.src[s.clone()].trim();
+                    t == v.as_str() || t == cloned_call
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn is_cloneable_ident(&self, span: &Span) -> bool {
+        let name = self.src[span.clone()].trim();
+        !name.is_empty()
+            && (self.locals.iter().any(|v| v == name)
+                || self.params.iter().any(|v| v == name)
+                || self.loops.iter().any(|v| v == name))
+    }
+
     fn cloned(&mut self, spans: &[Span], body: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        let used = self.used_loops(spans);
+        let mut used = self.used_loops(spans);
+        for v in self.bare_prop_locals(spans) {
+            if !used.contains(&v) {
+                used.push(v);
+            }
+        }
         if used.is_empty() {
             return body(self);
         }
@@ -679,6 +716,11 @@ impl Gen<'_> {
         body: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let mut used = self.used_loops(spans);
+        for v in self.bare_prop_locals(spans) {
+            if !used.contains(&v) {
+                used.push(v);
+            }
+        }
         for v in &self.params {
             if !used.contains(v) && spans.iter().any(|s| scan::mentions(&self.src[s.clone()], v)) {
                 used.push(v.clone());
@@ -1496,7 +1538,13 @@ impl Gen<'_> {
             AttrValue::Expr(expr) => {
                 return self.cloned(&spans, |g| {
                     g.w.raw(&format!("{RT}::bind_attr({id}, \"{name}\", move || "));
-                    g.expr(expr)?;
+                    if g.is_cloneable_ident(expr) {
+                        g.w.raw("::core::clone::Clone::clone(&");
+                        g.expr(expr)?;
+                        g.w.raw(")");
+                    } else {
+                        g.expr(expr)?;
+                    }
                     g.w.raw(");");
                     Ok(())
                 });
@@ -1735,10 +1783,24 @@ impl Gen<'_> {
                     if converts.contains(&a.name) && !needs_its_target(&self.src[s.clone()]) =>
                 {
                     self.w.raw("::core::convert::Into::into(");
-                    self.expr(s)?;
+                    if self.is_cloneable_ident(s) {
+                        self.w.raw("::core::clone::Clone::clone(&");
+                        self.expr(s)?;
+                        self.w.raw(")");
+                    } else {
+                        self.expr(s)?;
+                    }
                     self.w.raw(")");
                 }
-                AttrValue::Expr(s) => self.expr(s)?,
+                AttrValue::Expr(s) => {
+                    if self.is_cloneable_ident(s) {
+                        self.w.raw("::core::clone::Clone::clone(&");
+                        self.expr(s)?;
+                        self.w.raw(")");
+                    } else {
+                        self.expr(s)?;
+                    }
+                }
             }
             self.w.raw(",");
         }
@@ -2159,4 +2221,85 @@ fn js_code(src: &str, js: &scan::Js, is_async: bool) -> JsCode {
         format!("&[{}]", list.join(", "))
     };
     JsCode { block, args }
+}
+
+/// Top-level immutable `let <ident> = ...` bindings in a component's setup block that are safe to
+/// auto-clone when passed as props or captured by reactive `FnMut` closures (skips `let mut`,
+/// closures, futures, signals/memos, and non-`Clone` types).
+fn setup_locals(setup: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth: usize = 0;
+    for raw in setup.lines() {
+        let line = raw.trim();
+        if depth == 0
+            && let Some(rest) = line.strip_prefix("let ")
+        {
+            let rest = rest.trim_start();
+            if !rest.starts_with("mut ") {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() && name != "_" && name != "Self" {
+                    let after_name = rest[name.len()..].trim_start();
+                    let (ty_ok, rhs) = if let Some(after_colon) = after_name.strip_prefix(':') {
+                        match after_colon.split_once('=') {
+                            Some((ty, rhs)) => {
+                                let bad_ty = ty.contains("Children")
+                                    || ty.contains("Attrs")
+                                    || ty.contains("Fn")
+                                    || ty.contains("dyn ")
+                                    || ty.contains("impl ")
+                                    || ty.contains("Box<")
+                                    || ty.contains("MutexGuard")
+                                    || ty.contains("RwLock")
+                                    || ty.contains("&mut");
+                                (!bad_ty, Some(rhs.trim_start()))
+                            }
+                            None => (false, None),
+                        }
+                    } else if let Some(rhs) = after_name.strip_prefix('=') {
+                        (true, Some(rhs.trim_start()))
+                    } else {
+                        (false, None)
+                    };
+                    if ty_ok
+                        && let Some(rhs) = rhs
+                        && !rhs.starts_with('|')
+                        && !rhs.starts_with("move |")
+                        && !rhs.starts_with("move||")
+                        && !rhs.starts_with("async ")
+                        && !rhs.starts_with("signal(")
+                        && !rhs.starts_with("memo(")
+                        && !rhs.starts_with("store::bind")
+                        && !rhs.starts_with("&mut")
+                        && !out.contains(&name)
+                    {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        // Track brace depth (outside string literals) so nested `let`s inside blocks are ignored
+        let mut in_str = false;
+        let mut esc = false;
+        for ch in raw.chars() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+            } else if ch == '"' {
+                in_str = true;
+            } else if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+    }
+    out
 }
