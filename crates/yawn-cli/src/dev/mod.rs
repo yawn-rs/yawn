@@ -2024,7 +2024,22 @@ impl Dev {
                 scope.spawn(move || {
                     let args: Vec<&str> = args.iter().map(String::as_str).collect();
                     let (mut wasm, mut exe) = (None, None);
+                    let stale_rlibs: std::cell::RefCell<std::collections::BTreeSet<PathBuf>> =
+                        std::cell::RefCell::new(std::collections::BTreeSet::new());
                     let mut handle = |p: &Parsed| {
+                        if let Parsed::Diagnostic(d) = p
+                            && d.level == Level::Error
+                            && d.message.contains("undefined symbol: anon.")
+                            && d.message.contains(".llvm.")
+                        {
+                            for part in d.message.split_whitespace() {
+                                if let Some(rlib) = part.split('(').next()
+                                    && rlib.ends_with(".rlib")
+                                {
+                                    stale_rlibs.borrow_mut().insert(PathBuf::from(rlib));
+                                }
+                            }
+                        }
                         if let Parsed::Artifact(a) = p {
                             if label == "client" {
                                 if let Some(f) = a
@@ -2060,7 +2075,59 @@ impl Dev {
                                 })
                                 .unwrap_or_default();
                             env.extend(extra);
-                            let run = cargo::run_with(&args, &root, &kill, &env, &mut handle);
+                            let mut run = cargo::run_with(&args, &root, &kill, &env, &mut handle);
+                            let to_clean = std::mem::take(&mut *stale_rlibs.borrow_mut());
+                            if matches!(&run, Ok(r) if !r.ok) && !to_clean.is_empty() {
+                                // Recover from rustc's wasm32 stale-incremental-CGU bug
+                                // (`undefined symbol: anon.*.llvm.*`): wipe only the offending
+                                // crate's incremental cache and build output, then retry once.
+                                for rlib in to_clean {
+                                    let fname = rlib
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or_default();
+                                    let krate = fname
+                                        .strip_prefix("lib")
+                                        .and_then(|s| s.rsplit_once('-').map(|(k, _)| k))
+                                        .unwrap_or_default();
+                                    // Walk up to `<profile>` (e.g. `.../debug`)
+                                    let mut cur = rlib.parent();
+                                    while let Some(dir) = cur {
+                                        if dir.join("incremental").is_dir() {
+                                            if !krate.is_empty()
+                                                && let Ok(rd) =
+                                                    std::fs::read_dir(dir.join("incremental"))
+                                            {
+                                                let pref = format!("{krate}-");
+                                                for e in rd.flatten() {
+                                                    if e.file_name()
+                                                        .to_string_lossy()
+                                                        .starts_with(&pref)
+                                                    {
+                                                        let _ =
+                                                            std::fs::remove_dir_all(e.path());
+                                                    }
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        cur = dir.parent();
+                                    }
+                                    // Remove `<build>/<pkg>/<hash>` (or the rlib itself)
+                                    if let Some(out_dir) = rlib.parent()
+                                        && out_dir.file_name().is_some_and(|n| n == "out")
+                                        && let Some(hash_dir) = out_dir.parent()
+                                    {
+                                        let _ = std::fs::remove_dir_all(hash_dir);
+                                    } else {
+                                        let _ = std::fs::remove_file(&rlib);
+                                    }
+                                }
+                                if let Some(l) = &lane {
+                                    l.lock().unwrap_or_else(|e| e.into_inner()).begin();
+                                }
+                                run = cargo::run_with(&args, &root, &kill, &env, &mut handle);
+                            }
                             if let (Some(l), Ok(r)) = (&lane, &run)
                                 && r.ok
                             {
