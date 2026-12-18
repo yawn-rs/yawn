@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["bench", "examples", "crates/yawn-image"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.91"
@@ -15,15 +15,15 @@ categories = ["web-programming", "wasm", "gui"]
 
 # The version of a crate that depends on another one: keep it equal to `[workspace.package] version`.
 [workspace.dependencies]
-yawn-reactivity = { path = "crates/yawn-reactivity", version = "0.2.2" }
-yawn-rsx = { path = "crates/yawn-rsx", version = "0.2.2" }
-yawn-bits = { path = "crates/yawn-bits", version = "0.2.2" }
-yawn-taint = { path = "crates/yawn-taint", version = "0.2.2" }
-yawn-assets = { path = "crates/yawn-assets", version = "0.2.2" }
+yawn-reactivity = { path = "crates/yawn-reactivity", version = "0.2.1" }
+yawn-rsx = { path = "crates/yawn-rsx", version = "0.2.1" }
+yawn-bits = { path = "crates/yawn-bits", version = "0.2.1" }
+yawn-taint = { path = "crates/yawn-taint", version = "0.2.1" }
+yawn-assets = { path = "crates/yawn-assets", version = "0.2.1" }
 huss-core = "0.1.16"
 huss-runtime = "0.1.16"
 huss-transform = "0.1.16"
-yawn-web = { path = "crates/yawn-web", version = "0.2.2", default-features = false }
+yawn-web = { path = "crates/yawn-web", version = "0.2.1", default-features = false }
 
 [profile.release]
 debug = false
