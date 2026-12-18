@@ -2236,10 +2236,8 @@ fn setup_locals(setup: &str) -> Vec<String> {
         {
             let rest = rest.trim_start();
             if !rest.starts_with("mut ") {
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
+                let name: String =
+                    rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                 if !name.is_empty() && name != "_" && name != "Self" {
                     let after_name = rest[name.len()..].trim_start();
                     let (ty_ok, rhs) = if let Some(after_colon) = after_name.strip_prefix(':') {

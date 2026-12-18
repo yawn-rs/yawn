@@ -160,8 +160,7 @@ fn loop_variables_are_cloned_per_closure() {
 
 #[test]
 fn setup_locals_are_auto_cloned_for_props_and_reactive_closures() {
-    let out = ok(
-        r#"component A() {
+    let out = ok(r#"component A() {
             let title = String::from("hi");
             let count = signal(0);
             <view>
@@ -170,8 +169,7 @@ fn setup_locals_are_auto_cloned_for_props_and_reactive_closures() {
                 }
                 <Footer title={title} />
             </view>
-        }"#,
-    );
+        }"#);
     assert!(out.contains("let title = ::core::clone::Clone::clone(&title);"), "{out}");
     assert!(out.contains("title: ::core::clone::Clone::clone(&(title)),"), "{out}");
 }

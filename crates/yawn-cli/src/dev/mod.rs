@@ -2104,8 +2104,7 @@ impl Dev {
                                                         .to_string_lossy()
                                                         .starts_with(&pref)
                                                     {
-                                                        let _ =
-                                                            std::fs::remove_dir_all(e.path());
+                                                        let _ = std::fs::remove_dir_all(e.path());
                                                     }
                                                 }
                                             }
