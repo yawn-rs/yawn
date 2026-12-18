@@ -6,6 +6,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const STATUS_PATH: &str = "/__yawn/status";
+const LOGO_PATH: &str = "/__yawn/logo.svg";
+const LOGO_DARK_PATH: &str = "/__yawn/logo-dark.svg";
+const LOGO: &str = include_str!("../../assets/logo.svg");
+const LOGO_DARK: &str = include_str!("../../assets/logo-dark.svg");
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
@@ -72,10 +76,11 @@ fn answer(mut conn: TcpStream, status: &Mutex<Status>) {
     let n = conn.read(&mut buf).unwrap_or(0);
     let head = String::from_utf8_lossy(&buf[..n]);
     let path = head.split_whitespace().nth(1).unwrap_or("/");
-    let (ctype, body) = if path.split('?').next() == Some(STATUS_PATH) {
-        ("application/json", status_json(&status.lock().unwrap()))
-    } else {
-        ("text/html; charset=utf-8", PAGE.replace("__STATUS__", STATUS_PATH))
+    let (ctype, body) = match path.split('?').next() {
+        Some(STATUS_PATH) => ("application/json", status_json(&status.lock().unwrap())),
+        Some(LOGO_PATH) => ("image/svg+xml", LOGO.to_string()),
+        Some(LOGO_DARK_PATH) => ("image/svg+xml", LOGO_DARK.to_string()),
+        _ => ("text/html; charset=utf-8", PAGE.replace("__STATUS__", STATUS_PATH)),
     };
     let resp = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -121,6 +126,8 @@ const PAGE: &str = r#"<!doctype html>
 @media(prefers-color-scheme:dark){:root{--bg:#141414;--fg:#e8e8e8;--dim:#999;--track:#2a2a2a;--bar:#6ea0ff;--err:#ffb4b4;--errbg:#1b0d0d}}
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
 main{width:min(560px,calc(100vw - 32px))}
+.logo{display:block;width:min(220px,60%);margin:0 auto 36px}
+.logo img{display:block;width:100%;height:auto}
 h1{font-size:18px;margin:0 0 14px;font-weight:600}
 .track{height:6px;border-radius:3px;background:var(--track);overflow:hidden}
 .fill{height:100%;background:var(--bar);transition:width .2s}
@@ -129,6 +136,7 @@ h1{font-size:18px;margin:0 0 14px;font-weight:600}
 p{margin:10px 0 0;color:var(--dim);font:13px ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 pre{display:none;margin:16px 0 0;padding:12px 14px;border-radius:6px;background:var(--errbg);color:var(--err);font:13px/1.45 ui-monospace,monospace;white-space:pre-wrap;max-height:60vh;overflow:auto}
 </style></head><body><main>
+<picture class="logo"><source media="(prefers-color-scheme:dark)" srcset="/__yawn/logo-dark.svg"><img src="/__yawn/logo.svg" alt="yawn"></picture>
 <h1 id="t">Building…</h1>
 <div class="track"><div class="fill wait" id="f"></div></div>
 <p id="n"></p>
