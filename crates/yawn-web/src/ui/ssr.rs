@@ -221,31 +221,36 @@ impl Drop for Scope {
     }
 }
 
+struct DocumentGuard;
+
+impl Drop for DocumentGuard {
+    fn drop(&mut self) {
+        REPLY.with(|r| *r.borrow_mut() = Reply::default());
+        super::rt::release_document();
+    }
+}
+
 fn build<C: Component>(root: C) -> Page {
+    let _doc = DocumentGuard;
     REPLY.with(|r| *r.borrow_mut() = Reply::default());
     let app = mock::mount(root);
     let title = Some(app.title()).filter(|t| !t.is_empty());
     let reply = REPLY.with(|r| std::mem::take(&mut *r.borrow_mut()));
-    let page = Page {
+    Page {
         html: app.html(),
         title,
         head: app.head_html(),
         status: reply.status,
         location: reply.location,
         headers: reply.headers,
-    };
-    drop(app);
-    super::rt::release_document();
-    page
+    }
 }
 
 /// The markup of one component, for a server function that returns it
 pub fn render_fragment<C: Component>(root: C) -> String {
+    let _doc = DocumentGuard;
     let app = mock::mount(root);
-    let html = app.html();
-    drop(app);
-    super::rt::release_document();
-    html
+    app.html()
 }
 
 pub fn render<C: Component>(request: Request, root: C) -> Page {
@@ -388,6 +393,39 @@ mod tests {
         let a = render(Request { url: "/a".into(), ..Default::default() }, Hello);
         let b = render(Request { url: "/b".into(), ..Default::default() }, Hello);
         assert!(a.html.contains("/a") && b.html.contains("/b"));
+    }
+
+    #[test]
+    fn a_panic_during_render_releases_the_runtime_immediately() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct Panics(Arc<AtomicBool>);
+        impl Component for Panics {
+            fn render(self) -> View {
+                let flag = Flag(self.0);
+                crate::ui::on_cleanup(move || drop(flag));
+                panic!("boom");
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = dropped.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = render(Request::default(), Panics(flag));
+        }));
+        assert!(res.is_err());
+        assert!(!crate::ui::is_mounted(), "runtime must be cleared on unwind");
+        assert!(dropped.load(Ordering::SeqCst), "cleanups must be dropped during unwind");
     }
 
     #[cfg(feature = "server")]
