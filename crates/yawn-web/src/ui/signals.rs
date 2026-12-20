@@ -39,8 +39,11 @@ impl<T: Clone + 'static> Sig<T> {
 impl<T: 'static> Sig<T> {
     #[track_caller]
     pub fn set(self, value: T) {
-        // a handler, timer or answer from the network may come after what it writes to is gone: that's no reason to stop the page
+        // a handler, timer or answer from the network may come after what it writes to is gone (or the app was replaced): that's no reason to stop the page
         with(|rt| {
+            if !rt.same_runtime(self.0) {
+                return;
+            }
             if rt.in_handler() {
                 let _ = rt.try_set(self.0, value);
             } else {
@@ -52,7 +55,9 @@ impl<T: 'static> Sig<T> {
     /// [`update`](Self::update) that does nothing when the signal is already gone: for a cleanup,
     /// which may run after the scope that owns the signal was dropped
     pub fn try_update(self, f: impl FnOnce(&mut T)) {
-        let Some(mut taken) = with(|rt| rt.take_signal(self.0, true)) else {
+        let Some(mut taken) =
+            with(|rt| rt.same_runtime(self.0).then(|| rt.take_signal(self.0, true)).flatten())
+        else {
             return;
         };
         taken.update::<T, _>(f);
@@ -63,6 +68,9 @@ impl<T: 'static> Sig<T> {
     #[track_caller]
     pub fn update(self, f: impl FnOnce(&mut T)) {
         let taken = with(|rt| {
+            if !rt.same_runtime(self.0) {
+                return None;
+            }
             if rt.in_handler() {
                 rt.take_signal(self.0, true)
             } else {
@@ -76,15 +84,12 @@ impl<T: 'static> Sig<T> {
 
     /// Whether the signal still exists: a signal made inside a component is gone with it
     pub fn is_alive(self) -> bool {
-        let Some(taken) = with(|rt| rt.take_signal(self.0, false)) else {
-            return false;
-        };
-        with(|rt| rt.put_signal(taken, false));
-        true
+        with(|rt| rt.same_runtime(self.0) && rt.is_alive(self.0))
     }
 
     pub(crate) fn try_encode(self) -> Option<String> {
-        let taken = with(|rt| rt.take_signal(self.0, false))?;
+        let taken =
+            with(|rt| rt.same_runtime(self.0).then(|| rt.take_signal(self.0, false)).flatten())?;
         let out = taken.read::<T, _>(|v| super::keep::encode(v));
         with(|rt| rt.put_signal(taken, false));
         out

@@ -425,6 +425,11 @@ impl Runtime {
         self.node_alive(h.node())
     }
 
+    /// Whether the handle was created by this runtime (not a previous or other one)
+    pub fn same_runtime(&self, h: impl Disposable) -> bool {
+        h.node().rt == self.id()
+    }
+
     /// Number of live nodes (for leak checks in tests and diagnostics)
     pub fn node_count(&self) -> usize {
         self.live_nodes()
