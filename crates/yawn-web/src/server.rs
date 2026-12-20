@@ -103,7 +103,11 @@ impl ServeConfig {
             None => None,
         };
         let resolved = config::resolve_port(cli_port, var("PORT").as_deref(), project.server.port)?;
-        let host = project.server.host.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let env_host = var("YAWN_HOST")
+            .or_else(|| var("HOST"))
+            .or_else(|| var("IP"))
+            .and_then(|v| v.parse::<IpAddr>().ok());
+        let host = env_host.or(project.server.host).unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let dev = var("YAWN_DEV").is_some_and(|v| v != "0");
         let public = (!dev)
             .then(|| {
@@ -286,6 +290,7 @@ impl App {
         let pages = Router::<Shared>::new().fallback(shell).with_state(shared.clone());
         let files = ServeDir::new(public_root).append_index_html_on_directories(false);
         let mut internal = internal
+            .route("/__yawn/preload", get(preload_route))
             .fallback_service(files.fallback(pages))
             .layer(middleware::from_fn(hide_sources));
         if hub.is_some() {
@@ -755,6 +760,61 @@ async fn shell(
         }
     }
     response
+}
+
+async fn preload_route(
+    State(s): State<Shared>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(url) = q.get("url").filter(|u| u.starts_with('/') && !u.starts_with("//")) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(render) = s.renderer.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let have: std::collections::HashSet<String> = q
+        .get("have")
+        .map(|h| h.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    let request = ssr::Request {
+        url: url.clone(),
+        locale: String::new(),
+        cookies: headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string(),
+        headers: headers
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .collect(),
+    };
+    let dev = s.hub.is_some();
+    match tokio::task::spawn_blocking(move || {
+        if dev {
+            crate::dev::refresh_literals();
+            crate::dev::refresh_native();
+        }
+        render(request)
+    })
+    .await
+    {
+        Ok(page) => {
+            let entries: Vec<(String, String)> =
+                page.prefetched.into_iter().filter(|(k, _)| !have.contains(k)).collect();
+            let bytes = yawn_bits::to_vec(&(page.location, entries));
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn events(

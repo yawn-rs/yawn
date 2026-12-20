@@ -18,6 +18,10 @@ struct State {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     transitions: bool,
     nav: Cell<u64>,
+    /// Ticket of the navigation currently waiting on chunks or data (0 when idle), so the delayed
+    /// `pending` indicator only shows if this navigation is still waiting after `PENDING_DELAY_MS`
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    in_flight: Cell<u64>,
     /// Bumped by every delayed prefetch and navigation: a delayed prefetch runs only if it is still the latest.
     /// An immediate prefetch leaves it alone, so a background warm-up cannot cancel the one for a hovered link
     prefetching: Cell<u64>,
@@ -29,6 +33,9 @@ struct State {
 #[cfg(target_arch = "wasm32")]
 /// A safety net only: the navigation goes on as soon as the data arrives or fails, this is for a request that never answers
 const PRELOAD_WAIT_MS: i32 = 15000;
+#[cfg(target_arch = "wasm32")]
+/// How long a navigation may take before `use_navigating()` turns true: fast transitions never flash a bar
+const PENDING_DELAY_MS: i32 = 150;
 /// How long the pointer rests on a [`Link`] before its page is prefetched
 const PREFETCH_HOVER_MS: i32 = 40;
 
@@ -64,9 +71,22 @@ impl State {
     }
 
     #[cfg(target_arch = "wasm32")]
+    fn mark_pending(self: &Rc<Self>, ticket: u64) {
+        self.in_flight.set(ticket);
+        let st = self.clone();
+        let born = ui::runtime_id();
+        yawn::task::after(PENDING_DELAY_MS, move || {
+            if ui::runtime_id() == born && st.nav.get() == ticket && st.in_flight.get() == ticket {
+                st.pending.set(true);
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
     fn preload_for(&self, url: &str) {
         let (aimed, needed) = self.plan_preload(url);
         let aimed = Rc::new(aimed);
+        let mut any_cold_chunk = false;
         for (key, preload) in needed {
             if yawn::dom::split_ready(key) {
                 if let Some(preload) = preload {
@@ -75,91 +95,148 @@ impl State {
                     }
                 }
             } else {
-                let aimed = aimed.clone();
-                yawn::dom::split_load(key, move || {
-                    if let Some(preload) = preload {
-                        ui::run(|| {
-                            for source in ui::untracked(|| preload(&aimed)) {
-                                source.preload();
-                            }
-                        });
-                    }
-                });
+                any_cold_chunk = true;
+                yawn::dom::split_load(key, || {});
             }
+        }
+        if any_cold_chunk {
+            let full = with_base(&self.base, url);
+            yawn::data::preload_route(&full, |_| {});
         }
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn push_with_preload(self: &Rc<Self>, url: &str, ticket: u64) {
+    fn push_with_preload(
+        self: &Rc<Self>,
+        url: &str,
+        ticket: u64,
+        on_ready: Option<Box<dyn FnOnce()>>,
+    ) {
         let (aimed, needed) = self.plan_preload(url);
         let aimed = Rc::new(aimed);
-        let names = Rc::new(RefCell::new(Vec::<String>::new()));
-        let mut pending_chunks: Vec<(&'static str, Option<PreloadFn>)> = Vec::new();
-        for (key, preload) in needed {
-            if yawn::dom::split_ready(key) {
-                if let Some(preload) = preload {
-                    let mut out = names.borrow_mut();
-                    for source in ui::untracked(|| preload(&aimed)) {
-                        source.preload();
-                        out.push(source.name().to_string());
-                    }
-                }
-            } else {
-                pending_chunks.push((key, preload));
-            }
-        }
-        let finish = {
-            let (st, url, names) = (self.clone(), url.to_string(), names.clone());
-            move || {
+        let pending_chunks: Vec<&'static str> = needed
+            .iter()
+            .filter_map(|&(key, _)| (!yawn::dom::split_ready(key)).then_some(key))
+            .collect();
+        let on_ready = Rc::new(RefCell::new(on_ready));
+        let commit = {
+            let (st, url, needed, aimed, on_ready) =
+                (self.clone(), url.to_string(), needed, aimed, on_ready);
+            move |redirect: Option<String>| {
                 if st.nav.get() != ticket {
                     return;
                 }
-                let list = names.borrow().clone();
+                if let Some(to) = redirect {
+                    let full = with_base(&st.base, &url);
+                    if to != full {
+                        st.in_flight.set(0);
+                        st.pending.set(false);
+                        if to.starts_with('/') && !to.starts_with("//") {
+                            let next = match to.strip_prefix(&st.base) {
+                                Some(r) if !st.base.is_empty() && r.is_empty() => "/".to_string(),
+                                Some(r) if !st.base.is_empty() && r.starts_with('/') => {
+                                    r.to_string()
+                                }
+                                _ => to,
+                            };
+                            let (h, on_ready) = (st.history.clone(), on_ready.clone());
+                            st.go(move || {
+                                h.push(&next);
+                                if let Some(cb) = on_ready.borrow_mut().take() {
+                                    cb();
+                                }
+                            });
+                        } else {
+                            yawn::dom::assign_url(&to);
+                        }
+                        return;
+                    }
+                }
+                let mut list = Vec::new();
+                for &(_, preload) in &needed {
+                    if let Some(preload) = preload {
+                        for source in ui::untracked(|| preload(&aimed)) {
+                            source.preload();
+                            list.push(source.name().to_string());
+                        }
+                    }
+                }
                 if yawn::data::loading(&list) {
-                    let (h, url, moved) = (st.history.clone(), url.clone(), st.clone());
-                    st.pending.set(true);
+                    let (h, url, moved, on_ready) =
+                        (st.history.clone(), url.clone(), st.clone(), on_ready.clone());
+                    st.mark_pending(ticket);
                     yawn::data::when_loaded(&list, PRELOAD_WAIT_MS, move || {
                         if moved.nav.get() == ticket {
+                            moved.in_flight.set(0);
                             moved.pending.set(false);
-                            moved.go(move || h.push(&url));
+                            let on_ready = on_ready.clone();
+                            moved.go(move || {
+                                h.push(&url);
+                                if let Some(cb) = on_ready.borrow_mut().take() {
+                                    cb();
+                                }
+                            });
                         }
                     });
                 } else {
+                    st.in_flight.set(0);
                     st.pending.set(false);
-                    let (h, url) = (st.history.clone(), url);
-                    st.go(move || h.push(&url));
+                    let (h, url, on_ready) = (st.history.clone(), url, on_ready);
+                    st.go(move || {
+                        h.push(&url);
+                        if let Some(cb) = on_ready.borrow_mut().take() {
+                            cb();
+                        }
+                    });
                 }
             }
         };
         if pending_chunks.is_empty() {
-            finish();
+            commit(None);
             return;
         }
-        self.pending.set(true);
-        let remaining = Rc::new(Cell::new(pending_chunks.len()));
-        let finish = Rc::new(RefCell::new(Some(finish)));
-        for (key, preload) in pending_chunks {
-            let (aimed, names, remaining, finish) =
-                (aimed.clone(), names.clone(), remaining.clone(), finish.clone());
-            let born = ui::runtime_id();
+        self.mark_pending(ticket);
+        // Download route chunks and the server's preloaded data bundle in parallel (1 RTT instead of 2).
+        let remaining = Rc::new(Cell::new(pending_chunks.len() + 1));
+        let redirect: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let commit = Rc::new(RefCell::new(Some(commit)));
+        let born = ui::runtime_id();
+        {
+            let (remaining, redirect, commit) =
+                (remaining.clone(), redirect.clone(), commit.clone());
+            let full = with_base(&self.base, url);
+            yawn::data::preload_route(&full, move |to| {
+                if ui::runtime_id() != born {
+                    return;
+                }
+                ui::run(|| {
+                    if to.is_some() {
+                        *redirect.borrow_mut() = to;
+                    }
+                    let left = remaining.get() - 1;
+                    remaining.set(left);
+                    if left == 0
+                        && let Some(done) = commit.borrow_mut().take()
+                    {
+                        done(redirect.borrow_mut().take());
+                    }
+                });
+            });
+        }
+        for key in pending_chunks {
+            let (remaining, redirect, commit) =
+                (remaining.clone(), redirect.clone(), commit.clone());
             yawn::dom::split_load(key, move || {
                 if ui::runtime_id() != born {
                     return;
                 }
                 ui::run(|| {
-                    if let Some(preload) = preload {
-                        let mut out = names.borrow_mut();
-                        for source in ui::untracked(|| preload(&aimed)) {
-                            source.preload();
-                            out.push(source.name().to_string());
-                        }
-                    }
                     let left = remaining.get() - 1;
                     remaining.set(left);
                     if left == 0
-                        && let Some(done) = finish.borrow_mut().take()
+                        && let Some(done) = commit.borrow_mut().take()
                     {
-                        done();
+                        done(redirect.borrow_mut().take());
                     }
                 });
             });
@@ -269,6 +346,7 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
         base,
         transitions,
         nav: Cell::new(0),
+        in_flight: Cell::new(0),
         prefetching: Cell::new(0),
         pending: signal(false),
         pushing,
@@ -399,21 +477,37 @@ pub struct Navigator;
 impl Navigator {
     /// Goes to `url` (`/users/3?tab=posts`, or a [`Url`](yawn::url::Url)) and adds a history entry
     pub fn push(&self, url: impl AsRef<str>) {
-        let url = url.as_ref();
+        self.push_internal(url.as_ref(), None);
+    }
+
+    /// Like [`push`](Self::push), calling `on_ready` right after the target route commits (once its
+    /// chunk and preloaded data are in place). Useful for holding a splash screen until the new
+    /// view is actually drawn.
+    pub fn push_then(&self, url: impl AsRef<str>, on_ready: impl FnOnce() + 'static) {
+        self.push_internal(url.as_ref(), Some(Box::new(on_ready)));
+    }
+
+    fn push_internal(&self, url: &str, on_ready: Option<Box<dyn FnOnce()>>) {
         let st = state();
         let ticket = st.nav.get() + 1;
         st.nav.set(ticket);
+        st.in_flight.set(0);
         st.prefetching.set(st.prefetching.get() + 1);
         st.pending.set(false);
         #[cfg(target_arch = "wasm32")]
         {
-            st.push_with_preload(url, ticket);
+            st.push_with_preload(url, ticket, on_ready);
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (h, url) = (st.history.clone(), url.to_string());
-            st.go(move || h.push(&url));
+            st.go(move || {
+                h.push(&url);
+                if let Some(cb) = on_ready {
+                    cb();
+                }
+            });
         }
     }
 

@@ -158,6 +158,8 @@ thread_local! {
     static FETCHERS: RefCell<HashMap<String, Fetcher>> = RefCell::new(HashMap::new());
     static REFRESHING: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
     static BOOTED: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    static ROUTE_PRELOADS: RefCell<HashMap<String, Vec<Box<dyn FnOnce(Option<String>)>>>> = RefCell::new(HashMap::new());
+    static INVALIDATION_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The text the page came with, the first time only: after that it lives in `PRELOADED`, where it
@@ -220,6 +222,7 @@ pub(crate) fn forget_live() {
 pub fn invalidate() {
     #[cfg(target_arch = "wasm32")]
     {
+        INVALIDATION_GEN.with(|g| g.set(g.get() + 1));
         PRELOADED.with(|p| p.borrow_mut().retain(|_, (state, _)| state.is_none()));
         let shown: Vec<String> = ambient::run_if_mounted(|| {
             LIVE.with(|l| {
@@ -462,6 +465,104 @@ pub fn when_preloaded(timeout_ms: i32, then: impl FnOnce() + 'static) {
     {
         let _ = timeout_ms;
         then();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn encode_query_component(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Asks `/__yawn/preload` on the server for all loader values `url` will read, seeds the client
+/// cache in one round trip, and invokes `then` with any server redirect target. Concurrent calls
+/// for the same `url` share one request.
+pub fn preload_route(url: &str, then: impl FnOnce(Option<String>) + 'static) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = url;
+        then(None);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let key = url.to_string();
+        let already = ROUTE_PRELOADS.with(|m| {
+            let mut m = m.borrow_mut();
+            if let Some(waiters) = m.get_mut(&key) {
+                waiters.push(Box::new(then));
+                true
+            } else {
+                m.insert(key.clone(), vec![Box::new(then)]);
+                false
+            }
+        });
+        if already {
+            return;
+        }
+        let epoch = INVALIDATION_GEN.with(|g| g.get());
+        let now = crate::browser::platform::now_millis();
+        let mut endpoint = format!("/__yawn/preload?url={}", encode_query_component(url));
+        let have: Vec<String> = PRELOADED.with(|p| {
+            p.borrow()
+                .iter()
+                .filter_map(|(name, (state, at))| {
+                    matches!(state, Some(Some(_)))
+                        .then(|| current(now - at).then(|| name.clone()))
+                        .flatten()
+                })
+                .collect()
+        });
+        if !have.is_empty() {
+            let joined = encode_query_component(&have.join(","));
+            if joined.len() <= 1500 {
+                endpoint.push_str("&have=");
+                endpoint.push_str(&joined);
+            }
+        }
+        crate::dom::spawn_local(async move {
+            let req = crate::dom::FetchRequest {
+                url: &endpoint,
+                method: "GET",
+                headers: &[],
+                body: &[],
+                timeout_ms: 15000,
+            };
+            let redirect = match crate::dom::fetch_bytes(req).await {
+                Ok(res) if (200..300).contains(&res.status) => {
+                    match yawn_bits::from_slice::<(Option<String>, Vec<(String, String)>)>(&res.body)
+                    {
+                        Ok((redirect, entries)) => {
+                            if INVALIDATION_GEN.with(|g| g.get()) == epoch {
+                                for (name, text) in entries {
+                                    BOOTED.with(|b| b.borrow_mut().insert(name.clone()));
+                                    let entry = CacheEntry::Text(text);
+                                    remember(&name, entry.clone());
+                                    publish(&name, &entry);
+                                }
+                                settle();
+                            }
+                            redirect
+                        }
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            };
+            let waiters = ROUTE_PRELOADS.with(|m| m.borrow_mut().remove(&key)).unwrap_or_default();
+            for waiter in waiters {
+                waiter(redirect.clone());
+            }
+        });
     }
 }
 

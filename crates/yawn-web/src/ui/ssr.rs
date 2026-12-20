@@ -208,6 +208,8 @@ pub struct Page {
     pub location: Option<String>,
     /// What `header` added
     pub headers: Vec<(String, String)>,
+    /// Data fetched by loaders and resources during server rendering, keyed by loader name
+    pub prefetched: HashMap<String, String>,
 }
 
 struct Scope(Option<Request>, bool);
@@ -243,6 +245,7 @@ fn build<C: Component>(root: C) -> Page {
         status: reply.status,
         location: reply.location,
         headers: reply.headers,
+        prefetched: HashMap::new(),
     }
 }
 
@@ -278,6 +281,17 @@ pub fn render_with<C: Component>(request: Request, make: impl Fn() -> C) -> Page
         });
         page = build(make());
     }
+    page.prefetched = PREFETCH.with(|p| {
+        p.borrow_mut()
+            .as_mut()
+            .map(|p| {
+                std::mem::take(&mut p.done)
+                    .into_iter()
+                    .filter_map(|(k, v)| Some((k, v?)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
     page
 }
 
