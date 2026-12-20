@@ -20,9 +20,9 @@ yawn-rsx = { path = "crates/yawn-rsx", version = "0.3.0" }
 yawn-bits = { path = "crates/yawn-bits", version = "0.3.0" }
 yawn-taint = { path = "crates/yawn-taint", version = "0.3.0" }
 yawn-assets = { path = "crates/yawn-assets", version = "0.3.0" }
-huss-core = "0.1.16"
-huss-runtime = "0.1.16"
-huss-transform = "0.1.16"
+huss-core = "0.1.17"
+huss-runtime = "0.1.17"
+huss-transform = "0.1.17"
 yawn-web = { path = "crates/yawn-web", version = "0.3.0", default-features = false }
 
 [profile.release]
