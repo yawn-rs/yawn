@@ -969,6 +969,20 @@ impl Dev {
                     self.log(Level::Debug, "client", format!("full build: {why}"));
                     d.reset_exports();
                 }
+                dynamic::Plan::Leaves(mut leaves)
+                    if self.lanes[0].as_ref().is_some_and(|l| {
+                        l.lock().unwrap_or_else(|e| e.into_inner()).manifests_changed()
+                    }) || (need_server
+                        && !cs.server
+                        && self.lanes[1].as_ref().is_some_and(|l| {
+                            l.lock().unwrap_or_else(|e| e.into_inner()).manifests_changed()
+                        })) =>
+                {
+                    let _ = &mut leaves;
+                    d.rollback_plan();
+                    self.log(Level::Debug, "client", "full build: manifests changed");
+                    d.reset_exports();
+                }
                 dynamic::Plan::Leaves(mut leaves) => {
                     let t = Instant::now();
                     self.progress(0, 0, "side module", true);
@@ -1006,6 +1020,31 @@ impl Dev {
                     };
                     let wasm_map = if overlay_wasm { take(lane_map(0)) } else { None };
                     let native_map = if overlay_native { take(lane_map(1)) } else { None };
+                    if let Some(map) = wasm_map.as_ref().or(native_map.as_ref()) {
+                        let order = overlay::sorted(&own, map, &names);
+                        leaves.sort_by_key(|l| {
+                            order.iter().position(|n| *n == overlay::crate_name(&l.package))
+                        });
+                    }
+                    let nov = d.native_overlay.clone();
+                    let batch: std::sync::Mutex<Option<(String, Vec<(std::path::PathBuf, bool)>)>> =
+                        std::sync::Mutex::new(None);
+                    let recs: Vec<Option<replay::Recorded>> = leaves
+                        .iter()
+                        .map(|leaf| {
+                            let krate = leaf.package.replace('-', "_");
+                            self.lanes[0].as_ref().and_then(|l| {
+                                l.lock().unwrap_or_else(|e| e.into_inner()).recorded(&krate)
+                            })
+                        })
+                        .collect();
+                    if !overlay_wasm {
+                        for (leaf, rec) in leaves.iter().zip(&recs) {
+                            if !leaf.server_only && rec.is_none() {
+                                missing.insert(overlay::crate_name(&leaf.package));
+                            }
+                        }
+                    }
                     let missing_list: Vec<String> = missing.iter().cloned().collect();
                     let missing_note = if missing_list.is_empty() {
                         "the lane of the app has no recorded commands".to_string()
@@ -1030,24 +1069,12 @@ impl Dev {
                             }
                         }
                     }
-                    if let Some(map) = wasm_map.as_ref().or(native_map.as_ref()) {
-                        let order = overlay::sorted(&own, map, &names);
-                        leaves.sort_by_key(|l| {
-                            order.iter().position(|n| *n == overlay::crate_name(&l.package))
-                        });
-                    }
-                    let nov = d.native_overlay.clone();
-                    let batch: std::sync::Mutex<Option<(String, Vec<(std::path::PathBuf, bool)>)>> =
-                        std::sync::Mutex::new(None);
-                    let recs: Vec<Option<replay::Recorded>> = leaves
-                        .iter()
-                        .map(|leaf| {
-                            let krate = leaf.package.replace('-', "_");
-                            self.lanes[0].as_ref().and_then(|l| {
-                                l.lock().unwrap_or_else(|e| e.into_inner()).recorded(&krate)
-                            })
-                        })
-                        .collect();
+                    let wasm_ready = leaves.iter().all(|l| l.server_only)
+                        || if overlay_wasm {
+                            wasm_map.is_some()
+                        } else {
+                            leaves.iter().zip(&recs).all(|(l, r)| l.server_only || r.is_some())
+                        };
                     let dist = self.project.dist.clone();
                     let blocked = leaves.iter().any(|l| d.native_blocked(&l.dir));
                     let body_only = leaves.iter().all(|l| !l.sig);
@@ -1102,9 +1129,10 @@ impl Dev {
                                 Some(rec) => d.build_side(leaf, rec, &dist, &kill, &mut |p| {
                                     seen.push(p.clone())
                                 }),
-                                None => Err(dynamic::SideError::Fallback(
-                                    "no recorded rustc command".into(),
-                                )),
+                                None => Err(dynamic::SideError::Fallback(format!(
+                                    "no recorded rustc command for {}",
+                                    overlay::crate_name(&leaf.package)
+                                ))),
                             };
                             let stop = r.is_err();
                             out.push((seen, r));
@@ -1127,7 +1155,7 @@ impl Dev {
                         });
                         early = Some(done);
                         results
-                    } else if need_server && !cs.server && !leaves.is_empty() {
+                    } else if need_server && !cs.server && !leaves.is_empty() && wasm_ready {
                         let root = self.project.root.clone();
                         let env = self.lanes[1]
                             .as_ref()
