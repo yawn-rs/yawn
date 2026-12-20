@@ -216,9 +216,17 @@ struct Scope(Option<Request>, bool);
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        CURRENT.with(|c| *c.borrow_mut() = self.0.take());
+        CURRENT.with(|c| {
+            if let Ok(mut cur) = c.try_borrow_mut() {
+                *cur = self.0.take();
+            }
+        });
         if self.1 {
-            PREFETCH.with(|p| *p.borrow_mut() = None);
+            PREFETCH.with(|p| {
+                if let Ok(mut pre) = p.try_borrow_mut() {
+                    *pre = None;
+                }
+            });
         }
     }
 }
@@ -227,7 +235,11 @@ struct DocumentGuard;
 
 impl Drop for DocumentGuard {
     fn drop(&mut self) {
-        REPLY.with(|r| *r.borrow_mut() = Reply::default());
+        REPLY.with(|r| {
+            if let Ok(mut reply) = r.try_borrow_mut() {
+                *reply = Reply::default();
+            }
+        });
         super::rt::release_document();
     }
 }

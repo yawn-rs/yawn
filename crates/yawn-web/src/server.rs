@@ -191,8 +191,11 @@ impl App {
     /// Runs the server until it's stopped (Ctrl-C, or stdin closing under `yawn dev`)
     pub fn run(self) -> Result<(), Error> {
         let config = ServeConfig::from_env()?;
-        let rt =
-            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(16 * 1024 * 1024)
+            .enable_all()
+            .build()?;
         let result = rt.block_on(self.serve(config));
         // A blocked stdin read must not delay exit.
         rt.shutdown_background();

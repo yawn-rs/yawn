@@ -703,9 +703,21 @@ fn longest_increasing(pos: &[Option<usize>]) -> Vec<bool> {
 }
 
 pub(crate) fn release_document() {
-    ROOT_SCOPE.with(|scope| *scope.borrow_mut() = None);
-    BACKEND.with(|b| *b.borrow_mut() = BackendSlot::Empty);
-    REGIONS.with(|r| r.borrow_mut().clear());
+    ROOT_SCOPE.with(|scope| {
+        if let Ok(mut s) = scope.try_borrow_mut() {
+            *s = None;
+        }
+    });
+    BACKEND.with(|b| {
+        if let Ok(mut slot) = b.try_borrow_mut() {
+            *slot = BackendSlot::Empty;
+        }
+    });
+    REGIONS.with(|r| {
+        if let Ok(mut regions) = r.try_borrow_mut() {
+            regions.clear();
+        }
+    });
     super::context::forget_live();
     ambient::clear_root();
 }
