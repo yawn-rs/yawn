@@ -791,16 +791,15 @@ async fn preload_route(
             .collect(),
     };
     let dev = s.hub.is_some();
-    match tokio::task::spawn_blocking(move || {
+    let job = tokio::task::spawn_blocking(move || {
         if dev {
             crate::dev::refresh_literals();
             crate::dev::refresh_native();
         }
         render(request)
-    })
-    .await
-    {
-        Ok(page) => {
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(4), job).await {
+        Ok(Ok(page)) => {
             let entries: Vec<(String, String)> =
                 page.prefetched.into_iter().filter(|(k, _)| !have.contains(k)).collect();
             let bytes = yawn_bits::to_vec(&(page.location, entries));
@@ -813,7 +812,18 @@ async fn preload_route(
             )
                 .into_response()
         }
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(_) => {
+            let bytes = yawn_bits::to_vec(&(None::<String>, Vec::<(String, String)>::new()));
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Ok(Err(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

@@ -535,7 +535,7 @@ pub fn preload_route(url: &str, then: impl FnOnce(Option<String>) + 'static) {
                 method: "GET",
                 headers: &[],
                 body: &[],
-                timeout_ms: 15000,
+                timeout_ms: 4000,
             };
             let redirect = match crate::dom::fetch_bytes(req).await {
                 Ok(res) if (200..300).contains(&res.status) => {
