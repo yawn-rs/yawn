@@ -137,6 +137,19 @@ function adjacentChip(editor, node, off, back) {
 }
 if (typeof document !== 'undefined' && !window.__yawnChipGuard) {
   window.__yawnChipGuard = 1;
+  // the browser puts a click on a variable at the same side whichever half is hit; the caret goes to the side that was clicked
+  document.addEventListener('mousedown', function (ev) {
+    if (ev.button !== 0 || ev.shiftKey || !ev.target || !ev.target.closest) return;
+    var chip = ev.target.closest('.wchip'), editor = chip && chip.closest('[contenteditable="true"]');
+    if (!editor || !rich(editor)) return;
+    ev.preventDefault();
+    editor.focus({ preventScroll: true });
+    var box = chip.getBoundingClientRect(), after = ev.clientX >= (box.left + box.right) / 2;
+    var pt = outsideChipPoint(editor, chip, after), r = document.createRange(), s = window.getSelection();
+    r.setStart(pt[0], pt[1]); r.collapse(true);
+    s.removeAllRanges(); s.addRange(r);
+    lastCaret = { el: editor, off: pointOffset(editor, pt[0], pt[1]) };
+  }, true);
   document.addEventListener('selectionchange', function () {
     var s = window.getSelection();
     if (!s || !s.rangeCount || !s.isCollapsed) return;
