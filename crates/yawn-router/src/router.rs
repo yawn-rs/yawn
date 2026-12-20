@@ -41,7 +41,10 @@ const PREFETCH_HOVER_MS: i32 = 40;
 
 impl State {
     #[cfg(target_arch = "wasm32")]
-    fn plan_preload(&self, url: &str) -> (Target, Vec<(&'static str, Option<PreloadFn>)>) {
+    fn plan_preload(
+        &self,
+        url: &str,
+    ) -> (Matched, Location, Vec<(&'static str, Option<PreloadFn>)>) {
         let path_end = url.find(['?', '#']).unwrap_or(url.len());
         let (path, rest) = url.split_at(path_end);
         let stripped = match path.strip_prefix(&self.base) {
@@ -52,13 +55,6 @@ impl State {
         let location = Location::parse(&format!("{stripped}{rest}"));
         let target = self.arena.resolve(&location.segments());
         let current = self.matched.peek();
-        let aimed = Target {
-            params: Params(memo({
-                let target = target.clone();
-                move || target.clone()
-            })),
-            query: Query(signal(location.clone())),
-        };
         let mut needed = Vec::new();
         for (depth, id) in target.chain.iter().enumerate() {
             let unchanged = current.chain.get(depth) == Some(id) && current.params == target.params;
@@ -67,7 +63,16 @@ impl State {
                 needed.push((node.key, node.preload));
             }
         }
-        (aimed, needed)
+        (target, location, needed)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn make_target(target: &Matched, location: &Location) -> Target {
+        let matched = target.clone();
+        Target {
+            params: Params(memo(move || matched.clone())),
+            query: Query(signal(location.clone())),
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -84,8 +89,8 @@ impl State {
 
     #[cfg(target_arch = "wasm32")]
     fn preload_for(&self, url: &str) {
-        let (aimed, needed) = self.plan_preload(url);
-        let aimed = Rc::new(aimed);
+        let (target, location, needed) = self.plan_preload(url);
+        let aimed = Self::make_target(&target, &location);
         let mut any_cold_chunk = false;
         for (key, preload) in needed {
             if yawn::dom::split_ready(key) {
@@ -112,16 +117,15 @@ impl State {
         ticket: u64,
         on_ready: Option<Box<dyn FnOnce()>>,
     ) {
-        let (aimed, needed) = self.plan_preload(url);
-        let aimed = Rc::new(aimed);
+        let (target, location, needed) = self.plan_preload(url);
         let pending_chunks: Vec<&'static str> = needed
             .iter()
             .filter_map(|&(key, _)| (!yawn::dom::split_ready(key)).then_some(key))
             .collect();
         let on_ready = Rc::new(RefCell::new(on_ready));
         let commit = {
-            let (st, url, needed, aimed, on_ready) =
-                (self.clone(), url.to_string(), needed, aimed, on_ready);
+            let (st, url, needed, on_ready) =
+                (self.clone(), url.to_string(), needed, on_ready);
             move |redirect: Option<String>| {
                 if st.nav.get() != ticket {
                     return;
@@ -153,6 +157,7 @@ impl State {
                     }
                 }
                 let mut list = Vec::new();
+                let aimed = State::make_target(&target, &location);
                 for &(_, preload) in &needed {
                     if let Some(preload) = preload {
                         for source in ui::untracked(|| preload(&aimed)) {
