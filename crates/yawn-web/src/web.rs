@@ -103,9 +103,17 @@ impl WebBackend {
         let key = html.as_ptr() as usize;
         if !self.templates.contains_key(&key) {
             let holder = self.doc.create_element("template").expect("create_element");
-            holder.set_inner_html(html);
-            let root =
+            let inside_svg = svg_only(html.strip_prefix('<').map(tag_name).unwrap_or(""));
+            if inside_svg {
+                holder.set_inner_html(&format!("<svg>{html}</svg>"));
+            } else {
+                holder.set_inner_html(html);
+            }
+            let mut root =
                 holder.content().first_child().expect("yawn: a template needs a root element");
+            if inside_svg {
+                root = root.first_child().expect("yawn: a template needs a root element");
+            }
             self.templates.insert(key, root);
         }
         self.templates[&key].clone_node(true).expect("clone_node")
@@ -207,9 +215,29 @@ impl Default for WebBackend {
     }
 }
 
+fn tag_name(rest: &str) -> &str {
+    let end = rest.find(|c: char| c.is_whitespace() || c == '>' || c == '/').unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// Tags that only exist in SVG: made in the HTML namespace they are inert unknown elements and draw nothing.
+fn svg_only(tag: &str) -> bool {
+    matches!(
+        tag,
+        "g" | "defs" | "linearGradient" | "radialGradient" | "stop" | "path" | "line" | "polyline" | "polygon" | "circle" | "ellipse" | "rect"
+            | "text" | "tspan" | "textPath" | "use" | "symbol" | "clipPath" | "mask" | "pattern" | "filter" | "marker" | "foreignObject" | "desc"
+            | "feBlend" | "feColorMatrix" | "feComposite" | "feDropShadow" | "feFlood" | "feGaussianBlur" | "feMerge" | "feMergeNode" | "feOffset" | "animate"
+            | "animateTransform" | "set"
+    )
+}
+
 impl Backend for WebBackend {
     fn create_element(&mut self, tag: &str) -> NodeId {
-        let el = self.doc.create_element(intern(tag)).expect("create_element");
+        let el = if tag == "svg" || svg_only(tag) {
+            self.doc.create_element_ns("http://www.w3.org/2000/svg", intern(tag)).expect("create_element_ns")
+        } else {
+            self.doc.create_element(intern(tag)).expect("create_element")
+        };
         self.adopt(el)
     }
 
@@ -441,13 +469,22 @@ impl Backend for WebBackend {
         let Ok(Some(head)) = doc.query_selector("head") else {
             return;
         };
-        let selector = format!(
-            "head > {tag}{}",
-            attrs
-                .iter()
-                .map(|(k, v)| format!("[{k}=\"{}\"]", v.replace('\\', "\\\\").replace('"', "\\\"")))
-                .collect::<String>()
-        );
+        let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+        let build = |versioned_href: bool| {
+            let mut s = format!("head > {tag}");
+            for &(k, v) in attrs {
+                if versioned_href && tag == "link" && k == "href" {
+                    let sep = if v.contains('?') { '&' } else { '?' };
+                    s.push_str(&format!("[href^=\"{}{sep}v=\"]", esc(v)));
+                } else {
+                    s.push_str(&format!("[{k}=\"{}\"]", esc(v)));
+                }
+            }
+            s
+        };
+        let has_href = tag == "link" && attrs.iter().any(|&(k, _)| k == "href");
+        let selector =
+            if has_href { format!("{}, {}", build(false), build(true)) } else { build(false) };
         if doc.query_selector(&selector).ok().flatten().is_some() {
             return;
         }

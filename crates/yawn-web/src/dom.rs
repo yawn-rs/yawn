@@ -112,6 +112,8 @@ extern "C" {
 
     #[wasm_bindgen(method, js_name = createElement, catch)]
     pub fn create_element(this: &Document, tag: &str) -> Result<Node, JsValue>;
+    #[wasm_bindgen(method, js_name = createElementNS, catch)]
+    pub fn create_element_ns(this: &Document, namespace: &str, tag: &str) -> Result<Node, JsValue>;
     #[wasm_bindgen(method, js_name = createTextNode)]
     pub fn create_text_node(this: &Document, text: &str) -> Node;
     #[wasm_bindgen(method, js_name = createRange)]
