@@ -633,7 +633,7 @@ impl Gen<'_> {
         body: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let mut used = self.used_loops(spans);
-        for v in self.bare_prop_locals(spans) {
+        for v in self.used_locals(spans) {
             if !used.contains(&v) {
                 used.push(v);
             }
@@ -670,16 +670,12 @@ impl Gen<'_> {
             .collect()
     }
 
-    fn bare_prop_locals(&self, spans: &[Span]) -> Vec<String> {
+    /// The setup locals the spans mention anywhere (`!list.is_empty()`, `list.len()`, `{list}`), so the closure made for them
+    /// takes a copy and the local stays usable for the next one.
+    fn used_locals(&self, spans: &[Span]) -> Vec<String> {
         self.locals
             .iter()
-            .filter(|v| {
-                let cloned_call = format!("{v}.clone()");
-                spans.iter().any(|s| {
-                    let t = self.src[s.clone()].trim();
-                    t == v.as_str() || t == cloned_call
-                })
-            })
+            .filter(|v| spans.iter().any(|s| scan::mentions(&self.src[s.clone()], v)))
             .cloned()
             .collect()
     }
@@ -694,7 +690,7 @@ impl Gen<'_> {
 
     fn cloned(&mut self, spans: &[Span], body: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let mut used = self.used_loops(spans);
-        for v in self.bare_prop_locals(spans) {
+        for v in self.used_locals(spans) {
             if !used.contains(&v) {
                 used.push(v);
             }
@@ -716,7 +712,7 @@ impl Gen<'_> {
         body: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let mut used = self.used_loops(spans);
-        for v in self.bare_prop_locals(spans) {
+        for v in self.used_locals(spans) {
             if !used.contains(&v) {
                 used.push(v);
             }
