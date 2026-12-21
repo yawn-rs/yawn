@@ -277,6 +277,40 @@ pub fn mentions(src: &str, ident: &str) -> bool {
     false
 }
 
+/// Whether `src` binds `ident` itself with `let ident` or `let mut ident`, so a later `ident` there is that one and not an outer
+/// variable of the same name.
+pub fn binds(src: &str, ident: &str) -> bool {
+    let mut i = 0;
+    let mut after_let = false;
+    let mut after_mut = false;
+    while i < src.len() {
+        let Ok((kind, end)) = token(src, i) else {
+            return false;
+        };
+        match kind {
+            Kind::Space | Kind::Comment => {}
+            Kind::Ident => {
+                let word = &src[i..end];
+                if after_let && word == ident {
+                    return true;
+                }
+                if after_let && word == "mut" && !after_mut {
+                    after_mut = true;
+                } else {
+                    after_mut = false;
+                    after_let = word == "let";
+                }
+            }
+            _ => {
+                after_let = false;
+                after_mut = false;
+            }
+        }
+        i = end;
+    }
+    false
+}
+
 /// Finds the first position at nesting depth 0 where `pred(kind, text, start)` holds
 pub fn find_top_level(
     s: &str,

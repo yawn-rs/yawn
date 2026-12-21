@@ -675,7 +675,13 @@ impl Gen<'_> {
     fn used_locals(&self, spans: &[Span]) -> Vec<String> {
         self.locals
             .iter()
-            .filter(|v| spans.iter().any(|s| scan::mentions(&self.src[s.clone()], v)))
+            .filter(|v| {
+                spans.iter().any(|s| {
+                    let text = &self.src[s.clone()];
+                    // A span that declares its own `let v` is talking about that one; the setup's may be gone by then (moved into a handler).
+                    scan::mentions(text, v) && !scan::binds(text, v)
+                })
+            })
             .cloned()
             .collect()
     }
