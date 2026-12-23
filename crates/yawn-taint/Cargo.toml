@@ -15,6 +15,6 @@ syn = { version = "3", default-features = false, features = ["full", "parsing", 
 quote = "1"
 toml = "1.2"
 serde_json = "1"
-wasmparser = "0.245"
+wasmparser = "0.264"
 object = { version = "0.39", default-features = false, features = ["read", "std", "elf"] }
 rustc-demangle = "0.1"
