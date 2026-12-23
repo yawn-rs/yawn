@@ -20,7 +20,7 @@ CI runs these; running them locally saves a round trip.
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p yawn-web -p yawn-kit --target wasm32-unknown-unknown -- -D warnings
+cargo clippy -p yawn-web --target wasm32-unknown-unknown -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```

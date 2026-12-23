@@ -1830,14 +1830,7 @@ impl Dynamic {
             return (out, soft_deps);
         }
         out.extend(self.std_symbols());
-        let yawn = [
-            "yawn_web",
-            "huss_runtime",
-            "yawn_kit",
-            "yawn_reactivity",
-            "yawn_router",
-            "wasm_bindgen",
-        ];
+        let yawn = ["yawn_web", "huss_runtime", "yawn_reactivity", "yawn_router", "wasm_bindgen"];
         // the crates of the project too: a generic function a crate of it instantiated (the first
         // `signal("1")` of a text) is shared with the ones above it, which then import it from the
         // app, where nothing calls it as long as no code of the app uses that instantiation
@@ -1854,7 +1847,7 @@ impl Dynamic {
             let lib = if krate == "yawn_web" { "yawn" } else { krate };
             let prefix = format!("lib{lib}-");
             let mut newest = None;
-            // whether the crate is in the build at all: `yawn_kit` is optional, and an app without
+            // whether the crate is in the build at all: `yawn_router` is optional, and an app without
             // it has nothing missing
             let mut built = false;
             for key in [krate, lib] {

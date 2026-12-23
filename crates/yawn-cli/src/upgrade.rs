@@ -78,7 +78,7 @@ mod tests {
     fn reads_the_version_out_of_cargo_search() {
         let out = "yawn-cli = \"0.2.1\"    # The `yawn` command line tool\nyawn-cli-extra = \"9.9.9\"  # other\n";
         assert_eq!(parse_search(out).as_deref(), Some("0.2.1"));
-        assert_eq!(parse_search("yawn-kit = \"1.0.0\"\n"), None);
+        assert_eq!(parse_search("yawn-web = \"1.0.0\"\n"), None);
         assert_eq!(parse_search(""), None);
     }
 

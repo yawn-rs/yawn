@@ -3470,14 +3470,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "yawn-kit"
-version = "0.3.0"
-dependencies = [
- "wasm-bindgen",
- "yawn-web",
-]
-
-[[package]]
 name = "yawn-lsp"
 version = "0.3.0"
 dependencies = [
