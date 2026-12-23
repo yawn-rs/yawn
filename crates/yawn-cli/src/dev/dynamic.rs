@@ -111,7 +111,7 @@ pub struct Dynamic {
     blocked: BTreeSet<String>,
     seen: std::collections::HashMap<PathBuf, ((std::time::SystemTime, u64), BTreeSet<String>)>,
     snapshot: Option<Snapshot>,
-    plan_checkpoint: Option<(Option<Snapshot>, Sigs, Items)>,
+    plan_checkpoint: Option<(Option<Snapshot>, Sigs, Items, BTreeMap<PathBuf, u64>)>,
     version: u64,
     lld: Option<PathBuf>,
     native: Native,
@@ -957,10 +957,11 @@ impl Dynamic {
     }
 
     pub fn rollback_plan(&mut self) {
-        if let Some((snapshot, sigs, items)) = self.plan_checkpoint.take() {
+        if let Some((snapshot, sigs, items, views)) = self.plan_checkpoint.take() {
             self.snapshot = snapshot;
             self.sigs = sigs;
             self.items = items;
+            self.views = views;
         }
     }
 
@@ -973,7 +974,8 @@ impl Dynamic {
             self.plan_checkpoint = None;
             return Plan::Full("no baseline".into());
         };
-        self.plan_checkpoint = Some((Some(prev.clone()), prev_sigs.clone(), prev_items.clone()));
+        self.plan_checkpoint =
+            Some((Some(prev.clone()), prev_sigs.clone(), prev_items.clone(), self.views.clone()));
         let mut changed = Vec::new();
         let mut dependents: BTreeSet<PathBuf> = BTreeSet::new();
         let mut fresh: Vec<PathBuf> = Vec::new();
