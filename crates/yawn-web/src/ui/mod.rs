@@ -5,6 +5,8 @@ pub(crate) mod context;
 #[cfg(any(feature = "server", feature = "json"))]
 mod fragment;
 pub mod head;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod host;
 pub(crate) mod hydrate;
 pub(crate) mod keep;
 pub mod loader;

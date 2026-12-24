@@ -1,0 +1,23 @@
+[package]
+name = "yawn-desktop"
+version = "0.3.0"
+edition = "2024"
+description = "Yawn applications in a native window, drawn by Blitz"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+yawn-web = { path = "../yawn-web", default-features = false }
+blitz-dom = "=0.3.0-beta.8"
+blitz-shell = "=0.3.0-beta.8"
+# drawing SVG is off unless asked for
+blitz-paint = { version = "=0.3.0-beta.8", default-features = false, features = ["svg"] }
+blitz-traits = "=0.3.0-beta.8"
+anyrender_vello = "0.17"
+winit-core = "=0.31.0-beta.5"
+percent-encoding = "2"
+data-url = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "sync"] }
+
+[workspace]

@@ -14,7 +14,14 @@ pub fn after(ms: i32, f: impl FnOnce() + 'static) {
     #[cfg(target_arch = "wasm32")]
     after_dyn(ms, Box::new(f));
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = (ms, f);
+    if let Some(host) = super::host::current() {
+        let owner = super::ambient::capture_owner();
+        let wait = host.sleep(ms.max(0) as u64);
+        host.spawn(Box::pin(async move {
+            wait.await;
+            super::ambient::run_in_owner(owner, || super::batch(f));
+        }));
+    }
 }
 
 /// Waits `ms` milliseconds inside an `async` block (run with

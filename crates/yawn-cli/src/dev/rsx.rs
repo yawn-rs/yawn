@@ -53,10 +53,16 @@ pub fn locate(d: &FileDiagnostic) -> Located {
 
 /// The selectors of `<style>` blocks that match no element of their component, as warnings
 pub fn style_warnings(root: &Path) -> Vec<Located> {
-    project::style_warnings(root)
-        .iter()
-        .map(|d| Located { rendered: d.render_warning(), ..locate(d) })
-        .collect()
+    warnings(&project::style_warnings(root))
+}
+
+/// What a desktop window leaves out of the project's `.rsx` files
+pub fn desktop_warnings(root: &Path) -> Vec<Located> {
+    warnings(&project::desktop_warnings(root))
+}
+
+fn warnings(found: &[FileDiagnostic]) -> Vec<Located> {
+    found.iter().map(|d| Located { rendered: d.render_warning(), ..locate(d) }).collect()
 }
 
 fn normalize(path: &Path) -> PathBuf {
