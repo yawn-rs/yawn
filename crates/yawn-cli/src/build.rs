@@ -1,6 +1,6 @@
-use crate::cli::BuildArgs;
+use crate::cli::{BuildArgs, Target};
 use crate::dev::project::Project;
-use crate::dev::{rsx, tailwind::Tailwind, wasm_bindgen};
+use crate::dev::{desktop, rsx, tailwind::Tailwind, wasm_bindgen};
 use crate::error::CliError;
 use crate::{finalize, optimize, prerender, split, unused};
 use std::path::{Path, PathBuf};
@@ -285,6 +285,9 @@ fn build_server(root: &Path, project: &Project) -> Result<PathBuf, CliError> {
 pub fn run(args: &BuildArgs) -> Result<ExitCode, CliError> {
     let started = Instant::now();
     let project = Project::detect(&std::env::current_dir()?)?;
+    if args.target == Target::Desktop {
+        return run_desktop(args, &project, started);
+    }
     let root = project.root.clone();
     let pages = if args.static_site { static_pages(&project)? } else { Vec::new() };
     let out: PathBuf = match &args.out {
@@ -443,19 +446,7 @@ pub fn run(args: &BuildArgs) -> Result<ExitCode, CliError> {
         std::fs::copy(root.join(yawn::config::CONFIG_FILE), out.join(yawn::config::CONFIG_FILE))?;
     }
 
-    for dir in &project.config.build.copy {
-        let from = root.join(dir);
-        let name = from
-            .canonicalize()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_owned()))
-            .ok_or_else(|| CliError::new(format!("[build] copy: {dir} does not exist")))?;
-        let to = out.join(name);
-        if to.exists() {
-            std::fs::remove_dir_all(&to)?;
-        }
-        copy_dir(&from, &to).map_err(|e| CliError::new(format!("cannot copy {dir}: {e}")))?;
-    }
+    copy_extra(&project, &out)?;
 
     eprintln!();
     eprintln!("yawn: built in {:.1}s", started.elapsed().as_secs_f32());
@@ -489,6 +480,123 @@ fn static_pages(project: &Project) -> Result<Vec<String>, CliError> {
         }
     }
     Ok(pages)
+}
+
+/// The directories of `[build] copy`, under their own names in `out`
+fn copy_extra(project: &Project, out: &Path) -> Result<(), CliError> {
+    for dir in &project.config.build.copy {
+        let from = project.root.join(dir);
+        let name = from
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_owned()))
+            .ok_or_else(|| CliError::new(format!("[build] copy: {dir} does not exist")))?;
+        let to = out.join(name);
+        if to.exists() {
+            std::fs::remove_dir_all(&to)?;
+        }
+        copy_dir(&from, &to).map_err(|e| CliError::new(format!("cannot copy {dir}: {e}")))?;
+    }
+    Ok(())
+}
+
+/// `yawn build --target desktop`: one program with the assets and stylesheets inside
+fn run_desktop(
+    args: &BuildArgs,
+    project: &Project,
+    started: Instant,
+) -> Result<ExitCode, CliError> {
+    let root = &project.root;
+    let out = match &args.out {
+        Some(o) => std::env::current_dir()?.join(o),
+        None => root.join("dist/desktop"),
+    };
+    let work = root.join("target/yawn/build-desktop");
+    let (pkg, compiled) = (work.join("pkg"), work.join("sass"));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&pkg)?;
+
+    for warning in desktop::unsupported(project) {
+        eprintln!("warning: {warning}");
+    }
+    step("compiling .rsx");
+    if let Err(diags) = rsx::compile_whole(root) {
+        for d in &diags {
+            eprintln!("{}", rsx::locate(d).rendered);
+        }
+        return Err(CliError::new(format!("{} error(s) in .rsx files", diags.len())));
+    }
+    for l in rsx::style_warnings(root).into_iter().chain(rsx::desktop_warnings(root)) {
+        eprintln!("{}", l.rendered);
+    }
+    let rsx_css = root.join(yawn_rsx::project::CSS_FILE);
+    if rsx_css.is_file() {
+        std::fs::copy(&rsx_css, pkg.join("rsx.css"))?;
+    }
+    if project.config.tailwind.enabled {
+        step("building Tailwind CSS");
+        let log = |m: &str| eprintln!("      {m}");
+        Tailwind::prepare(root, &work, &project.config.tailwind, &log)
+            .and_then(|tw| tw.minified().build())
+            .map_err(CliError::new)?;
+    }
+    if let Some(f) = crate::sass::compile(&project.assets, &compiled, true).failures.first() {
+        return Err(CliError::new(format!("{}: {}", f.file, f.message)));
+    }
+
+    let files = desktop_files(project, &pkg, &compiled)
+        .map_err(|e| CliError::new(format!("cannot read the assets: {e}")))?;
+    let count = files.len();
+    let embedded = yawn_rsx::manifest::Embedded { files, styles: desktop::styles(project) };
+    yawn_rsx::manifest::write_window(root, desktop::title(project), &[], Some(&embedded))
+        .map_err(CliError::new)?;
+
+    step("building the desktop program (release)");
+    const TARGET_DIR: &str = "target/yawn/cargo/desktop";
+    let status = Command::new("cargo")
+        .args(["build", "--release", "--target-dir", TARGET_DIR, "--manifest-path"])
+        .arg(format!("{}/Cargo.toml", yawn_rsx::manifest::WINDOW_BUILD))
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| CliError::new(format!("cannot run cargo: {e}")))?;
+    if !status.success() {
+        return Err(CliError::new(format!("desktop build failed ({status})")));
+    }
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let built = yawn_rsx::manifest::window_package(&project.package);
+    let program = out.join(format!("{}{suffix}", project.package));
+    std::fs::create_dir_all(&out)?;
+    // a running copy cannot be written over, it can be replaced
+    let _ = std::fs::remove_file(&program);
+    std::fs::copy(
+        root.join(TARGET_DIR).join("release").join(format!("{built}{suffix}")),
+        &program,
+    )?;
+    copy_extra(project, &out)?;
+
+    eprintln!();
+    eprintln!("yawn: built in {:.1}s", started.elapsed().as_secs_f32());
+    eprintln!("      program  {} ({}), {count} file(s) inside", program.display(), size(&program));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Address and place of every file that goes into the program
+fn desktop_files(
+    project: &Project,
+    pkg: &Path,
+    compiled: &Path,
+) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let assets = finalize::entries(&project.assets, compiled)?;
+    let unused = if project.config.build.prune_assets {
+        unused::find(&project.root, &assets)
+    } else {
+        Vec::new()
+    };
+    let mut all: Vec<_> = assets.into_iter().filter(|e| !unused.contains(&e.url)).collect();
+    all.extend(finalize::files(pkg, "/pkg")?);
+    all.extend(finalize::files(&project.public, "")?);
+    all.into_iter().map(|e| Ok((e.url, std::fs::canonicalize(e.source)?))).collect()
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {

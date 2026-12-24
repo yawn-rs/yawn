@@ -38,6 +38,15 @@ pub fn entries(assets: &Path, compiled: &Path) -> std::io::Result<Vec<Entry>> {
     Ok(all)
 }
 
+/// Every file under `dir`, at `prefix`; none when there is no such directory
+pub fn files(dir: &Path, prefix: &str) -> std::io::Result<Vec<Entry>> {
+    let mut all = Vec::new();
+    if dir.is_dir() {
+        walk(dir, prefix, &mut all)?;
+    }
+    Ok(all)
+}
+
 /// `public/` as it is, into the root of `out`; what the build writes there itself may not be
 /// overwritten
 fn copy_public(public: &Path, out: &Path) -> std::io::Result<()> {

@@ -16,15 +16,26 @@ use tokio::sync::mpsc;
 use winit_core::window::WindowAttributes;
 use yawn::ui::Component;
 
-/// Opens a window with `root` in it and returns once it is closed. Under `yawn dev` the stylesheets
-/// come from the project instead of `css`.
-pub fn launch<C: Component>(title: &str, css: &str, root: C) {
+/// What the program carries besides its code. `yawn build` fills it in; under `yawn dev` the files are
+/// read from the project.
+pub struct Window {
+    pub title: &'static str,
+    /// Address (`/assets/logo.svg`) and content of every file
+    pub files: &'static [(&'static str, &'static [u8])],
+    /// Addresses of the stylesheets, in order
+    pub styles: &'static [&'static str],
+}
+
+/// Opens a window with `root` in it and returns once it is closed
+pub fn launch<C: Component>(window: Window, root: C) {
+    let Window { title, files, styles } = window;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("yawn: no tokio runtime");
     let _inside = runtime.enter();
-    let files = Files::from_env();
+    let project = Files::from_env();
+    let files = project.clone().unwrap_or(Files::Embedded { files, styles });
     let event_loop = create_default_event_loop();
     let (proxy, events) = BlitzShellProxy::new(event_loop.create_proxy());
     let loader = Arc::new(Loader {
@@ -32,9 +43,8 @@ pub fn launch<C: Component>(title: &str, css: &str, root: C) {
         proxy: proxy.clone(),
         runtime: runtime.handle().clone(),
     });
-    let css = files.as_ref().map_or_else(|| css.to_string(), Files::css);
-    let document = YawnDocument::with_loader(title, &css, Some(loader), root);
-    if let Some(files) = files {
+    let document = YawnDocument::with_loader(title, &files.css(), Some(loader), root);
+    if let Some(files) = project {
         document.follow_css(dev_stylesheets(files));
     }
     let window = WindowConfig::with_attributes(

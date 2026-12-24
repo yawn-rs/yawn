@@ -89,6 +89,10 @@ pub struct BuildArgs {
     /// `src/routes/` without parameters, plus `[build] prerender` in Yawn.toml
     #[arg(long = "static")]
     pub static_site: bool,
+    /// What to build: the web server with its client, or a desktop program for this system (written
+    /// to `dist/desktop`)
+    #[arg(long, value_enum, default_value_t = Target::Web, conflicts_with = "static_site")]
+    pub target: Target,
 }
 
 #[derive(Args, Debug)]

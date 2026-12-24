@@ -1,16 +1,23 @@
 use blitz_shell::BlitzShellProxy;
-use blitz_traits::net::{NetHandler, NetProvider, NetWaker, Request};
+use blitz_traits::net::{Bytes, NetHandler, NetProvider, NetWaker, Request};
 use percent_encoding::percent_decode_str;
 use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 
-/// The files of the project, at the addresses the web server gives them
+/// The files of the application, at the addresses the web server gives them
 #[derive(Clone)]
-pub(crate) struct Files {
-    dist: PathBuf,
-    assets: PathBuf,
-    public: PathBuf,
-    styles: Vec<String>,
+pub(crate) enum Files {
+    Embedded {
+        files: &'static [(&'static str, &'static [u8])],
+        styles: &'static [&'static str],
+    },
+    /// Where the project keeps them, under `yawn dev`
+    Project {
+        dist: PathBuf,
+        assets: PathBuf,
+        public: PathBuf,
+        styles: Vec<String>,
+    },
 }
 
 impl Files {
@@ -18,7 +25,7 @@ impl Files {
     pub fn from_env() -> Option<Files> {
         let var = |name: &str| std::env::var_os(format!("YAWN_DESKTOP_{name}")).map(PathBuf::from);
         let styles = std::env::var("YAWN_DESKTOP_STYLES").ok()?;
-        Some(Files {
+        Some(Files::Project {
             dist: var("DIST")?,
             assets: var("ASSETS")?,
             public: var("PUBLIC")?,
@@ -26,32 +33,46 @@ impl Files {
         })
     }
 
-    pub fn read(&self, url_path: &str) -> std::io::Result<Vec<u8>> {
+    pub fn read(&self, url_path: &str) -> std::io::Result<Bytes> {
         let path = percent_decode_str(url_path.trim_start_matches('/')).decode_utf8_lossy();
+        let (dist, assets, public) = match self {
+            Files::Embedded { files, .. } => {
+                return files
+                    .iter()
+                    .find(|(url, _)| url.trim_start_matches('/') == path)
+                    .map(|(_, bytes)| Bytes::from_static(bytes))
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into());
+            }
+            Files::Project { dist, assets, public, .. } => (dist, assets, public),
+        };
         let path = Path::new(&*path);
         if !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        if let Ok(asset) = path.strip_prefix("assets") {
+        let found = if let Ok(asset) = path.strip_prefix("assets") {
             // compiled Sass is in the output folder, the rest where the project keeps it
-            return std::fs::read(self.dist.join(path))
-                .or_else(|_| std::fs::read(self.assets.join(asset)));
-        }
-        if path.starts_with("pkg") {
-            return std::fs::read(self.dist.join(path));
-        }
-        std::fs::read(self.public.join(path))
+            std::fs::read(dist.join(path)).or_else(|_| std::fs::read(assets.join(asset)))
+        } else if path.starts_with("pkg") {
+            std::fs::read(dist.join(path))
+        } else {
+            std::fs::read(public.join(path))
+        };
+        found.map(Bytes::from)
     }
 
     /// All stylesheets as one, in the order the page links them
     pub fn css(&self) -> String {
         let mut out = String::new();
-        for url in &self.styles {
+        let mut add = |url: &str| {
             if let Ok(bytes) = self.read(url) {
                 let base = url.rfind('/').map_or("/", |i| &url[..=i]);
                 out.push_str(&absolute_urls(&String::from_utf8_lossy(&bytes), base));
                 out.push('\n');
             }
+        };
+        match self {
+            Files::Embedded { styles, .. } => styles.iter().for_each(|s| add(s)),
+            Files::Project { styles, .. } => styles.iter().for_each(|s| add(s)),
         }
         out
     }
@@ -81,7 +102,7 @@ fn absolute_urls(css: &str, base: &str) -> String {
 
 /// Gives the page what it asks for by address: pictures and fonts
 pub(crate) struct Loader {
-    pub files: Option<Files>,
+    pub files: Files,
     pub proxy: BlitzShellProxy,
     pub runtime: Handle,
 }
@@ -92,16 +113,18 @@ impl NetProvider for Loader {
         self.runtime.spawn_blocking(move || {
             let url = request.url;
             let found = match (url.scheme(), &files) {
-                ("yawn", Some(files)) => files.read(url.path()).map_err(|e| e.to_string()),
-                ("data", _) => {
-                    data_url::DataUrl::process(url.as_str()).map_err(|e| format!("{e:?}")).and_then(
-                        |d| d.decode_to_vec().map(|(bytes, _)| bytes).map_err(|e| format!("{e:?}")),
-                    )
-                }
+                ("yawn", files) => files.read(url.path()).map_err(|e| e.to_string()),
+                ("data", _) => data_url::DataUrl::process(url.as_str())
+                    .map_err(|e| format!("{e:?}"))
+                    .and_then(|d| {
+                        d.decode_to_vec()
+                            .map(|(bytes, _)| Bytes::from(bytes))
+                            .map_err(|e| format!("{e:?}"))
+                    }),
                 _ => Err("a desktop window loads the files of the project only".to_string()),
             };
             match found {
-                Ok(bytes) => handler.bytes(url.to_string(), bytes.into()),
+                Ok(bytes) => handler.bytes(url.to_string(), bytes),
                 Err(e) => {
                     let shown = if url.scheme() == "yawn" { url.path() } else { url.as_str() };
                     eprintln!(
@@ -119,6 +142,17 @@ impl NetProvider for Loader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_embedded_file_is_found_by_its_encoded_address() {
+        let files = Files::Embedded {
+            files: &[("/assets/a b.css", b"a{src:url(x.png)}")],
+            styles: &["/assets/a b.css", "/pkg/missing.css"],
+        };
+        assert!(files.read("/assets/a%20b.css").is_ok());
+        assert!(files.read("/assets/../a.css").is_err());
+        assert_eq!(files.css(), "a{src:url(/assets/x.png)}\n");
+    }
 
     #[test]
     fn relative_addresses_get_the_folder_of_their_stylesheet() {

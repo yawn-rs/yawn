@@ -21,6 +21,37 @@ pub struct DesktopSource {
     pub project: Project,
 }
 
+/// What the window is called
+pub(crate) fn title(project: &Project) -> &str {
+    project.config.app.title.as_deref().unwrap_or(project.display_name())
+}
+
+/// Addresses of the stylesheets, in the order the web page links them
+pub(crate) fn styles(project: &Project) -> Vec<String> {
+    let mut styles = Vec::new();
+    if project.config.tailwind.enabled {
+        styles.push(yawn::config::TAILWIND_URL.to_string());
+    }
+    match &project.config.app.stylesheets {
+        Some(own) => styles.extend(own.iter().filter(|s| s.starts_with('/')).cloned()),
+        None => styles.push("/assets/style.css".to_string()),
+    }
+    styles.push("/pkg/rsx.css".to_string());
+    styles
+}
+
+/// What of `Yawn.toml` a window has no use for
+pub(crate) fn unsupported(project: &Project) -> Vec<String> {
+    let app = &project.config.app;
+    let scripts = app.scripts.iter().map(|script| {
+        format!("Yawn.toml: the script {script} is left out, a desktop window has no JavaScript")
+    });
+    let sheets = app.stylesheets.iter().flatten().filter(|s| !s.starts_with('/')).map(|sheet| {
+        format!("Yawn.toml: the stylesheet {sheet} is left out, a desktop window loads the files of the project only")
+    });
+    scripts.chain(sheets).collect()
+}
+
 impl EventSource for DesktopSource {
     fn run(self: Box<Self>, sink: EventSink) {
         let (tx, rx) = mpsc::channel();
@@ -159,7 +190,9 @@ impl Desktop {
             }
         }
         if changes.initial {
-            self.unsupported();
+            for warning in unsupported(&self.project) {
+                self.log(Level::Warn, "desktop", warning);
+            }
         }
         let sass =
             crate::sass::compile(&self.project.assets, &self.project.dist.join("assets"), false);
@@ -180,27 +213,6 @@ impl Desktop {
             self.open();
         } else if let Some(w) = &mut self.window {
             let _ = writeln!(w.stdin, "css").and_then(|()| w.stdin.flush());
-        }
-    }
-
-    /// What of `Yawn.toml` a window has no use for
-    fn unsupported(&self) {
-        let app = &self.project.config.app;
-        for script in &app.scripts {
-            self.log(
-                Level::Warn,
-                "desktop",
-                format!(
-                    "Yawn.toml: the script {script} is left out, a desktop window has no JavaScript"
-                ),
-            );
-        }
-        for sheet in app.stylesheets.iter().flatten().filter(|s| !s.starts_with('/')) {
-            self.log(
-                Level::Warn,
-                "desktop",
-                format!("Yawn.toml: the stylesheet {sheet} is left out, a desktop window loads the files of the project only"),
-            );
         }
     }
 
@@ -262,10 +274,9 @@ impl Desktop {
                 return None;
             }
         }
-        let config = &self.project.config.app;
-        let title = config.title.as_deref().unwrap_or(self.project.display_name());
+        let title = title(&self.project);
         let own = yawn_rsx::project::app_packages(&root);
-        if let Err(e) = manifest::write_window(&root, title, &own) {
+        if let Err(e) = manifest::write_window(&root, title, &own, None) {
             self.log(Level::Error, "desktop", e);
             *errors += 1;
             return None;
@@ -320,15 +331,7 @@ impl Desktop {
         };
         self.close();
         let project = &self.project;
-        let mut styles = Vec::new();
-        if project.config.tailwind.enabled {
-            styles.push(yawn::config::TAILWIND_URL.to_string());
-        }
-        match &project.config.app.stylesheets {
-            Some(own) => styles.extend(own.iter().filter(|s| s.starts_with('/')).cloned()),
-            None => styles.push("/assets/style.css".to_string()),
-        }
-        styles.push("/pkg/rsx.css".to_string());
+        let styles = styles(project);
         let mut cmd = Command::new(&exe);
         cmd.current_dir(&project.root)
             .env("YAWN_DESKTOP_DIST", &project.dist)
