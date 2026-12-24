@@ -1,5 +1,6 @@
 pub mod cargo;
 pub mod changes;
+pub mod desktop;
 pub mod dynamic;
 pub mod fetch;
 mod literals;
@@ -122,6 +123,84 @@ fn has_dev_debug_assertions(root: &Path) -> bool {
         }
     }
     false
+}
+
+/// Watches the sources of `project`; `on_batch` gets the files of one save, and `false` from it ends
+/// the watching
+fn watch(
+    project: &Project,
+    mut on_batch: impl FnMut(Vec<PathBuf>, Instant) -> bool + Send + 'static,
+) -> notify::Result<RecommendedWatcher> {
+    let (raw_tx, raw_rx) = mpsc::channel::<Vec<PathBuf>>();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res
+            && matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_))
+        {
+            let gone =
+                ev.paths.iter().any(|p| p.extension().is_some_and(|e| e == "rsx") && !p.exists());
+            if gone {
+                let tx = raw_tx.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let _ = tx.send(ev.paths);
+                });
+            } else {
+                let _ = raw_tx.send(ev.paths);
+            }
+        }
+    })?;
+    let root = &project.root;
+    watcher.watch(root, RecursiveMode::NonRecursive)?;
+    for dir in [root.join("src"), project.assets.clone(), project.public.clone()]
+        .into_iter()
+        .chain(project.data.iter().cloned())
+    {
+        if dir.is_dir() {
+            watcher.watch(&dir, RecursiveMode::Recursive)?;
+        }
+    }
+    for lib in &project.watched_crates() {
+        if lib.join("src").is_dir() {
+            watcher.watch(&lib.join("src"), RecursiveMode::Recursive)?;
+        }
+    }
+    std::thread::Builder::new().name("yawn-debounce".into()).spawn(move || {
+        while let Ok(first) = raw_rx.recv() {
+            let started = Instant::now();
+            let mut batch = first;
+            while started.elapsed() < MAX_BURST {
+                match raw_rx.recv_timeout(DEBOUNCE) {
+                    Ok(more) => batch.extend(more),
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            if !on_batch(batch, started) {
+                return;
+            }
+        }
+    })?;
+    Ok(watcher)
+}
+
+fn diagnostic_event(
+    root: &Path,
+    at: Duration,
+    label: &'static str,
+    d: &cargo::Diagnostic,
+) -> LogEvent {
+    let mut ev = LogEvent::new(at, d.level, label, &d.message);
+    // Show `.rsx` errors at their location.
+    if let Some(l) = &d.location {
+        ev = ev.at_location(match rsx::remap(root, &l.file, l.line, l.col) {
+            Some((file, line, col)) => Location::new(file, line, col),
+            None => l.clone(),
+        });
+    }
+    match &d.code {
+        Some(c) => ev.with_code(c),
+        None => ev,
+    }
 }
 
 struct Dev {
@@ -458,80 +537,23 @@ impl Dev {
     }
 
     fn start_watcher(&mut self) -> notify::Result<()> {
-        let (raw_tx, raw_rx) = mpsc::channel::<Vec<PathBuf>>();
-        let mut watcher =
-            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                if let Ok(ev) = res
-                    && matches!(
-                        ev.kind,
-                        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                    )
-                {
-                    let gone = ev
-                        .paths
-                        .iter()
-                        .any(|p| p.extension().is_some_and(|e| e == "rsx") && !p.exists());
-                    if gone {
-                        let tx = raw_tx.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(250));
-                            let _ = tx.send(ev.paths);
-                        });
-                    } else {
-                        let _ = raw_tx.send(ev.paths);
-                    }
-                }
-            })?;
-        let root = &self.project.root;
-        watcher.watch(root, RecursiveMode::NonRecursive)?;
-        for dir in [root.join("src"), self.project.assets.clone(), self.project.public.clone()]
-            .into_iter()
-            .chain(self.project.data.iter().cloned())
-        {
-            if dir.is_dir() {
-                watcher.watch(&dir, RecursiveMode::Recursive)?;
-            }
-        }
-        for lib in &self.project.watched_crates() {
-            if lib.join("src").is_dir() {
-                watcher.watch(&lib.join("src"), RecursiveMode::Recursive)?;
-            }
-        }
         let tx = self.tx.clone();
         let (saves, root, assets) =
             (self.saves_seen.clone(), self.project.root.clone(), self.project.assets.clone());
         let data = self.project.data.clone();
         let libs = self.project.watched_crates();
-        std::thread::Builder::new().name("yawn-debounce".into()).spawn(move || {
-            while let Ok(first) = raw_rx.recv() {
-                let started = Instant::now();
-                let mut batch = first;
-                while started.elapsed() < MAX_BURST {
-                    match raw_rx.recv_timeout(DEBOUNCE) {
-                        Ok(more) => batch.extend(more),
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    }
-                }
-                let builds = batch.iter().any(|p| {
-                    matches!(
-                        changes::classify(&root, &assets, &data, &libs, p),
-                        Some(
-                            changes::Change::Both
-                                | changes::Change::Client
-                                | changes::Change::Server
-                        )
-                    )
-                });
-                if builds {
-                    saves.fetch_add(1, Ordering::SeqCst);
-                }
-                if tx.send(Cmd::Fs(batch, started)).is_err() {
-                    return;
-                }
+        self._watcher = Some(watch(&self.project, move |batch, started| {
+            let builds = batch.iter().any(|p| {
+                matches!(
+                    changes::classify(&root, &assets, &data, &libs, p),
+                    Some(changes::Change::Both | changes::Change::Client | changes::Change::Server)
+                )
+            });
+            if builds {
+                saves.fetch_add(1, Ordering::SeqCst);
             }
-        })?;
-        self._watcher = Some(watcher);
+            tx.send(Cmd::Fs(batch, started)).is_ok()
+        })?);
         Ok(())
     }
 
@@ -1924,24 +1946,11 @@ impl Dev {
     ) {
         match p {
             Parsed::Diagnostic(d) => {
-                let mut ev = LogEvent::new(self.sink.elapsed(), d.level, label, &d.message);
-                // Show `.rsx` errors at their location.
-                let location = d.location.as_ref().map(|l| {
-                    match rsx::remap(&self.project.root, &l.file, l.line, l.col) {
-                        Some((file, line, col)) => Location::new(file, line, col),
-                        None => l.clone(),
-                    }
-                });
-                if let Some(l) = &location {
-                    ev = ev.at_location(l.clone());
-                }
-                if let Some(c) = &d.code {
-                    ev = ev.with_code(c);
-                }
+                let ev = diagnostic_event(&self.project.root, self.sink.elapsed(), label, d);
                 if d.level == Level::Error {
                     counts.0 += 1;
                     if errors.len() < 6 {
-                        let loc = location.as_ref().map(|l| format!("{l} ")).unwrap_or_default();
+                        let loc = ev.location.as_ref().map(|l| format!("{l} ")).unwrap_or_default();
                         let code = d.code.as_ref().map(|c| format!("[{c}] ")).unwrap_or_default();
                         errors.push(format!("{loc}{code}{}", d.message));
                     }

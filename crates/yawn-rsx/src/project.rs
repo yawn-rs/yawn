@@ -183,11 +183,20 @@ impl FileDiagnostic {
 /// The selectors in `<style>` blocks that match no element of their component, in every `.rsx`
 /// file of the project
 pub fn style_warnings(root: &Path) -> Vec<FileDiagnostic> {
+    warnings(root, crate::style_warnings)
+}
+
+/// What a desktop window leaves out, in every `.rsx` file of the project
+pub fn desktop_warnings(root: &Path) -> Vec<FileDiagnostic> {
+    warnings(root, crate::desktop_warnings)
+}
+
+fn warnings(root: &Path, of: fn(&str, &str) -> Vec<Diagnostic>) -> Vec<FileDiagnostic> {
     let mut out = Vec::new();
     for rel in find_sources(root) {
         let Ok(source) = fs::read_to_string(root.join("src").join(&rel)) else { continue };
         let path = format!("src/{rel}");
-        for diagnostic in crate::style_warnings(&source, &path) {
+        for diagnostic in of(&source, &path) {
             out.push(FileDiagnostic { path: path.clone(), source: source.clone(), diagnostic });
         }
     }

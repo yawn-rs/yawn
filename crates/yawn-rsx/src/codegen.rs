@@ -16,6 +16,8 @@ struct Writer<'a> {
     col: usize,
     indent: usize,
     default_origin: (u32, u32),
+    /// Where the `js` constructs are in the source
+    js: Vec<Span>,
 }
 
 impl<'a> Writer<'a> {
@@ -28,6 +30,7 @@ impl<'a> Writer<'a> {
             col: 0,
             indent: 0,
             default_origin: (1, 1),
+            js: Vec::new(),
         };
         w.start_line();
         w
@@ -97,6 +100,7 @@ impl<'a> Writer<'a> {
             if start > at {
                 self.verbatim_plain(&(at..start));
             }
+            self.js.push(start..start + 2);
             let suffix = JsSuffix::after(&self.src[js.end..range.end]);
             let code = js_code(self.src, &js, suffix.awaited);
             let call = format!("::yawn::js::{}({}, {})", suffix.function(), code.block, code.args);
@@ -202,7 +206,7 @@ pub fn generate(
     file: &File,
     source_path: &str,
     known: &Registry,
-) -> Result<(String, SourceMap)> {
+) -> Result<(String, SourceMap, Vec<Span>)> {
     let mut g = Gen {
         src,
         w: Writer::new(src),
@@ -233,7 +237,7 @@ pub fn generate(
     g.server_routes(file);
     g.w.raw("\n");
     let map = SourceMap { source: source_path.to_string(), lines: g.w.lines };
-    Ok((g.w.text, map))
+    Ok((g.w.text, map, g.w.js))
 }
 
 impl Gen<'_> {
@@ -1470,6 +1474,9 @@ impl Gen<'_> {
             if let AttrValue::Expr(expr) = &a.value
                 && let Some(js) = self.whole_js(expr)
             {
+                let text = &self.src[expr.clone()];
+                let start = expr.start + (text.len() - text.trim_start().len());
+                self.w.js.push(start..start + 2);
                 let code = js_code(self.src, &js, has_await(&self.src[js.body.clone()]));
                 let captured: Vec<Span> = js.captures.clone().into_iter().collect();
                 return self.cloned(&captured, |g| {

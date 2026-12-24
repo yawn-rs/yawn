@@ -106,6 +106,11 @@ impl Event {
         self.stop.set(true);
     }
 
+    /// Whether a handler asked to keep the event from the elements around it
+    pub fn propagation_stopped(&self) -> bool {
+        self.stop.get()
+    }
+
     /// Whether a handler asked for the default action to be cancelled
     pub fn default_prevented(&self) -> bool {
         self.prevent.get()
