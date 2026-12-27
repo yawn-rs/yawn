@@ -56,10 +56,14 @@ pub struct Options<'a> {
 
 /// The tool for the project at `root`
 pub fn tool(root: &Path, log: &dyn Fn(&str)) -> Result<Tool, String> {
-    if config::locked_version(root, "wasm-bindgen").as_deref() == Some(BUILT_IN) {
-        return Ok(Tool::BuiltIn);
+    // The split build of `yawn dev` locks in `.yawn/`, and a new project has no other lock yet
+    let locked = config::locked_version(&root.join(".yawn"), "wasm-bindgen")
+        .or_else(|| config::locked_version(root, "wasm-bindgen"));
+    match locked {
+        Some(want) if want != BUILT_IN => resolve(&want, log).map(Tool::Exe),
+        // no lock to go by: `yawn-web` pins the built-in version
+        _ => Ok(Tool::BuiltIn),
     }
-    resolve(root, log).map(Tool::Exe)
 }
 
 const CHILD_ARG: &str = "__wasm_bindgen";
@@ -197,18 +201,13 @@ pub fn run(tool: &Tool, wasm: &Path, out: &Path, opts: &Options) -> Result<(), S
     }
 }
 
-/// The executable to run for the project at `root`
-pub fn resolve(root: &Path, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
+/// The executable of the version `want`
+pub fn resolve(want: &str, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
     let on_path = fetch::run_ok(Command::new(EXE).arg("--version")).ok();
-    let have = on_path.as_deref().and_then(parse_version);
-    match config::locked_version(root, "wasm-bindgen") {
-        Some(want) if have != Some(want.as_str()) => download(&want, log),
-        // no lock to match: whatever is installed
-        None if have.is_none() => {
-            Err("wasm-bindgen not found. Install it: cargo install wasm-bindgen-cli".to_string())
-        }
-        _ => Ok(PathBuf::from(EXE)),
+    if on_path.as_deref().and_then(parse_version) == Some(want) {
+        return Ok(PathBuf::from(EXE));
     }
+    download(want, log)
 }
 
 fn download(version: &str, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
