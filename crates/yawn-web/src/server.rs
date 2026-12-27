@@ -11,8 +11,10 @@ use axum::routing::get;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{Notify, broadcast};
@@ -148,6 +150,26 @@ pub struct App {
     stylesheets: Option<Vec<String>>,
     router: Router,
     renderer: Option<Renderer>,
+    on_start: Vec<Hook>,
+    on_stop: Vec<Hook>,
+}
+
+/// What [`App::on_start`] and [`App::on_stop`] were given
+type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+fn hook<F, Fut>(f: F) -> Hook
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    Box::new(move || Box::pin(f()))
+}
+
+/// Runs the hooks one after another, in the order they were added
+async fn run_hooks(hooks: Vec<Hook>) {
+    for hook in hooks {
+        hook().await;
+    }
 }
 
 /// Renders the application for a request; see [`App::ssr`]
@@ -161,6 +183,8 @@ impl App {
             stylesheets: None,
             router: Router::new(),
             renderer: None,
+            on_start: Vec::new(),
+            on_stop: Vec::new(),
         }
     }
 
@@ -185,6 +209,34 @@ impl App {
     /// Adds routes of your own
     pub fn merge(mut self, router: Router) -> Self {
         self.router = self.router.merge(router);
+        self
+    }
+
+    /// Runs `f` once the server listens. Requests are answered while it runs, so what they need has
+    /// to be ready before [`App::run`]. A hook still running when the server stops is cancelled.
+    ///
+    /// ```ignore
+    /// app.on_start(|| async { warm_up().await })
+    /// ```
+    pub fn on_start<F, Fut>(mut self, f: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.on_start.push(hook(f));
+        self
+    }
+
+    /// Runs `f` when the server is stopping (Ctrl-C or SIGTERM), after the requests under way have
+    /// finished, and waits for it; another signal ends the wait. `docker stop` kills 10 s after it
+    /// asks, so with this hook requests get 5 s to finish instead of 9. A process that is killed,
+    /// such as a server `yawn dev` restarts, may not get here.
+    pub fn on_stop<F, Fut>(mut self, f: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.on_stop.push(hook(f));
         self
     }
 
@@ -343,17 +395,26 @@ impl App {
         }
 
         // Requests under way get this long to finish: under the 10 s `docker stop` waits before it
-        // kills. An event stream never finishes, which is why there is a limit
+        // kills, with room for `on_stop`. An event stream never finishes, which is why there is a
+        // limit
         let grace = if config.dev {
             std::time::Duration::from_millis(30)
-        } else {
+        } else if self.on_stop.is_empty() {
             std::time::Duration::from_secs(9)
+        } else {
+            std::time::Duration::from_secs(5)
         };
         let stop = shutdown.clone();
         let stopped = async move {
             race(stop.notified(), asked_to_stop()).await;
         };
-        accept_loop(listener, router, stopped, grace).await.map_err(Error::Io)
+        let starting = tokio::spawn(run_hooks(self.on_start));
+        let served = accept_loop(listener, router, stopped, grace).await;
+        starting.abort();
+        // cancelled, or a panic that was already reported
+        let _ = starting.await;
+        race(run_hooks(self.on_stop), asked_to_stop()).await;
+        served.map_err(Error::Io)
     }
 }
 

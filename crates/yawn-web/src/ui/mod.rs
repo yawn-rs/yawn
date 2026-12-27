@@ -31,8 +31,8 @@ pub use presence::presence;
 pub use prop::{Class, Prop};
 pub use rt::mount;
 pub use signals::{
-    GlobalSig, Memo, Sig, batch, effect, memo, node_count, on_cleanup, signal, signal_always,
-    untracked,
+    GlobalSig, Memo, Sig, batch, effect, memo, node_count, on_cleanup, on_mount, signal,
+    signal_always, untracked,
 };
 pub use view::{AttrValue, Child, Children, Frag, IntoChild, Parent, View};
 
@@ -52,8 +52,8 @@ pub mod prelude {
     pub use super::Fragment;
     pub use super::{Attrs, Children, Class, Component, Event, Memo, NodeRef, Prop, Sig, View};
     pub use super::{
-        batch, effect, memo, node_count, node_ref, on_cleanup, set_title, signal, signal_always,
-        untracked,
+        batch, effect, memo, node_count, node_ref, on_cleanup, on_mount, set_title, signal,
+        signal_always, untracked,
     };
     #[cfg(any(feature = "server", feature = "json"))]
     pub use crate::fns::Html;
