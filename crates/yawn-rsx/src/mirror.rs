@@ -101,6 +101,8 @@ pub fn generated(root: &Path, text: String, unit: &str) -> String {
     crate::hotfn::PUBLICIZE.store(true, std::sync::atomic::Ordering::Relaxed);
     let out = publicize_wasm_thread_locals(
         crate::hotfn::transform(&text, &dir, unit)
+            .map(crate::ext_impl::rewrite_bodies)
+            .map(crate::ext_impl::quiet_wrappers)
             .or_else(|| crate::hotfn::statics_only(&text, unit))
             .unwrap_or(text),
     );
@@ -235,6 +237,8 @@ fn transformed(
     crate::hotfn::PUBLICIZE.store(true, std::sync::atomic::Ordering::Relaxed);
     let out = if hot {
         crate::hotfn::transform(&text, file.parent()?, &unit)
+            .map(crate::ext_impl::rewrite_bodies)
+            .map(crate::ext_impl::quiet_wrappers)
             .map(publicize_wasm_thread_locals)
             .or_else(|| changed.then(|| text.clone()))
     } else {

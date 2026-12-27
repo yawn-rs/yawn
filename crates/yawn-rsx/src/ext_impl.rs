@@ -315,6 +315,45 @@ pub fn rewrite(
     foreign: &BTreeSet<String>,
     local: &BTreeSet<String>,
 ) -> Result<Option<String>, ()> {
+    rewrite_where(source, "Ext", |_, name| foreign.contains(name) && !local.contains(name))
+}
+
+/// What the hot-swap transform puts before the impl that holds the bodies of a trait impl
+const BODIES: &str = "#[doc(hidden)] #[allow(dead_code, non_snake_case, clippy::all)] ";
+
+/// The transform keeps the bodies of `impl Trait for Type` in an `impl Type` beside it, which Rust
+/// takes only in the crate of `Type`. For a type this file does not declare they go to a trait.
+pub fn rewrite_bodies(source: String) -> String {
+    if !source.contains(BODIES) {
+        return source;
+    }
+    let local: BTreeSet<String> = crate::split_nodes::defined_types(&source).into_iter().collect();
+    let turned = rewrite_where(&source, "Body", |at, name| {
+        source[..at].ends_with(BODIES) && !local.contains(name)
+    });
+    match turned {
+        Ok(Some(text)) => text,
+        _ => source,
+    }
+}
+
+/// The hot-swap wrappers without the two things clippy would report in them: a written-out `-> ()`,
+/// blanked so that columns stay where they were, and the long type of a boxed body
+pub fn quiet_wrappers(source: String) -> String {
+    source
+        .replace(
+            "-> () { if let Some(__p) = ::yawn::dynamic::entry_raw(",
+            "      { if let Some(__p) = ::yawn::dynamic::entry_raw(",
+        )
+        .replace(")) { let __f: ", ")) { #[allow(clippy::type_complexity)] let __f: ")
+}
+
+/// [`rewrite`] for the impls `wanted` picks by where they start and the name of their type
+fn rewrite_where(
+    source: &str,
+    kind: &str,
+    wanted: impl Fn(usize, &str) -> bool,
+) -> Result<Option<String>, ()> {
     let s = source.as_bytes();
     let mut out = String::new();
     let (mut depth, mut i, mut copied, mut count) = (0usize, 0usize, 0usize, 0usize);
@@ -355,10 +394,12 @@ pub fn rewrite(
                     i = close + 1;
                     continue;
                 }
+                // a type written from tokens has spaces around its `::`
+                let spaced = head.replace(" :: ", "::");
                 let path: String =
-                    head.chars().take_while(|c| is_ident(*c as u8) || *c == ':').collect();
+                    spaced.chars().take_while(|c| is_ident(*c as u8) || *c == ':').collect();
                 let name = path.rsplit("::").next().unwrap_or("").to_string();
-                if !foreign.contains(&name) || local.contains(&name) {
+                if !wanted(i, &name) {
                     let Some(close) = close_of(s, open) else { return Err(()) };
                     i = close + 1;
                     continue;
@@ -370,7 +411,7 @@ pub fn rewrite(
                 let close = close_of(s, open).ok_or(())?;
                 let (decls, items) = members(&source[open + 1..close])?;
                 count += 1;
-                let tr = format!("__{name}Ext{count}");
+                let tr = format!("__{name}{kind}{count}");
                 let bounds = if bounds.is_empty() { String::new() } else { format!(" {bounds}") };
                 let (params, args) = if generics.trim().is_empty() {
                     (String::new(), String::new())
@@ -402,6 +443,26 @@ mod tests {
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn the_bodies_of_a_trait_impl_of_a_type_from_elsewhere_go_to_a_trait() {
+        let src = format!(
+            "impl T for Router {{ fn a(self) {{ <Router>::__b(self) }} }}\n{BODIES}impl axum :: Router {{ {BODIES}pub fn __b(self) {{}} }}\nstruct Own;\n{BODIES}impl Own {{ pub fn c() {{}} }}\nimpl Other {{ fn d() {{}} }}\n"
+        );
+        let out = rewrite_bodies(src);
+        assert!(out.contains("trait __RouterBody1 {"), "{out}");
+        assert!(out.contains("impl __RouterBody1 for axum :: Router {"), "{out}");
+        assert!(out.contains("impl Own {") && out.contains("impl Other {"), "{out}");
+    }
+
+    #[test]
+    fn wrappers_give_clippy_nothing_to_say() {
+        let src = "fn a() -> () { if let Some(__p) = ::yawn::dynamic::entry_raw(\"a\")) { let __f: for<'__y> fn(&'__y u8) = x; } }\nfn b() -> () {}\n";
+        let out = quiet_wrappers(src.to_string());
+        assert!(out.starts_with("fn a()       { if let"), "{out}");
+        assert!(out.contains("#[allow(clippy::type_complexity)] let __f"), "{out}");
+        assert!(out.ends_with("fn b() -> () {}\n"), "{out}");
     }
 
     #[test]
