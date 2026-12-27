@@ -15,6 +15,8 @@ pub const BATCH_CONTENT_TYPE: &str = "application/vnd.yawn.batch";
 
 /// The most calls in one batch; the client splits a larger one
 pub const MAX_CALLS: usize = 32;
+/// The largest request the server reads: calls that together are over it go out apart
+pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// What the server accepts: more than the client sends, to leave room for another client
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
@@ -242,7 +244,7 @@ impl<T> Queue<T> {
         (slot, first, position)
     }
 
-    /// Everything waiting, in groups of at most [`MAX_CALLS`]; a call that names an earlier one
+    /// Everything waiting, in groups of at most [`MAX_CALLS`] and the size a server reads; a call that names an earlier one
     /// stays in its group where it can, and the positions in the holes are made relative to the
     /// group. A hole that names a call of another group cannot be filled and is left pointing past
     /// the batch, which the server refuses.
@@ -262,7 +264,14 @@ impl<T> Queue<T> {
         let mut start = 0;
         while start < n {
             let limit = (start + MAX_CALLS).min(n);
-            let end = (start + 1..=limit).rev().find(|&k| cut[k]).unwrap_or(limit);
+            // what cannot be split goes whole, whatever its size
+            let unit = (start + 1..=limit).find(|&k| cut[k]).unwrap_or(limit);
+            // the URL and the framing of each call count too
+            let size = |k: usize| {
+                all[start..k].iter().map(|(c, _)| c.args.len() + c.url.len() + 64).sum::<usize>()
+            };
+            let end =
+                (unit..=limit).rev().find(|&k| cut[k] && size(k) <= MAX_BYTES).unwrap_or(unit);
             starts.push(end);
             start = end;
         }
@@ -440,6 +449,18 @@ mod tests {
         assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), vec![MAX_CALLS - 2, 4]);
         assert_eq!(groups[1][1].0.holes[0].from, 0);
         assert_eq!(groups[1][2].0.holes[0].from, 1);
+    }
+
+    #[test]
+    fn calls_too_big_for_one_request_go_apart() {
+        let mut q = Queue::<u8>::default();
+        for n in 0..2 {
+            let mut big = call(n);
+            big.args = vec![0; MAX_BYTES * 3 / 4];
+            q.push(big);
+        }
+        q.push(call(3));
+        assert_eq!(q.drain().iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 2]);
     }
 
     #[test]

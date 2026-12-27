@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, RwLock};
+use std::task::Poll;
 
 /// Runs `f` as if `parts` were the request being answered
 #[doc(hidden)]
@@ -17,7 +18,7 @@ pub async fn with_request<F: Future>(parts: Parts, f: F) -> F::Output {
 }
 
 /// The most a call may send, as axum's own body limit
-const BODY_LIMIT: usize = 2 * 1024 * 1024;
+const BODY_LIMIT: usize = batch::MAX_BYTES;
 
 tokio::task_local! {
     /// The request a server function is answering, for [`extract`]
@@ -169,6 +170,20 @@ fn has_content_type(headers: &HeaderMap, want: &str) -> bool {
         .is_some_and(|m| m.trim().eq_ignore_ascii_case(want))
 }
 
+/// `f`'s output, or `Err` when it panicked. Answered like any failure: a connection dropped with no
+/// answer is one a browser sends again, running whatever the function did before it panicked
+async fn unwound<F: Future>(f: F) -> Result<F::Output, ()> {
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.as_mut().poll(cx))) {
+            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(_) => Poll::Ready(Err(())),
+        }
+    })
+    .await
+}
+
 /// Adds the route of one server function, and lists it for batches
 #[doc(hidden)]
 pub fn route<C, A, F>(router: axum::Router, url: &str, method: Method, f: F) -> axum::Router
@@ -183,7 +198,13 @@ where
         let f = f.clone();
         Arc::new(move |body, wanted| {
             let f = f.clone();
-            Box::pin(async move { Handler::<C, A>::run(f, body, wanted).await })
+            Box::pin(async move {
+                let asked = wanted.len();
+                unwound(Handler::<C, A>::run(f, body, wanted)).await.unwrap_or_else(|()| {
+                    let why = (StatusCode::INTERNAL_SERVER_ERROR, "the function panicked");
+                    (why.into_response(), (0..asked).map(|_| None).collect())
+                })
+            })
         })
     };
     if let Ok(mut map) = REGISTRY.write() {
