@@ -59,14 +59,24 @@ pub fn property(property: &str, content: &str) {
 
 /// `<link rel="..." href="...">`, once for each distinct pair
 pub fn link(rel: &str, href: impl std::fmt::Display) {
+    link_with(rel, href, &[]);
+}
+
+/// [`link`] with further attributes, once for each distinct set of them
+///
+/// ```ignore
+/// head::link_with("alternate", "/rss.xml", &[("type", "application/rss+xml"), ("title", "Blog")]);
+/// ```
+pub fn link_with(rel: &str, href: impl std::fmt::Display, attrs: &[(&str, &str)]) {
     let href = href.to_string();
     let href = crate::assets::for_attr(&href);
-    let attrs = [("rel", rel), ("href", href.as_ref())];
+    let mut all = vec![("rel", rel), ("href", href.as_ref())];
+    all.extend_from_slice(attrs);
     // what the page is stays with the page; what the browser downloads stays loaded
     if matches!(rel, "canonical" | "alternate" | "prev" | "next" | "shortlink" | "amphtml") {
-        page_tag("link", &attrs);
+        page_tag("link", &all);
     } else {
-        with_backend(|b| b.head_tag("link", &attrs));
+        with_backend(|b| b.head_tag("link", &all));
     }
 }
 

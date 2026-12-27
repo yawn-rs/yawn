@@ -333,6 +333,7 @@ mod tests {
             set_title("Hello");
             head::meta("description", "a \"page\"");
             head::link("canonical", "/x");
+            head::link_with("alternate", "/rss.xml", &[("type", "application/rss+xml")]);
             head::stylesheet("/a.css");
             head::stylesheet("/a.css");
             head::boot("ftl", "/t/pl.ftl");
@@ -359,6 +360,8 @@ mod tests {
             page.head
         );
         assert!(page.head.contains("<link rel=\"canonical\" href=\"/x\">"));
+        let feed = "<link rel=\"alternate\" href=\"/rss.xml\" type=\"application/rss+xml\">";
+        assert!(page.head.contains(feed), "{}", page.head);
         assert_eq!(page.head.matches("href=\"/a.css\"").count(), 1, "{}", page.head);
         assert!(
             page.head.contains("data-yawn-boot=\"ftl\"")
