@@ -303,7 +303,7 @@ async fn serve(state: &Arc<State>, p: Params, request: &HeaderMap) -> Result<Res
     let accept = request.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let out = codec::negotiate(accept, &config.formats);
     let variant = Variant { source: p.url, width: p.w, quality, out, tags };
-    let key = hash(&["v1", &variant.source, &p.w.to_string(), &quality.to_string(), out.label()]);
+    let key = hash(&["v2", &variant.source, &p.w.to_string(), &quality.to_string(), out.label()]);
     let swr = config.min_ttl.as_secs();
     let local = state.local_fingerprint(&variant.source)?;
     if let Some((meta, bytes)) = state.store.get(&key).await
@@ -325,7 +325,7 @@ async fn serve(state: &Arc<State>, p: Params, request: &HeaderMap) -> Result<Res
 }
 
 fn blur_key(source: &str, fingerprint: &str) -> String {
-    format!("blur-{}", &hash(&["blur", source, fingerprint])[..32])
+    format!("blur-{}", &hash(&["blur2", source, fingerprint])[..32])
 }
 
 fn store_blur(state: &State, key: &str, source: &str, fingerprint: &str, data: &str) {

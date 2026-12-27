@@ -1,7 +1,8 @@
 use super::config::Format;
 use fast_image_resize::images::Image as Raster;
 use fast_image_resize::{FilterType, MulDiv, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::codecs::{png::PngDecoder, webp::WebPDecoder};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 
 /// What the browser is sent
@@ -42,7 +43,30 @@ fn is_svg(bytes: &[u8]) -> bool {
         || (head.starts_with("<?xml") && String::from_utf8_lossy(bytes).contains("<svg"))
 }
 
-fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
+/// The type of a source that is sent as it is: there is no decoder for AVIF, and a resized copy of an
+/// animation would hold one frame of it
+fn untouched(bytes: &[u8]) -> Option<&'static str> {
+    if is_svg(bytes) {
+        return Some("image/svg+xml");
+    }
+    if bytes.get(4..12).is_some_and(|b| b == b"ftypavif" || b == b"ftypavis") {
+        return Some("image/avif");
+    }
+    match image::guess_format(bytes).ok()? {
+        ImageFormat::Gif => Some("image/gif"),
+        ImageFormat::Png => PngDecoder::new(Cursor::new(bytes))
+            .and_then(|d| d.is_apng())
+            .unwrap_or(false)
+            .then_some("image/png"),
+        ImageFormat::WebP => WebPDecoder::new(Cursor::new(bytes))
+            .is_ok_and(|d| d.has_animation())
+            .then_some("image/webp"),
+        _ => None,
+    }
+}
+
+/// The picture turned the way its EXIF orientation says it is to be shown
+fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
     let mut reader =
         ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
     let mut limits = Limits::default();
@@ -50,8 +74,15 @@ fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
     limits.max_image_height = Some(20000);
     limits.max_alloc = Some(768 << 20);
     reader.limits(limits);
-    let format = reader.format().ok_or("not an image it can read")?;
-    Ok((reader.decode().map_err(|e| e.to_string())?, format))
+    reader.format().ok_or("not an image it can read")?;
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    if decoder.total_bytes() > 768 << 20 {
+        return Err("the image is too large".into());
+    }
+    let orientation = decoder.orientation().map_err(|e| e.to_string())?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 fn resized(image: &DynamicImage, width: u32) -> Result<(Vec<u8>, u32, u32, bool), String> {
@@ -129,16 +160,13 @@ fn encode(rgba: &[u8], w: u32, h: u32, alpha: bool, out: Out, quality: u8) -> Re
 
 use image::ImageEncoder;
 
-/// `bytes` made `width` wide (never wider than they are) in the format `out`. SVG and animated
-/// formats are sent as they are.
+/// `bytes` made `width` wide (never wider than they are) in the format `out`. SVG, AVIF and animated
+/// images are sent as they are.
 pub fn make(bytes: &[u8], width: u32, quality: u8, out: Out) -> Result<Made, String> {
-    if is_svg(bytes) {
-        return Ok(Made { bytes: bytes.to_vec(), mime: "image/svg+xml" });
+    if let Some(mime) = untouched(bytes) {
+        return Ok(Made { bytes: bytes.to_vec(), mime });
     }
-    if image::guess_format(bytes).ok() == Some(ImageFormat::Gif) {
-        return Ok(Made { bytes: bytes.to_vec(), mime: "image/gif" });
-    }
-    let (image, _) = decode(bytes)?;
+    let image = decode(bytes)?;
     let (rgba, w, h, alpha) = resized(&image, width)?;
     encode(&rgba, w, h, alpha, out, quality)
 }
@@ -146,10 +174,10 @@ pub fn make(bytes: &[u8], width: u32, quality: u8, out: Out) -> Result<Made, Str
 /// A copy a few pixels wide for the page to show until the image has loaded: a data URI
 pub fn blur(bytes: &[u8]) -> Result<String, String> {
     use base64::Engine;
-    if is_svg(bytes) || image::guess_format(bytes).ok() == Some(ImageFormat::Gif) {
+    if untouched(bytes).is_some() {
         return Err("no placeholder for this format".into());
     }
-    let (image, _) = decode(bytes)?;
+    let image = decode(bytes)?;
     let (rgba, w, h, alpha) = resized(&image, 16)?;
     let made = encode(&rgba, w, h, alpha, Out::Format(Format::Webp), 40)?;
     Ok(format!(
@@ -231,6 +259,73 @@ mod tests {
         let made = make(svg, 100, 75, Out::Plain).unwrap();
         assert_eq!((made.mime, made.bytes.as_slice()), ("image/svg+xml", &svg[..]));
         assert!(make(b"not an image", 100, 75, Out::Plain).is_err());
+    }
+
+    /// A JPEG 40 wide and 20 high that says it is to be turned a quarter
+    fn sideways() -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        DynamicImage::new_rgb8(40, 20)
+            .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+            .unwrap();
+        // APP1: a little-endian TIFF with one entry, orientation = 6
+        let exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut segment = vec![0xff, 0xe1];
+        segment.extend((exif.len() as u16 + 2).to_be_bytes());
+        segment.extend(exif);
+        jpeg.splice(2..2, segment);
+        jpeg
+    }
+
+    #[test]
+    fn a_photo_is_turned_the_way_its_exif_says() {
+        let made = make(&sideways(), 10, 75, Out::Plain).unwrap();
+        assert_eq!(dims(&made.bytes), (10, 20));
+    }
+
+    fn chunk(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = name.to_vec();
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(data);
+        out.resize(out.len() + data.len() % 2, 0);
+        out
+    }
+
+    fn animated_webp() -> Vec<u8> {
+        let still = webp::Encoder::from_rgb(&[9; 4 * 4 * 3], 4, 4).encode(80.0).to_vec();
+        let mut frame = vec![0, 0, 0, 0, 0, 0, 3, 0, 0, 3, 0, 0, 100, 0, 0, 0];
+        frame.extend(&still[12..]);
+        let mut body = b"WEBP".to_vec();
+        body.extend(chunk(b"VP8X", &[0x02, 0, 0, 0, 3, 0, 0, 3, 0, 0]));
+        body.extend(chunk(b"ANIM", &[0; 6]));
+        body.extend(chunk(b"ANMF", &frame));
+        body.extend(chunk(b"ANMF", &frame));
+        chunk(b"RIFF", &body)
+    }
+
+    fn animated_png() -> Vec<u8> {
+        let mut png = sample(4, 4, false);
+        let mut actl = b"acTL".to_vec();
+        actl.extend([0, 0, 0, 1, 0, 0, 0, 0]);
+        let crc = !actl.iter().fold(!0u32, |c, b| {
+            (0..8).fold(c ^ u32::from(*b), |c, _| (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg()))
+        });
+        let mut whole = 8u32.to_be_bytes().to_vec();
+        whole.extend(actl);
+        whole.extend(crc.to_be_bytes());
+        // after the signature and IHDR
+        png.splice(33..33, whole);
+        png
+    }
+
+    #[test]
+    fn animations_and_avif_are_sent_as_they_are() {
+        let avif = b"\0\0\0\x1cftypavif\0\0\0\0rest".to_vec();
+        for (source, mime) in
+            [(animated_webp(), "image/webp"), (animated_png(), "image/png"), (avif, "image/avif")]
+        {
+            let made = make(&source, 2, 75, Out::Format(Format::Webp)).unwrap();
+            assert_eq!((made.mime, made.bytes), (mime, source));
+        }
     }
 
     #[test]

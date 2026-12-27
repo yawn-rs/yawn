@@ -38,7 +38,7 @@ use yawn_image::Image;
 | `tag` | tags (comma separated) for `yawn::http::cache::expire_tag` and `revalidate_tag` |
 | `class` | the `class` attribute |
 
-The `<img>` it renders points at `/_yawn/image?url=…&w=…`, which fetches the source through `yawn::http`, resizes it, encodes it by the `Accept` header of the request and answers with `Vary: Accept`. SVG and GIF files are sent as they are. A blurred placeholder of an image from another server shows from the second render of the page on.
+The `<img>` it renders points at `/_yawn/image?url=…&w=…`, which fetches the source through `yawn::http`, resizes it, encodes it by the `Accept` header of the request and answers with `Vary: Accept`. A JPEG, PNG or WebP with an EXIF orientation is turned accordingly. SVG, AVIF and animated images (GIF, APNG, animated WebP) are sent as they are. A blurred placeholder of an image from another server shows from the second render of the page on.
 
 ## Yawn.toml
 
