@@ -72,6 +72,7 @@ pub struct RequestBuilder {
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
     pub(crate) timeout: Duration,
+    pub(crate) redirects: bool,
     pub(crate) cache: Option<Cache>,
     pub(crate) tags: Vec<String>,
 }
@@ -154,6 +155,7 @@ impl RequestBuilder {
             headers: Vec::new(),
             body: Vec::new(),
             timeout: Duration::from_secs(30),
+            redirects: true,
             cache: None,
             tags: Vec::new(),
         }
@@ -204,6 +206,19 @@ impl RequestBuilder {
         self
     }
 
+    /// Whether an answer of 301, 302, 303, 307 or 308 is followed to its `Location`, up to 10
+    /// times; on by default. A `POST` answered with 301 or 302, and any request but a `HEAD`
+    /// answered with 303, goes on as a `GET` without the body. `Authorization`, `Cookie`,
+    /// `Proxy-Authorization` and `Host` are not sent on to another origin.
+    ///
+    /// Turn it off for a URL that came from outside and was checked, against a list of allowed
+    /// hosts for instance: a redirect leads past the check. Does nothing in the browser, which
+    /// follows redirects itself.
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.redirects = follow;
+        self
+    }
+
     /// Keeps the answer on the server, so that the next requests for the same URL and headers do
     /// not reach the upstream. Only `GET` and `HEAD` requests with a 2xx answer are kept, and
     /// requests that arrive together wait for one answer. A request with an `Authorization` header
@@ -240,6 +255,7 @@ pub struct Client {
     base: String,
     headers: Vec<(String, String)>,
     timeout: Duration,
+    redirects: bool,
     cache: Option<Cache>,
 }
 
@@ -249,6 +265,7 @@ impl Client {
             base: base.into(),
             headers: Vec::new(),
             timeout: Duration::from_secs(30),
+            redirects: true,
             cache: None,
         }
     }
@@ -270,6 +287,12 @@ impl Client {
         self
     }
 
+    /// See [`RequestBuilder::follow_redirects`]
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.redirects = follow;
+        self
+    }
+
     /// Caches the answers of every request, see [`RequestBuilder::cache`]
     pub fn cache(mut self, cache: Cache) -> Self {
         self.cache = Some(cache);
@@ -288,6 +311,7 @@ impl Client {
         let mut req = RequestBuilder::new(method, url);
         req.headers = self.headers.clone();
         req.timeout = self.timeout;
+        req.redirects = self.redirects;
         req.cache = self.cache.clone();
         req
     }
