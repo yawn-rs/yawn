@@ -51,14 +51,16 @@ impl Unit {
             }
             let text =
                 pending_text(file).or_else(|| fs::read_to_string(file).ok()).unwrap_or_default();
-            // files named by `#[path = "..."]`
-            let mut rest = text.as_str();
-            while let Some(at) = rest.find("#[path = \"") {
-                rest = &rest[at + "#[path = \"".len()..];
-                if let Some(end) = rest.find('"') {
-                    let target = PathBuf::from(&rest[..end]);
-                    if target.is_absolute() {
-                        read(&target, seen, out);
+            // files named by `#[path = "..."]` or `include!("...")`
+            for marker in ["#[path = \"", "include!(\""] {
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find(marker) {
+                    rest = &rest[at + marker.len()..];
+                    if let Some(end) = rest.find('"') {
+                        let target = PathBuf::from(&rest[..end]);
+                        if target.is_absolute() {
+                            read(&target, seen, out);
+                        }
                     }
                 }
             }
@@ -539,11 +541,15 @@ fn find_leaves(
                 continue;
             }
             let Ok(mut source) = fs::read_to_string(&file) else { continue };
+            // under `docs.rsx`, `super::` of a file of `docs/` is that page: only there, not in a
+            // crate of its own
+            let paired = path.parent().is_some_and(|d| d.with_extension("rs").is_file());
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 others.hash(&mut h);
                 source.hash(&mut h);
+                paired.hash(&mut h);
                 h.finish()
             };
             let cached = leaf_cache()
@@ -571,11 +577,11 @@ fn find_leaves(
                 }
             }
             let mut deps = BTreeSet::new();
-            let mut stays = false;
             let mut facade = None;
+            let mut stays = paired && source.contains("super::");
             match refined {
                 Some(r) => match r.needs_of(&source) {
-                    Some(needs) if !crate_refs(&source).contains("routes") => {
+                    Some(needs) if !stays && !crate_refs(&source).contains("routes") => {
                         let (text, dirs) = r.route_facade(&needs);
                         deps = dirs.into_iter().collect();
                         facade = Some(text);

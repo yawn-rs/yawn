@@ -1285,7 +1285,8 @@ fn modules_file(
         text: &mut String,
         files: &mut Vec<(PathBuf, String)>,
     ) {
-        for (name, file) in &t.files {
+        // a file with a folder of its name (`docs.rsx` and `docs/`) is declared by the folder
+        for (name, file) in t.files.iter().filter(|(name, _)| !t.dirs.contains_key(*name)) {
             text.push_str(&format!("#[path = {:?}]\npub mod {name};\n", slashed(file)));
         }
         for (name, sub) in &t.dirs {
@@ -1301,6 +1302,10 @@ fn modules_file(
                     sub_text.push_str(&path_mod_in(&src_dir, line));
                     sub_text.push('\n');
                 }
+            }
+            // the file's items become the folder module's own, so their paths and `super::` stay
+            if let Some(file) = t.files.get(name) {
+                sub_text.push_str(&format!("include!({:?});\n", slashed(file)));
             }
             declarations(root, sub, &rel.join(name), &sub_dir, &mut sub_text, files);
             files.push((mod_rs, sub_text));
@@ -1471,6 +1476,21 @@ mod path_mod_tests {
         fs::write(root.join("Yawn.toml"), "[router]\nfolders = false\n").unwrap();
         assert!(static_pages(&root).is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_and_a_folder_of_one_name_are_one_module() {
+        let modules: BTreeMap<Vec<String>, PathBuf> = [
+            (vec!["docs".to_string()], PathBuf::from("/out/docs.rs")),
+            (vec!["docs".into(), "intro".into()], PathBuf::from("/out/docs/intro.rs")),
+        ]
+        .into();
+        let (top, folders) = modules_file(Path::new("/app"), Path::new("/out"), &modules);
+        assert_eq!(top.matches("pub mod docs;").count(), 1, "{top}");
+        assert!(top.contains("/out/docs/mod.rs"), "{top}");
+        let (_, docs) = &folders[0];
+        assert!(docs.contains("include!(\"/out/docs.rs\");"), "{docs}");
+        assert!(docs.contains("pub mod intro;"), "{docs}");
     }
 
     #[test]
