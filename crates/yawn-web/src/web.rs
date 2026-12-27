@@ -554,6 +554,16 @@ impl Real for Dom {
         let _ = parent.insert_before(&node, before);
         node
     }
+
+    fn append_element(&mut self, parent: &Node, tag: &str) -> Node {
+        let node = document().create_element(intern(tag)).expect("create_element");
+        let _ = parent.append_child(&node);
+        node
+    }
+
+    fn clear(&mut self, node: &Node) {
+        node.set_text_content(None);
+    }
 }
 
 fn hydrate<C: Component>(host: &Node, root: C) -> bool {
@@ -567,6 +577,10 @@ fn hydrate<C: Component>(host: &Node, root: C) -> bool {
             continue;
         };
         let id = NodeId(i as u32);
+        // with scripts running nothing below `<noscript>` is shown, and an `img` given a `src` would be fetched
+        if app.in_noscript(id) {
+            continue;
+        }
         for (k, v) in app.attrs(id) {
             if el.get_attribute(&k).as_deref() != Some(v.as_str()) {
                 let _ = el.set_attribute(&k, &v);

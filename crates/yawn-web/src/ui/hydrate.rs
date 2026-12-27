@@ -27,6 +27,9 @@ pub(crate) trait Real {
         text: &str,
     ) -> Self::Node;
     fn insert_comment(&mut self, parent: &Self::Node, before: Option<&Self::Node>) -> Self::Node;
+    fn append_element(&mut self, parent: &Self::Node, tag: &str) -> Self::Node;
+    /// Removes every child
+    fn clear(&mut self, node: &Self::Node);
 }
 
 pub(crate) fn adopt<R: Real>(
@@ -113,7 +116,13 @@ fn fill<R: Real>(
                 }
                 table[child.0 as usize] = Some(current.clone());
                 let raw = app.props(child).iter().any(|(name, _)| name == "innerHTML");
-                if !raw && !fill(real, app, child, &current, table) {
+                if tag.eq_ignore_ascii_case("noscript") {
+                    // a browser that runs scripts reads what is inside as one text
+                    real.clear(&current);
+                    if !raw {
+                        build(real, app, child, &current, table);
+                    }
+                } else if !raw && !fill(real, app, child, &current, table) {
                     return false;
                 }
                 cursor = real.next_sibling(&current);
@@ -122,6 +131,29 @@ fn fill<R: Real>(
     }
     // markup the client doesn't build
     cursor.is_none() || differ("the page has markup the client does not build".to_string())
+}
+
+/// Makes the nodes the client has below `mock`, where the page has none to take over
+fn build<R: Real>(
+    real: &mut R,
+    app: &MockApp,
+    mock: NodeId,
+    parent: &R::Node,
+    table: &mut Vec<Option<R::Node>>,
+) {
+    for child in app.children(mock) {
+        table[child.0 as usize] = Some(match app.shape(child) {
+            Shape::Comment => real.insert_comment(parent, None),
+            Shape::Text(t) => real.insert_text(parent, None, &t),
+            Shape::Element(tag) => {
+                let element = real.append_element(parent, &tag);
+                if !app.props(child).iter().any(|(name, _)| name == "innerHTML") {
+                    build(real, app, child, &element, table);
+                }
+                element
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -259,6 +291,39 @@ mod tests {
         }
         fn insert_comment(&mut self, parent: &usize, before: Option<&usize>) -> usize {
             self.insert(*parent, before, Kind::Comment)
+        }
+        fn append_element(&mut self, parent: &usize, tag: &str) -> usize {
+            self.insert(*parent, None, Kind::El(tag.to_string()))
+        }
+        fn clear(&mut self, n: &usize) {
+            self.nodes[*n].1.clear();
+        }
+    }
+
+    struct NoScript;
+    impl Component for NoScript {
+        fn render(self) -> View {
+            let root = rt::element("div");
+            let fallback = rt::element("noscript");
+            let p = rt::element("p");
+            rt::add(p, rt::text("turn scripts on"));
+            rt::add(fallback, p);
+            rt::add(root, fallback);
+            rt::add(root, rt::element("input"));
+            root.into()
+        }
+    }
+
+    #[test]
+    fn the_text_a_browser_makes_of_noscript_is_replaced_by_the_nodes_of_the_client() {
+        let app = mock::mount(NoScript);
+        let mut real = Copy::parse("<div><noscript></noscript><input></div>");
+        let noscript = real.first_child(&real.first_child(&0).unwrap()).unwrap();
+        real.insert_text(&noscript, None, "<p>turn scripts on</p>");
+        let table = adopt(&mut real, &app, &0).expect("same page");
+        assert_eq!(real.html(), app.html_with_anchors());
+        for (i, slot) in table.iter().enumerate() {
+            assert_eq!(slot.is_some(), !app.is_dead(NodeId(i as u32)), "node {i}");
         }
     }
 

@@ -362,6 +362,14 @@ impl MockApp {
         self.dom.borrow().title.clone()
     }
 
+    /// Whether the node is below a `<noscript>`
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn in_noscript(&self, id: NodeId) -> bool {
+        let d = self.dom.borrow();
+        std::iter::successors(d.raw(id).parent, |p| d.raw(*p).parent)
+            .any(|p| matches!(&d.raw(p).kind, Kind::Element { tag, .. } if tag == "noscript"))
+    }
+
     pub(crate) fn head_html(&self) -> String {
         let d = self.dom.borrow();
         let mut out = String::new();
