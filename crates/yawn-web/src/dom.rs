@@ -184,6 +184,10 @@ extern "C" {
     static WINDOW: Option<Window>;
     #[wasm_bindgen(method, getter)]
     pub fn document(this: &Window) -> Option<Document>;
+    #[wasm_bindgen(method, js_name = scrollTo)]
+    fn scroll_to(this: &Window, x: f64, y: f64);
+    #[wasm_bindgen(js_name = decodeURIComponent, catch)]
+    fn decode_uri_component(text: &str) -> Result<String, JsValue>;
     #[wasm_bindgen(method, getter)]
     pub fn location(this: &Window) -> Location;
     #[wasm_bindgen(method, getter, catch)]
@@ -312,6 +316,19 @@ pub fn window() -> Option<Window> {
 
 pub fn document() -> Option<Document> {
     window()?.document()
+}
+
+/// Puts a page that was just navigated to where the browser would on a full load: at the element
+/// `hash` (without `#`) names, at the top when it is empty
+pub fn scroll_to_target(hash: &str) {
+    let Some(window) = window() else { return };
+    if hash.is_empty() {
+        return window.scroll_to(0.0, 0.0);
+    }
+    let id = decode_uri_component(hash).unwrap_or_else(|_| hash.to_string());
+    if let Some(target) = window.document().and_then(|d| d.get_element_by_id(&id)) {
+        target.scroll_into_view(&JsValue::UNDEFINED);
+    }
 }
 
 impl Window {

@@ -74,9 +74,10 @@ fn answer(open: Vec<(String, Pending)>) -> Vec<(String, Option<String>)> {
     let names: Vec<String> = open.iter().map(|(n, _)| n.clone()).collect();
     let futures: Vec<Pending> = open.into_iter().map(|(_, f)| f).collect();
     let count = futures.len();
-    let all = async move {
+    // filled as each answer comes, so that a slow one does not take the others with it
+    let mut out: Vec<Option<String>> = vec![None; count];
+    let all = async {
         let mut slots: Vec<Option<Pending>> = futures.into_iter().map(Some).collect();
-        let mut out: Vec<Option<String>> = vec![None; slots.len()];
         std::future::poll_fn(|cx| {
             let mut waiting = false;
             for (i, slot) in slots.iter_mut().enumerate() {
@@ -93,43 +94,32 @@ fn answer(open: Vec<(String, Pending)>) -> Vec<(String, Option<String>)> {
             if waiting { Poll::Pending } else { Poll::Ready(()) }
         })
         .await;
-        out
     };
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "server", feature = "http")))]
-    let out = match tokio::runtime::Handle::try_current() {
+    match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(10), all)
-                .await
-                .unwrap_or_else(|_| vec![None; count])
+            let _ = tokio::time::timeout(LOADER_WAIT, all).await;
         }),
-        Err(_) => poll_once_all(all, count),
-    };
+        Err(_) => poll_once_all(all),
+    }
     #[cfg(not(all(not(target_arch = "wasm32"), any(feature = "server", feature = "http"))))]
-    let out = poll_once_all(all, count);
+    poll_once_all(all);
     names.into_iter().zip(out).collect()
 }
 
-fn poll_once_all(
-    all: impl Future<Output = Vec<Option<String>>>,
-    count: usize,
-) -> Vec<Option<String>> {
+/// How long the page waits for what it reads
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "server", feature = "http")))]
+const LOADER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn poll_once_all(all: impl Future<Output = ()>) {
     let mut all = Box::pin(all);
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    match all.as_mut().poll(&mut cx) {
-        Poll::Ready(out) => out,
-        Poll::Pending => vec![None; count],
-    }
+    let _ = all.as_mut().poll(&mut cx);
 }
 
 /// The request being rendered, or `None` in the browser and in tests that didn't set one
 pub fn request() -> Option<Request> {
     CURRENT.with(|c| c.borrow().clone())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_request<R>(request: Request, f: impl FnOnce() -> R) -> R {
-    let _scope = Scope(CURRENT.with(|c| c.borrow_mut().replace(request)), false);
-    f()
 }
 
 /// Sets the status of the response the server sends for the page being rendered (200 until it is

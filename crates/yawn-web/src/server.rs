@@ -290,8 +290,11 @@ impl App {
             (Some(_), Some(public)) => public.clone(),
             _ => config.public_dir.clone(),
         };
-        let pages = Router::<Shared>::new().fallback(shell).with_state(shared.clone());
-        let files = ServeDir::new(public_root).append_index_html_on_directories(false);
+        let pages = Router::<Shared>::new().fallback(page).with_state(shared.clone());
+        // a POST that is no file still has to reach the pages: lifts are fetched with one
+        let files = ServeDir::new(public_root)
+            .append_index_html_on_directories(false)
+            .call_fallback_on_method_not_allowed(true);
         let mut internal = internal
             .route("/__yawn/preload", get(preload_route))
             .fallback_service(files.fallback(pages))
@@ -339,14 +342,18 @@ impl App {
             println!("yawn: {} listening on http://{local}", self.name);
         }
 
-        // Open event streams would block a graceful shutdown, so stop waits only a moment
-        let grace = std::time::Duration::from_millis(if config.dev { 30 } else { 300 });
+        // Requests under way get this long to finish: under the 10 s `docker stop` waits before it
+        // kills. An event stream never finishes, which is why there is a limit
+        let grace = if config.dev {
+            std::time::Duration::from_millis(30)
+        } else {
+            std::time::Duration::from_secs(9)
+        };
         let stop = shutdown.clone();
         let stopped = async move {
-            race(stop.notified(), tokio::signal::ctrl_c()).await;
-            tokio::time::sleep(grace).await;
+            race(stop.notified(), asked_to_stop()).await;
         };
-        accept_loop(listener, router, stopped).await.map_err(Error::Io)
+        accept_loop(listener, router, stopped, grace).await.map_err(Error::Io)
     }
 }
 
@@ -354,14 +361,18 @@ async fn accept_loop(
     listener: tokio::net::TcpListener,
     router: Router,
     stop: impl std::future::Future<Output = ()>,
+    grace: std::time::Duration,
 ) -> std::io::Result<()> {
     use hyper_util::rt::TokioIo;
     use hyper_util::service::TowerToHyperService;
     let mut stop = std::pin::pin!(stop);
+    let closing = Arc::new(tokio::sync::watch::Sender::new(false));
+    // every connection holds a clone, so `recv` ends when the last one is gone
+    let (open, mut all_closed) = tokio::sync::mpsc::channel::<()>(1);
     loop {
         let accepted = race(listener.accept(), stop.as_mut()).await;
         let Some(accepted) = accepted else {
-            return Ok(());
+            break;
         };
         let stream = match accepted {
             Ok((stream, _)) => stream,
@@ -374,13 +385,41 @@ async fn accept_loop(
         // Nagle's algorithm would hold a small write back until the last one is acknowledged (~40 ms)
         let _ = stream.set_nodelay(true);
         let service = TowerToHyperService::new(router.clone());
+        let (open, mut closing) = (open.clone(), closing.subscribe());
         tokio::spawn(async move {
-            let _ = hyper::server::conn::http1::Builder::new()
+            let connection = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
-                .with_upgrades()
-                .await;
+                .with_upgrades();
+            let mut connection = std::pin::pin!(connection);
+            let told = async { drop(closing.wait_for(|c| *c).await) };
+            if race(connection.as_mut(), told).await.is_none() {
+                // an idle connection closes at once, one with a request after its answer
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
+            drop(open);
         });
     }
+    drop(listener);
+    drop(open);
+    let _ = closing.send(true);
+    // asked again, it stops without waiting
+    let drained = tokio::time::timeout(grace, all_closed.recv());
+    race(drained, asked_to_stop()).await;
+    Ok(())
+}
+
+/// Resolves on Ctrl-C, or on the SIGTERM a container or a service manager stops a process with
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            race(terminate.recv(), tokio::signal::ctrl_c()).await;
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Runs both futures at once and returns both outputs
@@ -629,27 +668,31 @@ async fn handle_lift(
     };
     let render = s.renderer.clone();
     let dev = s.hub.is_some();
+    let Ok(args) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return (StatusCode::BAD_REQUEST, "lift arguments are not JSON").into_response();
+    };
     match tokio::task::spawn_blocking(move || {
+        let Some(render) = render else {
+            return (StatusCode::NOT_FOUND, "no page renders this lift").into_response();
+        };
         if dev {
             crate::dev::refresh_literals();
             crate::dev::refresh_native();
         }
-        if let Some(render) = render {
-            let page = render(request.clone());
-            if page.location.is_some() {
-                return (StatusCode::FORBIDDEN, "route guard refused lift").into_response();
-            }
-            if let Some(code) = page.status
-                && code >= 400
-            {
-                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN);
-                return (status, "route guard refused lift").into_response();
-            }
+        // only a value the page itself computes is answered, so the guards of that page apply
+        let (page, value) = crate::taint::rendered_lift(&lift_id, args, || render(request));
+        if page.location.is_some() {
+            return (StatusCode::FORBIDDEN, "route guard refused lift").into_response();
         }
-        match ssr::with_request(request, || crate::taint::run_lift(&lift_id, &body)) {
-            Some(Ok(json)) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
-            Some(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
-            None => (StatusCode::NOT_FOUND, "unknown lift").into_response(),
+        if let Some(code) = page.status
+            && code >= 400
+        {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN);
+            return (status, "route guard refused lift").into_response();
+        }
+        match value {
+            Some(json) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
+            None => (StatusCode::NOT_FOUND, "no page renders this lift").into_response(),
         }
     })
     .await
@@ -657,6 +700,22 @@ async fn handle_lift(
         Ok(resp) => resp,
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+async fn page(
+    method: axum::http::Method,
+    state: State<Shared>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let reads = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+    let lift =
+        method == axum::http::Method::POST && headers.contains_key(crate::taint::LIFT_HEADER);
+    if !reads && !lift {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET,HEAD")]).into_response();
+    }
+    shell(state, uri, headers, body).await
 }
 
 async fn shell(
@@ -1440,21 +1499,24 @@ mod tests {
     }
 
     #[test]
-    fn lift_request_enforces_route_guard_and_returns_json() {
-        crate::taint::register_lift("test::ReportPreview#lift0", |raw| {
-            let _ = raw;
-            crate::taint::encode_lift(&"17-12".to_string())
-        });
+    fn lift_request_is_answered_only_by_a_page_that_renders_it() {
+        const ID: &str = "test::ReportPreview#lift0";
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             struct Guarded;
             impl Component for Guarded {
                 fn render(self) -> crate::ui::View {
                     let req = ssr::request().unwrap_or_default();
-                    if req.url == "/admin" && !req.cookies.contains("admin=1") {
+                    if req.url != "/admin" {
+                        return crate::ui::rt::text("home").into();
+                    }
+                    if !req.cookies.contains("admin=1") {
                         ssr::redirect("/login");
                     }
-                    crate::ui::rt::text("ok").into()
+                    let report = 17u32;
+                    let value =
+                        crate::taint::lift_server(ID, &(report,), || format!("{report}-12"));
+                    crate::ui::rt::text(&value.get()).into()
                 }
             }
             let shared = Shared {
@@ -1466,30 +1528,26 @@ mod tests {
                 renderer: Some(Arc::new(|request| ssr::render(request, Guarded))),
             };
 
-            // 1. Unauthenticated request to /admin must be refused (403)
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                HeaderName::from_static(crate::taint::LIFT_HEADER),
-                HeaderValue::from_static("test::ReportPreview#lift0"),
-            );
-            let denied = shell(
-                State(shared.clone()),
-                "/admin".parse().unwrap(),
-                headers.clone(),
-                axum::body::Bytes::from_static(b"null"),
-            )
-            .await;
-            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-
-            // 2. Authenticated request to /admin runs the lifted handler and returns JSON
-            headers.insert(header::COOKIE, HeaderValue::from_static("admin=1"));
-            let ok = shell(
-                State(shared),
-                "/admin".parse().unwrap(),
-                headers,
-                axum::body::Bytes::from_static(b"null"),
-            )
-            .await;
+            let ask = |url: &str, cookie: &str, args: &'static str| {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    HeaderName::from_static(crate::taint::LIFT_HEADER),
+                    HeaderValue::from_static(ID),
+                );
+                headers.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+                shell(
+                    State(shared.clone()),
+                    url.parse().unwrap(),
+                    headers,
+                    axum::body::Bytes::from_static(args.as_bytes()),
+                )
+            };
+            assert_eq!(ask("/admin", "", "[17]").await.status(), StatusCode::FORBIDDEN);
+            // an unguarded address does not give away what a guarded page shows
+            assert_eq!(ask("/", "", "[17]").await.status(), StatusCode::NOT_FOUND);
+            // nor can the arguments be chosen
+            assert_eq!(ask("/admin", "admin=1", "[18]").await.status(), StatusCode::NOT_FOUND);
+            let ok = ask("/admin", "admin=1", "[17]").await;
             assert_eq!(ok.status(), StatusCode::OK);
             let bytes = axum::body::to_bytes(ok.into_body(), usize::MAX).await.unwrap();
             assert_eq!(bytes.as_ref(), br#""17-12""#);

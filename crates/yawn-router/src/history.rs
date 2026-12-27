@@ -147,6 +147,9 @@ impl History for BrowserHistory {
             let _ = h.push_state(&wasm_bindgen::JsValue::NULL, "", url);
         }
         self.notify();
+        // after the handler that navigated returns, which is when the new page is in the document
+        let hash = self.current().hash;
+        yawn::dom::spawn_local(async move { yawn::dom::scroll_to_target(&hash) });
     }
 
     fn replace(&self, url: &str) {

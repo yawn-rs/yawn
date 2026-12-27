@@ -601,14 +601,10 @@ impl<'a> Cx<'a> {
             else {
                 continue;
             };
-            if let Verdict::Lift { server: srv, client: cli, server_items, logs } = server {
+            if let Verdict::Lift { server: srv, client: cli, logs } = server {
                 out.lifts.extend(logs);
-                let mut replacement =
+                let replacement =
                     format!("{} {}", gate_items(srv, NOT_WASM), gate_items(cli, WASM),);
-                if !server_items.is_empty() {
-                    replacement.push(' ');
-                    replacement.push_str(&one_line(server_items));
-                }
                 edits.push(Edit { at: a, end: b, order: 0, text: replacement });
                 continue;
             }
@@ -905,13 +901,18 @@ impl<'a> Cx<'a> {
         // Component body (`impl Comp { pub fn __yawn_body(self) -> ::yawn::ui::View }`):
         // instead of replacing the whole component with `trap()` on wasm32, automatically lift
         // the server-tainted subgraph via Escape-Edge Cut.
+        let component = i
+            .trait_
+            .as_ref()
+            .is_some_and(|(p, _)| p.segments.last().is_some_and(|s| s.ident == "Component"));
         if !self.taint.client_side
-            && i.trait_.is_none()
             && !header
             && i.items.len() == 1
             && let ImplItem::Fn(f) = &i.items[0]
-            && f.sig.ident == "__yawn_body"
+            && (i.trait_.is_none() && f.sig.ident == "__yawn_body"
+                || component && f.sig.ident == "render")
         {
+            let name = f.sig.ident.to_string();
             let mut srv_impl = i.clone();
             let mut cli_impl = i.clone();
             if let (ImplItem::Fn(sf), ImplItem::Fn(cf)) =
@@ -919,9 +920,8 @@ impl<'a> Cx<'a> {
             {
                 let _ = self.regions(&mut cf.block);
                 let body = live_tokens(&cf.block);
-                let key = format!("{owner}::__yawn_body");
-                let forced =
-                    self.taint.force.contains(&key) || self.taint.force.contains("__yawn_body");
+                let key = format!("{owner}::{name}");
+                let forced = self.taint.force.contains(&key) || self.taint.force.contains(&name);
                 if !forced && self.mentions(&body) {
                     let lifted = crate::lift::lift_component(&owner, &sf.block, &cf.block, |ts| {
                         self.mentions(ts)
@@ -931,7 +931,6 @@ impl<'a> Cx<'a> {
                     return Verdict::Lift {
                         server: srv_impl.to_token_stream(),
                         client: cli_impl.to_token_stream(),
-                        server_items: lifted.server_items,
                         logs: lifted.logs,
                     };
                 }
@@ -1317,7 +1316,55 @@ fn flat(items: &[Item]) -> Vec<&Item> {
 }
 
 fn one_line(ts: TokenStream) -> String {
-    flatten_literals(ts).to_string().replace('\n', " ")
+    let mut out = String::new();
+    print(flatten_literals(ts), &mut out);
+    out.replace('\n', " ")
+}
+
+/// Tokens as text, like their `Display` but with paths written `a::b`: what reads the generated code
+/// afterwards, such as the split of `yawn dev`, looks for `crate::`
+fn print(ts: TokenStream, out: &mut String) {
+    use proc_macro2::{Delimiter, Spacing, TokenTree};
+    let mut tokens = ts.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Group(g) => {
+                let (open, close) = match g.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Brace => ("{ ", "}"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push_str(open);
+                print(g.stream(), out);
+                out.push_str(close);
+                out.push(' ');
+            }
+            TokenTree::Punct(p)
+                if p.as_char() == ':'
+                    && p.spacing() == Spacing::Joint
+                    && matches!(tokens.peek(), Some(TokenTree::Punct(n)) if n.as_char() == ':') =>
+            {
+                tokens.next();
+                // only off a name or a generic: `x : ::y` must keep its space
+                let before = out.trim_end();
+                if before.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '>') {
+                    out.truncate(before.len());
+                }
+                out.push_str("::");
+            }
+            TokenTree::Punct(p) => {
+                out.push(p.as_char());
+                if p.spacing() == Spacing::Alone {
+                    out.push(' ');
+                }
+            }
+            other => {
+                out.push_str(&other.to_string());
+                out.push(' ');
+            }
+        }
+    }
 }
 
 fn gated_off(attrs: &[Attribute]) -> bool {
@@ -1441,7 +1488,7 @@ fn flatten_literals(ts: TokenStream) -> TokenStream {
 enum Verdict {
     Keep,
     Change(Option<TokenStream>),
-    Lift { server: TokenStream, client: TokenStream, server_items: TokenStream, logs: Vec<String> },
+    Lift { server: TokenStream, client: TokenStream, logs: Vec<String> },
 }
 
 struct Probe<'a, 'b> {

@@ -9,7 +9,6 @@ use syn::{Block, Expr, ExprClosure, ExprField, Ident, Member, Pat, Stmt, Type};
 pub(crate) struct LiftedBody {
     pub server_block: Block,
     pub client_block: Block,
-    pub server_items: TokenStream,
     pub logs: Vec<String>,
 }
 
@@ -67,12 +66,6 @@ impl LiftSpec {
         format_ident!("__yawn_lift_{}", self.index)
     }
 
-    fn reg_ident(&self, suffix: &str) -> Ident {
-        let clean: String =
-            self.owner.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-        format_ident!("__YAWN_LIFT_REG_{}_{}_{}", clean, self.index, suffix)
-    }
-
     fn log_line(&self) -> String {
         let names: Vec<String> = self.escapes.iter().map(|(e, _)| e.label()).collect();
         format!("{} ({}) -> server", self.owner, names.join(", "))
@@ -107,14 +100,26 @@ impl LiftSpec {
         }
     }
 
+    /// What the lifted expression is computed from, the same on both sides
+    fn args(&self) -> TokenStream {
+        if self.captures.is_empty() {
+            return quote!(&());
+        }
+        let caps: Vec<Ident> =
+            self.captures.iter().map(|c| Ident::new(c, Span::call_site())).collect();
+        quote!(&(#(#caps.clone(),)*))
+    }
+
     fn server_stmt(&self) -> Stmt {
         let handle = self.handle_ident();
         let key = &self.key_str;
         let stmts = &self.stmts;
         let ret = self.return_expr();
+        let args = self.args();
         syn::parse_quote! {
             let #handle = ::yawn::taint::lift_server(
                 concat!(module_path!(), #key),
+                #args,
                 || {
                     #(#stmts)*
                     #ret
@@ -127,76 +132,12 @@ impl LiftSpec {
         let handle = self.handle_ident();
         let key = &self.key_str;
         let ty = self.client_type();
-        let args = if self.captures.is_empty() {
-            quote!(&())
-        } else {
-            let caps: Vec<Ident> =
-                self.captures.iter().map(|c| Ident::new(c, Span::call_site())).collect();
-            quote!(&(#(#caps.clone(),)*))
-        };
+        let args = self.args();
         syn::parse_quote! {
             let #handle = ::yawn::taint::lift_client::<#ty, _>(
                 concat!(module_path!(), #key),
                 #args,
             );
-        }
-    }
-
-    fn server_registration(&self) -> TokenStream {
-        let key = &self.key_str;
-        let stmts = &self.stmts;
-        let ret = self.return_expr();
-        let linux_reg = self.reg_ident("LINUX");
-        let mac_reg = self.reg_ident("MAC");
-        let win_reg = self.reg_ident("WIN");
-        let decode = if self.captures.is_empty() {
-            quote!(let _ = __raw;)
-        } else {
-            let caps: Vec<Ident> =
-                self.captures.iter().map(|c| Ident::new(c, Span::call_site())).collect();
-            quote!(let (#(#caps,)*) = ::yawn::taint::decode_lift(__raw)?;)
-        };
-        let handler = quote! {
-            |__raw: &[u8]| -> ::core::result::Result<::std::string::String, ::std::string::String> {
-                #decode
-                let __out = {
-                    #(#stmts)*
-                    #ret
-                };
-                ::yawn::taint::encode_lift(&__out)
-            }
-        };
-        quote! {
-            #[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
-            #[allow(non_upper_case_globals)]
-            #[used]
-            #[unsafe(link_section = ".init_array")]
-            pub static #linux_reg: extern "C" fn() = {
-                extern "C" fn register() {
-                    ::yawn::taint::register_lift(concat!(module_path!(), #key), #handler);
-                }
-                register
-            };
-            #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
-            #[allow(non_upper_case_globals)]
-            #[used]
-            #[unsafe(link_section = "__DATA,__mod_init_func")]
-            pub static #mac_reg: extern "C" fn() = {
-                extern "C" fn register() {
-                    ::yawn::taint::register_lift(concat!(module_path!(), #key), #handler);
-                }
-                register
-            };
-            #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
-            #[allow(non_upper_case_globals)]
-            #[used]
-            #[unsafe(link_section = ".CRT$XCU")]
-            pub static #win_reg: extern "C" fn() = {
-                extern "C" fn register() {
-                    ::yawn::taint::register_lift(concat!(module_path!(), #key), #handler);
-                }
-                register
-            };
         }
     }
 }
@@ -218,7 +159,6 @@ where
         return LiftedBody {
             server_block: err_block.clone(),
             client_block: err_block,
-            server_items: TokenStream::new(),
             logs: Vec::new(),
         };
     }
@@ -261,7 +201,6 @@ where
         return LiftedBody {
             server_block: err_block.clone(),
             client_block: err_block,
-            server_items: TokenStream::new(),
             logs: Vec::new(),
         };
     }
@@ -279,19 +218,12 @@ where
         return LiftedBody {
             server_block: err_block.clone(),
             client_block: err_block,
-            server_items: TokenStream::new(),
             logs: Vec::new(),
         };
     }
 
-    let mut server_items = TokenStream::new();
-    let mut logs = Vec::new();
-    for spec in &specs {
-        server_items.extend(spec.server_registration());
-        logs.push(spec.log_line());
-    }
-
-    LiftedBody { server_block, client_block, server_items, logs }
+    let logs = specs.iter().map(LiftSpec::log_line).collect();
+    LiftedBody { server_block, client_block, logs }
 }
 
 /// Checks whether a loop (`for` / `while` / `loop`) contains tainted code that depends on a
@@ -996,7 +928,7 @@ impl ReportPreview {
         assert!(!out.text.contains("taint :: trap"), "must not trap:\n{}", out.text);
         assert!(out.text.contains("lift_server"), "server must call lift_server:\n{}", out.text);
         assert!(out.text.contains("lift_client"), "client must call lift_client:\n{}", out.text);
-        assert!(out.text.contains("register_lift"), "server must register lift:\n{}", out.text);
+
         assert_eq!(out.lifts, vec!["ReportPreview (date) -> server"]);
     }
 
@@ -1080,7 +1012,6 @@ impl Info {
         let out = transform(src, &taint_with(&["server_cfg"])).expect("transform");
         assert!(parses(&out.text), "generated rust must parse:\n{}", out.text);
         assert_eq!(out.lifts, vec!["Info (title, url) -> server"]);
-        assert!(out.text.contains(".CRT$XCU"), "windows registration missing:\n{}", out.text);
     }
 
     #[test]

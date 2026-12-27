@@ -225,48 +225,88 @@ mod lift_rt {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub struct Lifted<T: 'static> {
-        ready: Option<T>,
-        sig: Option<crate::ui::Sig<Option<T>>>,
-    }
+    pub struct Lifted<T>(Option<T>);
 
     #[cfg(target_arch = "wasm32")]
-    impl<T: Clone + 'static> Clone for Lifted<T> {
+    impl<T: Clone> Clone for Lifted<T> {
         fn clone(&self) -> Self {
-            Self { ready: self.ready.clone(), sig: self.sig }
+            Self(self.0.clone())
         }
     }
 
     #[cfg(target_arch = "wasm32")]
-    impl<T: Clone + Default + 'static> Lifted<T> {
+    impl<T: Clone + Default> Lifted<T> {
+        /// The value, or the default until it has arrived
         pub fn get(&self) -> T {
-            if let Some(v) = &self.ready {
-                return v.clone();
-            }
-            if let Some(sig) = self.sig {
-                return sig.get().unwrap_or_default();
-            }
-            T::default()
+            self.0.clone().unwrap_or_default()
         }
+    }
+
+    /// The key of one lifted value: the expression and what it was computed from
+    fn lift_key(id: &str, args: &str) -> String {
+        format!("{id}:{args}")
+    }
+
+    /// The value a lift request is after, filled in if the render computes it
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Asked {
+        id: String,
+        args: serde_json::Value,
+        found: Option<String>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    thread_local! {
+        static ASKED: std::cell::RefCell<Option<Asked>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs `render` and returns the value the lift `id` got from `args` in it, if it ran at all.
+    ///
+    /// A request never runs a lift by itself: what it can read is what the page at its address
+    /// shows, behind the same guards.
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "server", test)))]
+    pub(crate) fn rendered_lift<R>(
+        id: &str,
+        args: serde_json::Value,
+        render: impl FnOnce() -> R,
+    ) -> (R, Option<String>) {
+        struct Restore(Option<Asked>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let previous = self.0.take();
+                ASKED.with(|a| *a.borrow_mut() = previous);
+            }
+        }
+        let asked = Asked { id: id.to_string(), args, found: None };
+        let _restore = Restore(ASKED.with(|a| a.borrow_mut().replace(asked)));
+        let out = render();
+        let found = ASKED.with(|a| a.borrow_mut().as_mut().and_then(|a| a.found.take()));
+        (out, found)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
-    pub fn lift_server<T: serde::Serialize + Clone + 'static>(
-        id: &'static str,
-        f: impl FnOnce() -> T,
-    ) -> Lifted<T> {
+    pub fn lift_server<T, A>(id: &'static str, args: &A, f: impl FnOnce() -> T) -> Lifted<T>
+    where
+        T: serde::Serialize + Clone + 'static,
+        A: serde::Serialize,
+    {
+        // the arguments are taken first: `f` may move what they were cloned from
+        let args = serde_json::to_string(args);
         let val = f();
-        if let Ok(json) = serde_json::to_string(&val) {
-            crate::ui::head::boot_text(id, &json);
+        if let (Ok(args), Ok(json)) = (args, serde_json::to_string(&val)) {
+            crate::ui::head::boot_text(&lift_key(id, &args), &json);
+            ASKED.with(|a| {
+                if let Some(asked) = a.borrow_mut().as_mut()
+                    && asked.id == id
+                    && serde_json::from_str::<serde_json::Value>(&args)
+                        .is_ok_and(|v| v == asked.args)
+                {
+                    asked.found = Some(json);
+                }
+            });
         }
         Lifted(val)
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    thread_local! {
-        static LIFT_CACHE: std::cell::RefCell<std::collections::HashMap<String, String>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -287,21 +327,24 @@ mod lift_rt {
         T: serde::de::DeserializeOwned + Clone + Default + 'static,
         A: serde::Serialize,
     {
-        if let Some(text) = crate::web::boot(id)
+        let body = serde_json::to_string(args).unwrap_or_else(|_| "null".to_string());
+        let cache_key = lift_key(id, &body);
+        let body = body.into_bytes();
+        if let Some(text) = crate::web::boot(&cache_key)
             && let Ok(val) = serde_json::from_str::<T>(&text)
         {
-            return Lifted { ready: Some(val), sig: None };
+            return Lifted(Some(val));
         }
-        let body = serde_json::to_vec(args).unwrap_or_else(|_| b"null".to_vec());
-        let cache_key = format!("{id}:{}", String::from_utf8_lossy(&body));
-        if let Some(text) = LIFT_CACHE.with(|c| c.borrow().get(&cache_key).cloned())
-            && let Ok(val) = serde_json::from_str::<T>(&text)
-        {
-            return Lifted { ready: Some(val), sig: None };
+        // with no route to build again there is nowhere to deliver a late value
+        let Some(scope) = crate::ui::context::use_context::<super::LiftScope>() else {
+            return Lifted(None);
+        };
+        if let Some(text) = scope.values.borrow().get(&cache_key) {
+            return Lifted(text.as_deref().and_then(|t| serde_json::from_str(t).ok()));
         }
-        let sig = crate::ui::signals::signal_always(None::<T>);
         let url = current_route_url();
         let id_str = id.to_string();
+        let pending = Pending::new(scope.pending.clone());
         crate::ui::context::spawn(
             async move {
                 let headers = vec![
@@ -321,50 +364,69 @@ mod lift_rt {
                 }
             },
             move |text| {
-                if let Some(text) = text {
-                    LIFT_CACHE.with(|c| c.borrow_mut().insert(cache_key, text.clone()));
-                    if let Ok(val) = serde_json::from_str::<T>(&text) {
-                        sig.set(Some(val));
-                    }
+                drop(pending);
+                // a failure is kept too, so that building again does not ask again
+                scope.values.borrow_mut().insert(cache_key, text);
+                // the last answer builds the route once, with everything there
+                if scope.pending.get() == 0 {
+                    scope.version.update(|v| *v += 1);
                 }
             },
         );
-        Lifted { ready: None, sig: Some(sig) }
+        Lifted(None)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    type LiftHandler = fn(&[u8]) -> Result<String, String>;
+    /// One request on its way; dropped with the answer, or unanswered with its component
+    #[cfg(target_arch = "wasm32")]
+    struct Pending(std::rc::Rc<std::cell::Cell<u32>>);
 
-    #[cfg(not(target_arch = "wasm32"))]
-    static LIFTS: std::sync::LazyLock<
-        std::sync::RwLock<std::collections::HashMap<&'static str, LiftHandler>>,
-    > = std::sync::LazyLock::new(Default::default);
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)]
-    pub fn register_lift(id: &'static str, f: LiftHandler) {
-        if let Ok(mut map) = LIFTS.write() {
-            map.insert(id, f);
+    #[cfg(target_arch = "wasm32")]
+    impl Pending {
+        fn new(count: std::rc::Rc<std::cell::Cell<u32>>) -> Self {
+            count.set(count.get() + 1);
+            Self(count)
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)]
-    pub fn run_lift(id: &str, body: &[u8]) -> Option<Result<String, String>> {
-        let handler = LIFTS.read().ok()?.get(id).copied()?;
-        Some(handler(body))
+    #[cfg(target_arch = "wasm32")]
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            self.0.set(self.0.get().saturating_sub(1));
+        }
+    }
+}
+
+/// The lifted values of one route level, for a router: it provides this as context to what it
+/// builds and builds again when [`version`](Self::version) changes, which is when a value that was
+/// missing after a navigation has arrived
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct LiftScope {
+    version: crate::ui::Sig<u32>,
+    // only the browser waits for values
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pending: std::rc::Rc<std::cell::Cell<u32>>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    values: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Option<String>>>>,
+}
+
+impl LiftScope {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> LiftScope {
+        LiftScope {
+            version: crate::ui::signal(0),
+            pending: Default::default(),
+            values: Default::default(),
+        }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)]
-    pub fn encode_lift<T: serde::Serialize>(val: &T) -> Result<String, String> {
-        serde_json::to_string(val).map_err(|e| e.to_string())
+    pub fn version(&self) -> u32 {
+        self.version.get()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)]
-    pub fn decode_lift<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    /// Another route is being built: what was fetched for the last one is not kept
+    pub fn forget(&self) {
+        self.values.borrow_mut().clear();
     }
 }
 
@@ -379,4 +441,6 @@ pub use lift_rt::lift_client;
     not(target_arch = "wasm32"),
     any(feature = "json", feature = "server", feature = "http")
 ))]
-pub use lift_rt::{decode_lift, encode_lift, lift_server, register_lift, run_lift};
+pub use lift_rt::lift_server;
+#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
+pub(crate) use lift_rt::rendered_lift;

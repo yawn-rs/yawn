@@ -402,14 +402,21 @@ fn st_matched_chain() -> Vec<usize> {
 fn outlet(depth: usize) -> View {
     let st = state();
     let key = st.clone();
+    let lifts = yawn::taint::LiftScope::new();
+    let scope = lifts.clone();
+    let built = Cell::new(None);
     switch(
-        move || key.matched.get().chain.get(depth).copied(),
-        move |id| match id {
+        move || (key.matched.get().chain.get(depth).copied(), scope.version()),
+        move |(id, _)| match id {
             None => View::empty(),
             Some(id) => {
                 let node = &st.arena.nodes[id];
                 let (key, entry) = (node.key, node.entry);
+                if built.replace(Some(id)) != Some(id) {
+                    lifts.forget();
+                }
                 yawn::context::provide(Depth(depth + 1));
+                yawn::context::provide(lifts.clone());
                 let before = DEPTH.replace(depth + 1);
                 let view = crate::routes::gated(key, entry);
                 DEPTH.set(before);
