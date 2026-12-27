@@ -33,6 +33,7 @@ struct Reply {
     location: Option<String>,
     headers: Vec<(String, String)>,
     base: String,
+    routed: bool,
 }
 
 thread_local! {
@@ -115,6 +116,14 @@ fn poll_once_all(all: impl Future<Output = ()>) {
     let mut all = Box::pin(all);
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let _ = all.as_mut().poll(&mut cx);
+}
+
+/// Says that the address being rendered is a page. A router calls it for a route it matched; an
+/// address with a dot in its last segment is a 404 unless something did.
+#[doc(hidden)]
+pub fn routed() {
+    #[cfg(not(target_arch = "wasm32"))]
+    REPLY.with(|r| r.borrow_mut().routed = true);
 }
 
 /// The request being rendered, or `None` in the browser and in tests that didn't set one
@@ -208,6 +217,9 @@ pub struct Page {
     pub headers: Vec<(String, String)>,
     /// Data fetched by loaders and resources during server rendering, keyed by loader name
     pub prefetched: HashMap<String, String>,
+    /// Whether a router matched the address to a page, which decides about one that looks like a
+    /// file (see [`routed`])
+    pub routed: bool,
 }
 
 struct Scope(Option<Request>, bool);
@@ -257,6 +269,7 @@ fn build<C: Component>(root: C) -> Page {
         location: reply.location,
         headers: reply.headers,
         prefetched: HashMap::new(),
+        routed: reply.routed,
     }
 }
 

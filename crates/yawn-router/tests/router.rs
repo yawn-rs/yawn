@@ -406,3 +406,22 @@ fn a_redirect_goes_to_the_base_the_routes_are_served_under() {
     let page = served(routes, "/pl/away");
     assert_eq!((page.status, page.location.as_deref()), (Some(302), Some("/pl/home")));
 }
+
+#[test]
+fn an_address_with_a_dot_is_a_page_when_a_route_says_so() {
+    let routes = || {
+        Routes::new()
+            .at::<Home>("/")
+            .at::<Home>("/feed.xml")
+            .at::<Home>("/users/:id")
+            .at::<Missing>("/docs/*rest")
+            .not_found::<Gone>()
+    };
+    let routed = |url| served(routes(), url).routed;
+    assert!(routed("/users/john.doe"));
+    assert!(routed("/users/1.2.0"));
+    assert!(routed("/feed.xml"));
+    assert!(routed("/docs/v1.2"));
+    assert!(!routed("/docs/missing.png"), "a catch-all does not stand in for a file");
+    assert!(!routed("/missing.png"));
+}

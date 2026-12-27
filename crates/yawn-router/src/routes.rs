@@ -265,6 +265,13 @@ pub(crate) struct Node {
     children: Option<Vec<usize>>,
 }
 
+impl Node {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn catch_all(&self) -> bool {
+        matches!(self.pattern.segs.last(), Some(Seg::Splat(_)))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Arena {
     pub nodes: Vec<Node>,

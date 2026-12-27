@@ -377,6 +377,13 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
         if chain.last().is_none_or(|id| arena.nodes[*id].missing) {
             yawn::ui::ssr::status(404);
         }
+        if let Some(node) = chain.last().map(|id| &arena.nodes[*id])
+            && !node.missing
+            // a catch-all matches every missing file too
+            && !(node.catch_all() && names_a_file(&state().location.get().path))
+        {
+            yawn::ui::ssr::routed();
+        }
         let keys: Vec<&str> = chain.iter().map(|id| arena.nodes[*id].key).collect();
         yawn::ui::head::meta("yawn-routes", &keys.join("|"));
         let aimed = Target { params: Params(state().matched), query: Query(state().location) };
@@ -392,6 +399,48 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
     let view = outlet(0);
     DEPTH.set(prev_depth);
     view
+}
+
+/// Whether the last segment of `path` ends like a file a browser or a crawler asks for
+#[cfg(not(target_arch = "wasm32"))]
+fn names_a_file(path: &str) -> bool {
+    const EXTENSIONS: [&str; 31] = [
+        "avif",
+        "br",
+        "css",
+        "gif",
+        "gz",
+        "html",
+        "ico",
+        "jpeg",
+        "jpg",
+        "js",
+        "json",
+        "map",
+        "mjs",
+        "mp3",
+        "mp4",
+        "ogg",
+        "otf",
+        "pdf",
+        "php",
+        "png",
+        "svg",
+        "ttf",
+        "txt",
+        "wasm",
+        "webm",
+        "webmanifest",
+        "webp",
+        "woff",
+        "woff2",
+        "xml",
+        "zip",
+    ];
+    path.rsplit('/')
+        .next()
+        .and_then(|last| last.rsplit_once('.'))
+        .is_some_and(|(_, ext)| EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
