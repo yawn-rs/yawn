@@ -18,9 +18,19 @@ struct Entry {
     size: usize,
 }
 
+/// A fetch under way. One whose tag expires is taken out of the store, so that nothing it brings
+/// is kept
+struct Running {
+    tags: Vec<String>,
+    outdated: bool,
+}
+
 struct Store {
     entries: HashMap<String, Entry>,
-    inflight: HashMap<String, watch::Receiver<Shared>>,
+    /// The fetches that requests for a key wait for
+    inflight: HashMap<String, (u64, watch::Receiver<Shared>)>,
+    running: HashMap<u64, Running>,
+    last: u64,
     bytes: usize,
     limit: usize,
 }
@@ -32,6 +42,8 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
             Mutex::new(Store {
                 entries: HashMap::new(),
                 inflight: HashMap::new(),
+                running: HashMap::new(),
+                last: 0,
                 bytes: 0,
                 limit: DEFAULT_LIMIT,
             })
@@ -45,6 +57,12 @@ impl Store {
         if let Some(e) = self.entries.remove(key) {
             self.bytes -= e.size;
         }
+    }
+
+    fn start(&mut self, tags: &[String]) -> u64 {
+        self.last += 1;
+        self.running.insert(self.last, Running { tags: tags.to_vec(), outdated: false });
+        self.last
     }
 
     fn insert(&mut self, key: String, response: Response, cache: Cache, tags: Vec<String>) {
@@ -107,9 +125,15 @@ fn notify(tag: &str, expired: bool) {
 /// fetched in the background. Reaches only the cache of this process.
 pub fn revalidate_tag(tag: &str) {
     notify(tag, false);
-    for e in store().entries.values_mut() {
+    let mut s = store();
+    for e in s.entries.values_mut() {
         if e.tags.iter().any(|t| t == tag) {
             e.outdated = true;
+        }
+    }
+    for r in s.running.values_mut() {
+        if r.tags.iter().any(|t| t == tag) {
+            r.outdated = true;
         }
     }
 }
@@ -128,12 +152,18 @@ pub fn expire_tag(tag: &str) {
     for k in keys {
         s.remove(&k);
     }
+    s.running.retain(|_, r| !r.tags.iter().any(|t| t == tag));
+    // a request that comes now does not wait for what was asked for before
+    let Store { inflight, running, .. } = &mut *s;
+    inflight.retain(|_, (id, _)| running.contains_key(id));
 }
 
 /// Drops every answer
 pub fn clear() {
     let mut s = store();
     s.entries.clear();
+    s.inflight.clear();
+    s.running.clear();
     s.bytes = 0;
 }
 
@@ -211,13 +241,33 @@ fn resolve(cache: &Cache, res: &Response) -> Option<Cache> {
     (kept.fresh + kept.stale > Duration::ZERO).then_some(kept)
 }
 
-enum Plan {
-    Fresh(Response),
-    Stale(Response, bool),
-    Wait(watch::Receiver<Shared>, Option<watch::Sender<Shared>>),
+/// One fetch of a key, until it is dropped: with its answer, or by a panic on the way to one
+struct Flight {
+    key: String,
+    id: u64,
 }
 
-fn plan(key: &str) -> Plan {
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut s = store();
+        if s.inflight.get(&self.key).is_some_and(|(id, _)| *id == self.id) {
+            s.inflight.remove(&self.key);
+        }
+        if s.running.remove(&self.id).is_some()
+            && let Some(e) = s.entries.get_mut(&self.key)
+        {
+            e.refreshing = false;
+        }
+    }
+}
+
+enum Plan {
+    Fresh(Response),
+    Stale(Response, Option<Flight>),
+    Wait(watch::Receiver<Shared>, Option<(watch::Sender<Shared>, Flight)>),
+}
+
+fn plan(key: &str, tags: &[String]) -> Plan {
     let mut s = store();
     let now = Instant::now();
     if let Some(e) = s.entries.get_mut(key) {
@@ -228,20 +278,23 @@ fn plan(key: &str) -> Plan {
         if e.outdated || age < e.cache.fresh + e.cache.stale {
             let start = !e.refreshing;
             e.refreshing = true;
-            return Plan::Stale(e.response.clone(), start);
+            let response = e.response.clone();
+            let flight = start.then(|| Flight { key: key.to_string(), id: s.start(tags) });
+            return Plan::Stale(response, flight);
         }
         s.remove(key);
     }
-    if let Some(rx) = s.inflight.get(key) {
+    if let Some((_, rx)) = s.inflight.get(key) {
         return Plan::Wait(rx.clone(), None);
     }
     let (tx, rx) = watch::channel(None);
-    s.inflight.insert(key.to_string(), rx.clone());
-    Plan::Wait(rx, Some(tx))
+    let id = s.start(tags);
+    s.inflight.insert(key.to_string(), (id, rx.clone()));
+    Plan::Wait(rx, Some((tx, Flight { key: key.to_string(), id })))
 }
 
 async fn fetch<Fut>(
-    key: String,
+    flight: Flight,
     cache: Cache,
     tags: Vec<String>,
     work: Fut,
@@ -250,20 +303,30 @@ where
     Fut: std::future::Future<Output = Result<Response, Error>>,
 {
     let result = work.await;
+    let key = &flight.key;
     let mut s = store();
-    match &result {
-        Ok(r) if storable(r) => match resolve(&cache, r) {
-            Some(kept) => s.insert(key.clone(), r.clone(), kept, tags),
-            None => s.remove(&key),
-        },
-        Ok(r) if !passing(r.status) => s.remove(&key),
-        _ => {
-            if let Some(e) = s.entries.get_mut(&key) {
-                e.refreshing = false;
+    // not there when its tag expired while it was under way: what it brought is from before
+    if let Some(run) = s.running.remove(&flight.id) {
+        match &result {
+            Ok(r) if storable(r) => match resolve(&cache, r) {
+                Some(kept) => {
+                    s.insert(key.clone(), r.clone(), kept, tags);
+                    if let Some(e) = s.entries.get_mut(key) {
+                        e.outdated = run.outdated;
+                    }
+                }
+                None => s.remove(key),
+            },
+            Ok(r) if !passing(r.status) => s.remove(key),
+            _ => {
+                if let Some(e) = s.entries.get_mut(key) {
+                    e.refreshing = false;
+                }
             }
         }
     }
-    s.inflight.remove(&key);
+    drop(s);
+    drop(flight);
     result
 }
 
@@ -279,17 +342,17 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Response, Error>> + Send + 'static,
 {
-    match plan(&key) {
+    match plan(&key, &tags) {
         Plan::Fresh(r) => Ok(r),
         Plan::Stale(r, refresh) => {
-            if refresh {
-                tokio::spawn(fetch(key, cache, tags, make()));
+            if let Some(flight) = refresh {
+                tokio::spawn(fetch(flight, cache, tags, make()));
             }
             Ok(r)
         }
         Plan::Wait(mut rx, lead) => {
-            if let Some(tx) = lead {
-                let work = fetch(key, cache, tags, make());
+            if let Some((tx, flight)) = lead {
+                let work = fetch(flight, cache, tags, make());
                 tokio::spawn(async move {
                     let _ = tx.send(Some(work.await));
                 });
@@ -480,6 +543,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_panic_on_the_way_to_an_answer_does_not_block_the_key() {
+        async fn answer() -> Result<Response, Error> {
+            Ok(Response { status: 200, headers: Vec::new(), body: b"ok".to_vec() })
+        }
+        let ask = || {
+            super::cached("panics".into(), Cache::ttl(ms(5000)), Vec::new(), || async {
+                if true {
+                    panic!("on purpose");
+                }
+                answer().await
+            })
+        };
+        assert!(ask().await.is_err());
+        let after = super::cached("panics".into(), Cache::ttl(ms(5000)), Vec::new(), answer);
+        assert_eq!(after.await.unwrap().status, 200);
+    }
+
+    #[tokio::test]
+    async fn what_was_asked_for_before_its_tag_expired_is_not_kept() {
+        let (url, hits) = server(200, 150).await;
+        let get = || get(format!("{url}/late")).cache(Cache::ttl(ms(5000))).tag("late-tag");
+        let before = tokio::spawn(text(get()));
+        tokio::time::sleep(ms(50)).await;
+        expire_tag("late-tag");
+        assert_eq!(text(get()).await, "2", "a request after it does not wait for the old one");
+        assert_eq!(before.await.unwrap(), "1");
+        assert_eq!(text(get()).await, "2");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn observers_are_told_of_the_tags_that_are_revalidated_and_expired() {
         let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -501,6 +595,8 @@ mod tests {
         let mut s = Store {
             entries: Default::default(),
             inflight: Default::default(),
+            running: Default::default(),
+            last: 0,
             bytes: 0,
             limit: 400,
         };

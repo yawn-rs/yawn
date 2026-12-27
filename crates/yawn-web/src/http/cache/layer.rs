@@ -1,16 +1,21 @@
 use super::native::cached;
 use crate::http::{Cache, Error, Response};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response as AxumResponse;
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use tokio_stream::StreamExt;
 use tower_layer::Layer;
 use tower_service::Service;
 
+/// The largest response that is kept; a larger one goes through as it is
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+const TOO_LARGE: &str = "the response is too large to keep";
 
 /// Keeps the whole response of a route, for `GET` and `HEAD` requests: `router.layer(ResponseCache::new(...))`.
 /// Requests that arrive together wait for one run of the route, and a response that is stale is
@@ -71,18 +76,28 @@ fn private(req: &Request<Body>) -> bool {
     req.headers().contains_key(header::AUTHORIZATION) || req.headers().contains_key(header::COOKIE)
 }
 
-async fn stored(res: AxumResponse) -> Result<Response, Error> {
+/// The response as it is kept, or whole and unread when it is over [`BODY_LIMIT`]
+async fn stored(res: AxumResponse) -> Result<Result<Response, AxumResponse>, Error> {
     let (parts, body) = res.into_parts();
-    let body = axum::body::to_bytes(body, BODY_LIMIT)
-        .await
-        .map_err(|e| Error::Body(e.to_string()))?
-        .to_vec();
+    let mut rest = body.into_data_stream();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut size = 0;
+    while let Some(chunk) = rest.next().await {
+        let chunk = chunk.map_err(|e| Error::Body(e.to_string()))?;
+        size += chunk.len();
+        chunks.push(chunk);
+        if size > BODY_LIMIT {
+            let read = tokio_stream::iter(chunks.into_iter().map(Ok));
+            let body = Body::from_stream(read.chain(rest));
+            return Ok(Err(AxumResponse::from_parts(parts, body)));
+        }
+    }
     let headers = parts
         .headers
         .iter()
         .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
         .collect();
-    Ok(Response { status: parts.status.as_u16(), headers, body })
+    Ok(Ok(Response { status: parts.status.as_u16(), headers, body: chunks.concat() }))
 }
 
 fn served(res: Response) -> AxumResponse {
@@ -131,15 +146,40 @@ where
                 return inner.call(req).await;
             }
             let key = key_of(&req, config.cache.authorized);
+            // taken by the run that makes the answer for everyone; a request still has its own
+            // after one that only waited
+            let own = Arc::new(Mutex::new(Some((inner, req))));
+            let oversize = Arc::new(Mutex::new(None));
+            let (take, keep) = (own.clone(), oversize.clone());
             let answer = cached(key, config.cache, config.tags, move || async move {
-                match inner.call(req).await {
-                    Ok(res) => stored(res).await,
+                let Some((mut inner, req)) = take.lock().unwrap_or_else(|e| e.into_inner()).take()
+                else {
+                    return Err(Error::Body("the request was already answered".into()));
+                };
+                let res = match inner.call(req).await {
+                    Ok(res) => res,
                     Err(never) => match never {},
+                };
+                match stored(res).await? {
+                    Ok(kept) => Ok(kept),
+                    Err(whole) => {
+                        *keep.lock().unwrap_or_else(|e| e.into_inner()) = Some(whole);
+                        Err(Error::Body(TOO_LARGE.into()))
+                    }
                 }
             })
             .await;
             Ok(match answer {
                 Ok(r) => served(r),
+                Err(Error::Body(why)) if why == TOO_LARGE => {
+                    let made = oversize.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let own = own.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    match (made, own) {
+                        (Some(whole), _) => whole,
+                        (None, Some((mut inner, req))) => inner.call(req).await?,
+                        (None, None) => StatusCode::BAD_GATEWAY.into_response_lite(),
+                    }
+                }
                 Err(_) => StatusCode::BAD_GATEWAY.into_response_lite(),
             })
         })
@@ -151,7 +191,6 @@ mod tests {
     use super::*;
     use axum::Router;
     use axum::routing::get;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tower::ServiceExt;
@@ -181,6 +220,29 @@ mod tests {
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
         (status, String::from_utf8(bytes.to_vec()).unwrap(), ct)
+    }
+
+    #[tokio::test]
+    async fn a_response_too_large_to_keep_goes_through_whole() {
+        let size = BODY_LIMIT + 3;
+        let app = Router::new()
+            .route("/big", get(move || async move { vec![7u8; size] }))
+            .layer(ResponseCache::new(Cache::ttl(Duration::from_secs(5))));
+        let all: Vec<_> = (0..3)
+            .map(|_| {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let req = Request::builder().uri("/big").body(Body::empty()).unwrap();
+                    let res = app.oneshot(req).await.unwrap();
+                    let status = res.status();
+                    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+                    (status, body.len())
+                })
+            })
+            .collect();
+        for t in all {
+            assert_eq!(t.await.unwrap(), (StatusCode::OK, size));
+        }
     }
 
     #[tokio::test]
