@@ -466,26 +466,18 @@ impl Backend for WebBackend {
 
     fn head_tag(&mut self, tag: &str, attrs: &[(&str, &str)]) {
         let doc = document();
+        if tag == "html" {
+            if let Ok(Some(root)) = doc.query_selector("html") {
+                for (k, v) in attrs {
+                    let _ = root.set_attribute(k, v);
+                }
+            }
+            return;
+        }
         let Ok(Some(head)) = doc.query_selector("head") else {
             return;
         };
-        let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
-        let build = |versioned_href: bool| {
-            let mut s = format!("head > {tag}");
-            for &(k, v) in attrs {
-                if versioned_href && tag == "link" && k == "href" {
-                    let sep = if v.contains('?') { '&' } else { '?' };
-                    s.push_str(&format!("[href^=\"{}{sep}v=\"]", esc(v)));
-                } else {
-                    s.push_str(&format!("[{k}=\"{}\"]", esc(v)));
-                }
-            }
-            s
-        };
-        let has_href = tag == "link" && attrs.iter().any(|&(k, _)| k == "href");
-        let selector =
-            if has_href { format!("{}, {}", build(false), build(true)) } else { build(false) };
-        if doc.query_selector(&selector).ok().flatten().is_some() {
+        if doc.query_selector(&head_selector(tag, attrs)).ok().flatten().is_some() {
             return;
         }
         let Ok(el) = doc.create_element(tag) else {
@@ -495,6 +487,39 @@ impl Backend for WebBackend {
             let _ = el.set_attribute(k, v);
         }
         let _ = head.append_child(&el);
+    }
+
+    fn remove_head_tag(&mut self, tag: &str, attrs: &[(&str, &str)]) {
+        let found = document().query_selector(&head_selector(tag, attrs)).ok().flatten();
+        if let Some(el) = found
+            && let Some(head) = el.parent_node()
+        {
+            let _ = head.remove_child(&el);
+        }
+    }
+}
+
+fn head_selector(tag: &str, attrs: &[(&str, &str)]) -> String {
+    // a CSS string can't hold a line break as it is
+    let esc = |v: &str| {
+        v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\a ").replace('\r', "\\d ")
+    };
+    let build = |versioned_href: bool| {
+        let mut s = format!("head > {tag}");
+        for &(k, v) in attrs {
+            if versioned_href && tag == "link" && k == "href" {
+                let sep = if v.contains('?') { '&' } else { '?' };
+                s.push_str(&format!("[href^=\"{}{sep}v=\"]", esc(v)));
+            } else {
+                s.push_str(&format!("[{k}=\"{}\"]", esc(v)));
+            }
+        }
+        s
+    };
+    if tag == "link" && attrs.iter().any(|&(k, _)| k == "href") {
+        format!("{}, {}", build(false), build(true))
+    } else {
+        build(false)
     }
 }
 

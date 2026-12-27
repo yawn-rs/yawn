@@ -24,6 +24,7 @@ pub struct MockDom {
     next_listener: u32,
     title: String,
     head: Vec<(String, Vec<(String, String)>)>,
+    lang: Option<String>,
     /// Backend calls that changed the document, to assert that nothing else was touched
     pub mutations: usize,
     literals: Vec<(String, String, String, NodeId)>,
@@ -321,9 +322,18 @@ impl Backend for MockBackend {
         let attrs: Vec<(String, String)> =
             attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let mut dom = self.0.borrow_mut();
+        if tag == "html" {
+            dom.lang = attrs.into_iter().next().map(|(_, v)| v);
+            return;
+        }
         if !dom.head.iter().any(|(t, a)| t == tag && *a == attrs) {
             dom.head.push((tag.to_string(), attrs));
         }
+    }
+    fn remove_head_tag(&mut self, tag: &str, attrs: &[(&str, &str)]) {
+        self.0.borrow_mut().head.retain(|(t, a)| {
+            t != tag || !a.iter().map(|(k, v)| (k.as_str(), v.as_str())).eq(attrs.iter().copied())
+        });
     }
 }
 
@@ -360,6 +370,11 @@ impl MockApp {
 
     pub fn title(&self) -> String {
         self.dom.borrow().title.clone()
+    }
+
+    /// What [`head::lang`](super::head::lang) set
+    pub fn lang(&self) -> Option<String> {
+        self.dom.borrow().lang.clone()
     }
 
     /// Whether the node is below a `<noscript>`

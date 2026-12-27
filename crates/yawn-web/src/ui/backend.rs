@@ -190,5 +190,8 @@ pub trait Backend {
         None
     }
     /// A tag for the document head (`meta`, `link`): see [`super::head`]
+    /// The pseudo tag `html` carries the attributes of the root element
     fn head_tag(&mut self, _tag: &str, _attrs: &[(&str, &str)]) {}
+    /// Takes away a tag that [`head_tag`](Self::head_tag) added
+    fn remove_head_tag(&mut self, _tag: &str, _attrs: &[(&str, &str)]) {}
 }

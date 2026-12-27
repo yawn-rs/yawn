@@ -703,6 +703,7 @@ fn longest_increasing(pos: &[Option<usize>]) -> Vec<bool> {
 }
 
 pub(crate) fn release_document() {
+    super::head::reset();
     ROOT_SCOPE.with(|scope| {
         if let Ok(mut s) = scope.try_borrow_mut() {
             *s = None;
@@ -745,6 +746,7 @@ pub(crate) fn backend_rev() -> u32 {
 pub fn mount<C: super::Component>(backend: Box<dyn Backend>, host: NodeId, root: C) {
     BACKEND.with(|b| *b.borrow_mut() = BackendSlot::Ready(backend));
     REGIONS.with(|r| r.borrow_mut().clear());
+    super::head::reset();
     ambient::install_root(Runtime::new());
     let scope = ambient::run(|| {
         with(|rt| {

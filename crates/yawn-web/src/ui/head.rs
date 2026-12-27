@@ -1,20 +1,73 @@
 use super::rt::with_backend;
+use std::cell::RefCell;
+
+type Tag = (&'static str, Vec<(String, String)>);
+
+thread_local! {
+    /// The tags that belong to what is on screen, once for each component that asked
+    static LIVE: RefCell<Vec<Tag>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn reset() {
+    LIVE.with(|l| {
+        if let Ok(mut l) = l.try_borrow_mut() {
+            l.clear();
+        }
+    });
+}
+
+/// A tag that says something about the page: it leaves the head with the component that asked for it
+fn page_tag(tag: &'static str, attrs: &[(&str, &str)]) {
+    with_backend(|b| b.head_tag(tag, attrs));
+    let owned: Tag = (tag, attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+    LIVE.with(|l| l.borrow_mut().push(owned.clone()));
+    super::on_cleanup(move || drop_tag(owned));
+}
+
+fn drop_tag(gone: Tag) {
+    // `Some` when nothing else asks for the same tag
+    let last = LIVE.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(i) = l.iter().rposition(|t| *t == gone) {
+            l.remove(i);
+        }
+        (!l.contains(&gone)).then(|| l.iter().rev().find(|t| t.0 == "html").cloned())
+    });
+    let Some(language) = last else { return };
+    let attrs: Vec<(&str, &str)> = gone.1.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    with_backend(|b| match (gone.0, &language) {
+        ("html", Some((_, a))) => b.head_tag("html", &[("lang", &a[0].1)]),
+        ("html", None) => b.head_tag("html", &[("lang", "en")]),
+        (tag, _) => b.remove_head_tag(tag, &attrs),
+    });
+}
+
+/// The language of the page, `<html lang="...">` (`en` when no component on screen sets one)
+pub fn lang(code: &str) {
+    page_tag("html", &[("lang", code)]);
+}
 
 /// `<meta name="description" content="...">`
 pub fn meta(name: &str, content: &str) {
-    with_backend(|b| b.head_tag("meta", &[("name", name), ("content", content)]));
+    page_tag("meta", &[("name", name), ("content", content)]);
 }
 
 /// `<meta property="og:title" content="...">` (Open Graph)
 pub fn property(property: &str, content: &str) {
-    with_backend(|b| b.head_tag("meta", &[("property", property), ("content", content)]));
+    page_tag("meta", &[("property", property), ("content", content)]);
 }
 
 /// `<link rel="..." href="...">`, once for each distinct pair
 pub fn link(rel: &str, href: impl std::fmt::Display) {
     let href = href.to_string();
     let href = crate::assets::for_attr(&href);
-    with_backend(|b| b.head_tag("link", &[("rel", rel), ("href", &href)]));
+    let attrs = [("rel", rel), ("href", href.as_ref())];
+    // what the page is stays with the page; what the browser downloads stays loaded
+    if matches!(rel, "canonical" | "alternate" | "prev" | "next" | "shortlink" | "amphtml") {
+        page_tag("link", &attrs);
+    } else {
+        with_backend(|b| b.head_tag("link", &attrs));
+    }
 }
 
 /// `<link rel="stylesheet" href="...">`, added once however many components ask for it: a component

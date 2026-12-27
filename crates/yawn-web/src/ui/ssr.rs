@@ -200,6 +200,8 @@ pub struct Page {
     pub html: String,
     /// Set by `set_title`
     pub title: Option<String>,
+    /// Set by `head::lang`
+    pub lang: Option<String>,
     /// `<meta>` and `<link>` tags, one per line
     pub head: String,
     /// What `status` or `redirect` set; the page is answered with 200 when there is none
@@ -253,6 +255,7 @@ fn build<C: Component>(root: C) -> Page {
     Page {
         html: app.html(),
         title,
+        lang: app.lang(),
         head: app.head_html(),
         status: reply.status,
         location: reply.location,
@@ -396,6 +399,50 @@ mod tests {
         assert_eq!(with_base("/pl", "https://example.com/a"), "https://example.com/a");
         assert_eq!(with_base("/pl", "//cdn.example/a"), "//cdn.example/a");
         assert_eq!(with_base("", "/a"), "/a");
+    }
+
+    #[test]
+    fn a_tag_of_the_page_leaves_with_the_component_that_asked_for_it() {
+        use crate::ui::{mock, signal};
+        struct Pages(crate::ui::Sig<u8>);
+        impl Component for Pages {
+            fn render(self) -> View {
+                let at = self.0;
+                head::lang("pl");
+                head::meta("layout", "l");
+                rt::show(
+                    move || at.get() == 0,
+                    || {
+                        head::lang("de");
+                        head::meta("description", "first");
+                        head::property("og:title", "first");
+                        head::stylesheet("/first.css");
+                        rt::text("a").into()
+                    },
+                    || {
+                        head::meta("description", "second");
+                        rt::text("b").into()
+                    },
+                )
+            }
+        }
+        struct Root(std::rc::Rc<std::cell::Cell<Option<crate::ui::Sig<u8>>>>);
+        impl Component for Root {
+            fn render(self) -> View {
+                let at = signal(0);
+                self.0.set(Some(at));
+                Pages(at).render()
+            }
+        }
+        let at = std::rc::Rc::new(std::cell::Cell::new(None));
+        let app = mock::mount(Root(at.clone()));
+        assert_eq!(app.lang().as_deref(), Some("de"));
+        crate::ui::ambient::run(|| at.get().unwrap().set(1));
+        let head = app.head_html();
+        assert!(!head.contains("first\""), "{head}");
+        assert!(head.contains("second") && head.contains("layout"), "{head}");
+        assert!(head.contains("/first.css"), "a stylesheet stays loaded: {head}");
+        assert_eq!(app.lang().as_deref(), Some("pl"));
     }
 
     struct Raw;

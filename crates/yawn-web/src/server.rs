@@ -459,7 +459,11 @@ impl Document {
     /// The page with `page` (a server render) inside `<div id="app">`, its title and head tags
     pub fn render_page(&self, dev: Option<&DevBoot>, page: Option<&ssr::Page>) -> String {
         let mut s = String::with_capacity(1024);
-        s.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+        let lang = page.and_then(|p| p.lang.as_deref()).unwrap_or("en");
+        s.push_str(&format!(
+            "<!doctype html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n",
+            escape_html(lang)
+        ));
         s.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, interactive-widget=resizes-content\">\n");
         let title = page.and_then(|p| p.title.as_deref()).unwrap_or(&self.title);
         s.push_str(&format!("<title>{}</title>\n", escape_html(title)));
