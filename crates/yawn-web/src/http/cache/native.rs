@@ -171,6 +171,11 @@ fn storable(res: &Response) -> bool {
     res.ok() && res.header("set-cookie").is_none()
 }
 
+/// A status that says the upstream could not answer now, not that what it answered before is gone
+fn passing(status: u16) -> bool {
+    status >= 500 || matches!(status, 304 | 408 | 429)
+}
+
 fn seconds(value: &str) -> Option<Duration> {
     value.trim().trim_matches('"').parse::<u64>().ok().map(Duration::from_secs)
 }
@@ -251,6 +256,7 @@ where
             Some(kept) => s.insert(key.clone(), r.clone(), kept, tags),
             None => s.remove(&key),
         },
+        Ok(r) if !passing(r.status) => s.remove(&key),
         _ => {
             if let Some(e) = s.entries.get_mut(&key) {
                 e.refreshing = false;
@@ -453,6 +459,25 @@ mod tests {
             assert_eq!(res.status(), 500);
         }
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_drops_an_answer_that_is_gone_and_keeps_one_that_only_failed() {
+        for (status, gone) in [(404, true), (410, true), (503, false), (429, false)] {
+            let key = format!("refresh-{status}");
+            let answer = move |status: u16| async move {
+                Ok(Response { status, headers: Vec::new(), body: vec![status as u8] })
+            };
+            let cache = Cache::swr(ms(20), ms(5000));
+            let ask =
+                |next| super::cached(key.clone(), cache.clone(), Vec::new(), move || answer(next));
+            assert_eq!(ask(200).await.unwrap().status, 200);
+            tokio::time::sleep(ms(40)).await;
+            assert_eq!(ask(status).await.unwrap().status, 200, "the stale answer is served once");
+            tokio::time::sleep(ms(40)).await;
+            let expected = if gone { status } else { 200 };
+            assert_eq!(ask(status).await.unwrap().status, expected, "{status}");
+        }
     }
 
     #[test]
