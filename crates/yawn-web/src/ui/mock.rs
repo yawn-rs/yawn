@@ -129,6 +129,20 @@ impl MockDom {
                 }
                 if let Some(inner) = props.get("innerHTML") {
                     out.push_str(inner);
+                } else if is_raw_text(tag) {
+                    // entities and comments mean nothing in here: it is the text as it is
+                    let text: String = n
+                        .children
+                        .iter()
+                        .filter_map(|c| match &self.raw(*c).kind {
+                            Kind::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    let json = attrs
+                        .iter()
+                        .any(|(k, v)| k == "type" && v.to_ascii_lowercase().contains("json"));
+                    out.push_str(&raw_text(tag, json, &text));
                 } else {
                     for c in &n.children {
                         self.write_html(*c, comments, out);
@@ -138,6 +152,35 @@ impl MockDom {
             }
         }
     }
+}
+
+/// Elements whose content the HTML parser takes as it is, up to their closing tag
+pub(crate) fn is_raw_text(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")
+}
+
+/// `text` as the content of a `<script>` or `<style>`: nothing in it may end the element
+fn raw_text(tag: &str, json: bool, text: &str) -> String {
+    // `<` is only ever inside a string in JSON, where it can be written as an escape
+    if json {
+        return text.replace('<', "\\u003c");
+    }
+    // `<\/` and `<\!` read the same as `</` and `<!` in the strings of scripts and styles
+    let lower = text.to_ascii_lowercase();
+    let end = format!("</{}", tag.to_ascii_lowercase());
+    let script = tag.eq_ignore_ascii_case("script");
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (at, _) in lower.match_indices('<') {
+        let rest = &lower[at..];
+        if rest.starts_with(&end) || (script && rest.starts_with("<!--")) {
+            out.push_str(&text[from..=at]);
+            out.push('\\');
+            from = at + 1;
+        }
+    }
+    out.push_str(&text[from..]);
+    out
 }
 
 struct MockBackend(Rc<RefCell<MockDom>>);
@@ -630,5 +673,21 @@ impl MockApp {
             d.write_html(*c, true, &mut out);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod raw_text_tests {
+    use super::raw_text;
+
+    #[test]
+    fn what_is_in_a_script_or_a_style_is_not_escaped_and_cannot_end_it() {
+        assert_eq!(raw_text("script", false, "a && b < c"), "a && b < c");
+        assert_eq!(raw_text("script", false, "'</SCRIPT><!--'"), "'<\\/SCRIPT><\\!--'");
+        assert_eq!(raw_text("script", true, r#"{"a":"</script>&"}"#), r#"{"a":"\u003c/script>&"}"#);
+        assert_eq!(
+            raw_text("style", false, "a::after{content:'</style>'}"),
+            "a::after{content:'<\\/style>'}"
+        );
     }
 }
