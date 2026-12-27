@@ -133,10 +133,16 @@ pub(crate) fn with_request<R>(request: Request, f: impl FnOnce() -> R) -> R {
 }
 
 /// Sets the status of the response the server sends for the page being rendered (200 until it is
-/// called). Does nothing in the browser.
+/// called). After [`redirect`] only a 3xx code is taken, such as 303 or 307: a redirect stays one.
+/// Does nothing in the browser.
 pub fn status(code: u16) {
     #[cfg(not(target_arch = "wasm32"))]
-    REPLY.with(|r| r.borrow_mut().status = Some(code));
+    REPLY.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.location.is_none() || (300..400).contains(&code) {
+            r.status = Some(code);
+        }
+    });
     #[cfg(target_arch = "wasm32")]
     let _ = code;
 }
@@ -371,6 +377,14 @@ mod tests {
                     redirect("/target");
                 }
                 "/headers" => header("x-a", "1"),
+                "/go-404" => {
+                    redirect("/target");
+                    status(404);
+                }
+                "/go-303" => {
+                    redirect("/target");
+                    status(303);
+                }
                 _ => {}
             }
             rt::text("x").into()
@@ -384,6 +398,9 @@ mod tests {
         assert_eq!(page("/gone").status, Some(410));
         let go = page("/go");
         assert_eq!((go.status, go.location.as_deref()), (Some(302), Some("/target?a=1")));
+        let kept = page("/go-404");
+        assert_eq!((kept.status, kept.location.as_deref()), (Some(302), Some("/target")));
+        assert_eq!(page("/go-303").status, Some(303));
         let based = page("/go-base");
         assert_eq!(based.location.as_deref(), Some("/pl/target"));
         assert_eq!(page("/headers").headers, [("x-a".to_string(), "1".to_string())]);

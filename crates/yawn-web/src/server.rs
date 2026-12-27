@@ -760,6 +760,10 @@ async fn shell(
     }
     for (name, value) in page.iter().flat_map(|p| &p.headers) {
         match (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+            // a second `Location` would leave the browser to guess
+            (Ok(n), Ok(v)) if n == header::LOCATION => {
+                response.headers_mut().insert(n, v);
+            }
             (Ok(n), Ok(v)) => {
                 response.headers_mut().append(n, v);
             }
