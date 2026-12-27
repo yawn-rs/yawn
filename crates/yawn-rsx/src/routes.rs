@@ -49,14 +49,11 @@ pub(crate) fn map_name(name: &str, is_dir: bool) -> Result<(String, Option<Strin
         return check(format!("group_{}", ident(inner)), None, inner, name);
     }
     let m = ident(name);
-    if m.is_empty()
-        || !m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        || m.starts_with(|c: char| c.is_ascii_digit())
-    {
-        return Err(format!(
-            "`{name}` cannot be a route name (letters, digits, `-` and `_`; not starting with a digit)"
-        ));
+    if m.is_empty() || !m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("`{name}` cannot be a route name (letters, digits, `-` and `_`)"));
     }
+    // the address keeps the name; a Rust module cannot start with a digit
+    let m = if m.starts_with(|c: char| c.is_ascii_digit()) { format!("_{m}") } else { m };
     Ok((m, Some(name.to_string())))
 }
 
@@ -74,18 +71,21 @@ fn check(
 }
 
 /// The name the component of the route file `stem` must have: the file's name in PascalCase, a
-/// parameter by the name inside its brackets
+/// parameter by the name inside its brackets. A name that would start with a digit gets `Page`
+/// before it: `2024.rsx` declares `Page2024`
 pub fn component_name(stem: &str) -> String {
     let file = stem.rsplit('/').next().unwrap_or(stem);
     let file = file.strip_prefix('[').and_then(|f| f.strip_suffix(']')).unwrap_or(file);
     let file = file.strip_prefix("...").unwrap_or(file);
-    file.split(['-', '_'])
+    let name: String = file
+        .split(['-', '_'])
         .filter(|w| !w.is_empty())
         .map(|w| {
             let mut c = w.chars();
             c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
         })
-        .collect()
+        .collect();
+    if name.starts_with(|c: char| c.is_ascii_digit()) { format!("Page{name}") } else { name }
 }
 
 /// Maps `stem` (path of the file below `src/` without `.rsx`, starting with `routes/`)
@@ -311,11 +311,19 @@ mod tests {
         assert_eq!(component_name("routes/not_found"), "NotFound");
         assert_eq!(component_name("routes/guilds/[id]/[module]"), "Module");
         assert_eq!(component_name("routes/docs/[...path]"), "Path");
+        assert_eq!(component_name("routes/2024"), "Page2024");
+        assert_eq!(component_name("routes/[2fa]"), "Page2fa");
+    }
+
+    #[test]
+    fn a_name_may_start_with_a_digit() {
+        let r = analyze("routes/2024/404", "Page404").unwrap();
+        assert_eq!(r.module, ["routes", "_2024", "_404"]);
+        assert_eq!((r.dirs.clone(), r.kind), (vec!["2024".into()], Kind::Page("/404".into())));
     }
 
     #[test]
     fn rejects_names_that_cannot_work() {
-        assert!(analyze("routes/9lives", "P").is_err());
         assert!(analyze("routes/[...rest]/x", "P").is_err());
         assert!(analyze("routes/[]", "P").is_err());
         assert!(analyze("routes/(g)", "P").is_err());
