@@ -188,7 +188,9 @@ fn key_of(req: &RequestBuilder) -> String {
         .map(|(n, v)| format!("{}:{v}", n.to_ascii_lowercase()))
         .collect();
     headers.sort();
-    format!("{} {}\n{}", req.method.as_str(), req.url, headers.join("\n"))
+    // an answer from the end of a redirect is none for a request that must not follow one
+    let followed = if req.redirects { "" } else { " no-redirect" };
+    format!("{} {}{followed}\n{}", req.method.as_str(), req.url, headers.join("\n"))
 }
 
 fn cacheable(req: &RequestBuilder, cache: &Cache) -> bool {

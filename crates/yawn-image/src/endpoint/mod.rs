@@ -133,6 +133,8 @@ impl State {
         let mut request = yawn::http::get(source)
             .header("accept", "image/*")
             .timeout(Duration::from_secs(20))
+            // a redirect would lead past [images] remote
+            .follow_redirects(false)
             .cache(Cache::upstream().fallback(self.config.min_ttl));
         for t in tags {
             request = request.tag(t);
