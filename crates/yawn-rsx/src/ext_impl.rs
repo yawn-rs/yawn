@@ -140,6 +140,24 @@ fn matching_angle(s: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+/// Whether the header of an impl, past its generics, is `Trait for Type`
+fn of_trait(head: &str) -> bool {
+    let head = head.split('{').next().unwrap_or(head);
+    let mut depth = 0i32;
+    let mut words = String::new();
+    let mut previous = ' ';
+    for c in head.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' if previous != '-' => depth -= 1,
+            _ if depth == 0 => words.push(c),
+            _ => {}
+        }
+        previous = c;
+    }
+    words.split_whitespace().take_while(|w| *w != "where").any(|w| w == "for")
+}
+
 fn strip_visibility(text: &str) -> &str {
     let t = text.trim_start();
     let Some(rest) = t.strip_prefix("pub") else { return t };
@@ -332,7 +350,7 @@ pub fn rewrite(
                     generics = &source[base + 1..end];
                     head = source[end + 1..open].trim_start();
                 }
-                if head.contains(" for ") {
+                if of_trait(head) {
                     let Some(close) = close_of(s, open) else { return Err(()) };
                     i = close + 1;
                     continue;
@@ -404,6 +422,18 @@ mod tests {
         let src = "impl Profile { fn a(&self) {} }\nimpl Default for Profile { fn default() -> Self { loop {} } }\n";
         assert_eq!(rewrite(src, &set(&["Profile"]), &set(&["Profile"])).unwrap(), None);
         assert_eq!(rewrite(src, &set(&[]), &set(&[])).unwrap(), None);
+    }
+
+    #[test]
+    fn a_trait_impl_broken_over_lines_stays() {
+        for src in [
+            "impl MyTrait\nfor Router {\n    fn a(&self) {}\n}\n",
+            "impl MyTrait for\n    Router\n{\n    fn a(&self) {}\n}\n",
+            "impl<T> From<T>\n\tfor Router where T: Send {\n    fn from(_: T) -> Self { loop {} }\n}\n",
+        ] {
+            let foreign = set(&["MyTrait", "From", "Router"]);
+            assert_eq!(rewrite(src, &foreign, &set(&[])).unwrap(), None, "{src}");
+        }
     }
 
     #[test]
