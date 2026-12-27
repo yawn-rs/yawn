@@ -371,6 +371,8 @@ async fn accept_loop(
                 continue;
             }
         };
+        // Nagle's algorithm would hold a small write back until the last one is acknowledged (~40 ms)
+        let _ = stream.set_nodelay(true);
         let service = TowerToHyperService::new(router.clone());
         tokio::spawn(async move {
             let _ = hyper::server::conn::http1::Builder::new()
