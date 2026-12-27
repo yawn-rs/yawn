@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse, Response};
+use axum::routing::Route;
 use axum::routing::get;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -23,6 +24,8 @@ use tokio_stream::wrappers::{BroadcastStream, IntervalStream};
 use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
+use tower_layer::Layer;
+use tower_service::Service;
 
 pub use crate::protocol::{Control, escape_line, json_string, parse_control};
 pub use axum;
@@ -150,9 +153,13 @@ pub struct App {
     stylesheets: Option<Vec<String>>,
     router: Router,
     renderer: Option<Renderer>,
+    layers: Vec<Wrap>,
     on_start: Vec<Hook>,
     on_stop: Vec<Hook>,
 }
+
+/// One [`App::layer`], waiting for the routes it goes around
+type Wrap = Box<dyn FnOnce(Router) -> Router + Send>;
 
 /// What [`App::on_start`] and [`App::on_stop`] were given
 type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
@@ -183,6 +190,7 @@ impl App {
             stylesheets: None,
             router: Router::new(),
             renderer: None,
+            layers: Vec::new(),
             on_start: Vec::new(),
             on_stop: Vec::new(),
         }
@@ -209,6 +217,26 @@ impl App {
     /// Adds routes of your own
     pub fn merge(mut self, router: Router) -> Self {
         self.router = self.router.merge(router);
+        self
+    }
+
+    /// Puts a layer around everything the server answers: pages, server functions, lifts, assets
+    /// and merged routes, under `yawn dev` also its reload channel. As with `Router::layer`, the
+    /// one added last sees a request first. It sees answers before they are compressed, and a
+    /// production build gets its `Cache-Control` afterwards where the layer set none.
+    ///
+    /// ```ignore
+    /// app.layer(axum::middleware::from_fn(security_headers))
+    /// ```
+    pub fn layer<L>(mut self, layer: L) -> Self
+    where
+        L: Layer<Route> + Clone + Send + Sync + 'static,
+        L::Service: Service<Request> + Clone + Send + Sync + 'static,
+        <L::Service as Service<Request>>::Response: IntoResponse + 'static,
+        <L::Service as Service<Request>>::Error: Into<Infallible> + 'static,
+        <L::Service as Service<Request>>::Future: Send + 'static,
+    {
+        self.layers.push(Box::new(move |router| router.layer(layer)));
         self
     }
 
@@ -375,6 +403,9 @@ impl App {
         let level =
             if hub.is_some() { CompressionLevel::Fastest } else { CompressionLevel::Default };
         let mut router = self.router.merge(internal.with_state(shared));
+        for wrap in self.layers {
+            router = wrap(router);
+        }
         if let Some(dict) = (hub.is_none()).then(|| Dictionary::load(&pkg_dir)).flatten() {
             router = router.layer(middleware::from_fn_with_state(dict, dictionary));
         }
@@ -1274,7 +1305,14 @@ mod tests {
                 let l = tokio::net::TcpListener::bind(cfg.addr).await.unwrap();
                 tx.send(l.local_addr().unwrap()).unwrap();
                 let extra = Router::new().route("/api/ping", get(|| async { "pong" }));
-                let _ = App::new("t").title("T").merge(extra).serve_listener(l, cfg).await;
+                let mark = |name: &'static str| {
+                    axum::middleware::map_response(move |mut r: Response| async move {
+                        r.headers_mut().append("x-layer", HeaderValue::from_static(name));
+                        r
+                    })
+                };
+                let app = App::new("t").title("T").layer(mark("inner")).merge(extra);
+                let _ = app.layer(mark("outer")).serve_listener(l, cfg).await;
             });
         });
         let addr = rx.recv().unwrap();
@@ -1295,6 +1333,12 @@ mod tests {
         assert!(st == 200 && body.contains("id=\"app\""), "a folder is no index page: {body}");
         let (_, _, body) = http_get(addr, "/api/ping");
         assert_eq!(body, "pong", "routes of the app come before the files");
+        for path in ["/", "/api/ping", "/robots.txt", "/pkg/app_bg.wasm", "/gone.png"] {
+            let (_, head, _) = http_get(addr, path);
+            let head = head.to_lowercase();
+            let marks: Vec<_> = head.lines().filter_map(|l| l.strip_prefix("x-layer: ")).collect();
+            assert_eq!(marks, ["inner", "outer"], "{path}");
+        }
         let (st, _, _) = http_get(addr, "/assets/theme.scss");
         assert_eq!(st, 404, "the source of a stylesheet is not served");
         let (st, head, body) = http_get(addr, "/assets/style.css");
