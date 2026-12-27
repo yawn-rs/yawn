@@ -349,7 +349,8 @@ mod tests {
 
     #[test]
     fn refuses_files_that_cannot_work() {
-        let root = tree(&[("empty.rs", "fn helper() {}"), ("9bad.rs", "pub async fn get() {}")]);
+        let root =
+            tree(&[("empty.rs", "fn helper() {}"), ("bad name.rs", "pub async fn get() {}")]);
         let errors = scan(&root).unwrap_err();
         assert_eq!(errors.len(), 2, "{errors:?}");
         let _ = fs::remove_dir_all(root);
