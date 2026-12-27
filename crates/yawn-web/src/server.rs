@@ -785,18 +785,23 @@ async fn shell(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    // A path that looks like a file is answered as a missing file.
     let path = uri.path();
     if path == "/favicon.ico" {
         return StatusCode::NO_CONTENT.into_response();
     }
-    if path.starts_with("/__yawn") || path.rsplit('/').next().is_some_and(|seg| seg.contains('.')) {
+    if path.starts_with("/__yawn") {
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Some(lift_id) =
         headers.get(crate::taint::LIFT_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string)
     {
         return handle_lift(&s, &uri, &headers, lift_id, body).await;
+    }
+    // Files that exist are served before this. A path that looks like one is a page only if a
+    // route says so, and a missing file otherwise
+    let file_like = path.rsplit('/').next().is_some_and(|seg| seg.contains('.'));
+    if file_like && s.renderer.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
     }
     let boot = s.hub.as_ref().map(|h| h.boot());
     let has = |url: &str, file: Option<&PathBuf>| match &s.manifest {
@@ -861,6 +866,9 @@ async fn shell(
         }
         None => None,
     };
+    if file_like && !page.as_ref().is_some_and(|p| p.routed) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut response = match page.as_ref().and_then(|p| p.location.as_deref()) {
         Some(to) => match HeaderValue::from_str(to) {
             Ok(value) => {
