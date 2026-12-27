@@ -20,6 +20,19 @@ pub struct ProjectConfig {
     pub router: RouterSection,
     pub tailwind: TailwindSection,
     pub images: ImagesSection,
+    pub taint: TaintSection,
+}
+
+/// `[taint]`: what counts as server or browser code; read by the compiler (see `yawn-taint`)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TaintSection {
+    pub enabled: Option<bool>,
+    pub crates: Vec<String>,
+    pub ignore: Vec<String>,
+    pub client_crates: Vec<String>,
+    pub server_modules: Vec<String>,
+    pub client_modules: Vec<String>,
 }
 
 /// `[images]`: what the `yawn-image` endpoint may fetch and send
