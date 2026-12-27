@@ -26,6 +26,8 @@ pub struct Lib {
 
 fn stamp(root: &Path) -> String {
     let mut h = DefaultHasher::new();
+    // raised when the copies are made differently, so that those on disk are made again
+    2.hash(&mut h);
     for f in ["Cargo.toml", "Cargo.lock"] {
         fs::read_to_string(root.join(f)).unwrap_or_default().hash(&mut h);
     }
@@ -194,12 +196,72 @@ fn sources(meta: &serde_json::Value) -> Vec<(String, String, PathBuf)> {
     out
 }
 
+/// The directory and source of every package that comes from a git repository
+fn from_git(meta: &serde_json::Value) -> HashMap<PathBuf, String> {
+    meta.get("packages")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let source = p.get("source")?.as_str()?;
+            let dir = Path::new(p.get("manifest_path")?.as_str()?).parent()?;
+            source.starts_with("git+").then(|| (dir.to_path_buf(), source.to_string()))
+        })
+        .collect()
+}
+
+fn percent_decoded(value: &str) -> String {
+    let mut out = Vec::new();
+    let mut bytes = value.bytes();
+    while let Some(b) = bytes.next() {
+        let escaped = (b == b'%')
+            .then(|| [bytes.next()?, bytes.next()?].into())
+            .flatten()
+            .and_then(|h: [u8; 2]| u8::from_str_radix(std::str::from_utf8(&h).ok()?, 16).ok());
+        out.push(escaped.unwrap_or(b));
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A `path` dependency of a package in a git repository is another package of that repository. The
+/// copy is elsewhere, so it names the repository, the way cargo resolved it.
+fn point_at_git(t: &mut Table, from: &Path, git: &HashMap<PathBuf, String>) {
+    for key in ["dependencies", "build-dependencies", "dev-dependencies"] {
+        let Some(Value::Table(deps)) = t.get_mut(key) else { continue };
+        for (_, dep) in deps.iter_mut() {
+            let Value::Table(dep) = dep else { continue };
+            let Some(path) = dep.get("path").and_then(Value::as_str) else { continue };
+            let Ok(dir) = fs::canonicalize(from.join(path)) else { continue };
+            let Some((_, source)) =
+                git.iter().find(|(d, _)| fs::canonicalize(d).is_ok_and(|d| d == dir))
+            else {
+                continue;
+            };
+            let source = source.trim_start_matches("git+");
+            let source = source.split_once('#').map_or(source, |(s, _)| s);
+            let (url, query) = source.split_once('?').unwrap_or((source, ""));
+            dep.remove("path");
+            dep.insert("git".into(), Value::String(url.to_string()));
+            for (k, v) in query.split('&').filter_map(|p| p.split_once('=')) {
+                dep.insert(k.into(), Value::String(percent_decoded(v)));
+            }
+        }
+    }
+    if let Some(Value::Table(targets)) = t.get_mut("target") {
+        for (_, v) in targets.iter_mut() {
+            if let Value::Table(target) = v {
+                point_at_git(target, from, git);
+            }
+        }
+    }
+}
+
 fn find(root: &Path) -> Result<Vec<Lib>, String> {
     if !root.join("Cargo.toml").is_file() {
         return Ok(Vec::new());
     }
-    let found = sources(&metadata(root)?);
-    vendor(root, &found)
+    let meta = metadata(root)?;
+    vendor(root, &sources(&meta), &from_git(&meta))
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -220,7 +282,11 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn vendor(root: &Path, found: &[(String, String, PathBuf)]) -> Result<Vec<Lib>, String> {
+fn vendor(
+    root: &Path,
+    found: &[(String, String, PathBuf)],
+    git: &HashMap<PathBuf, String>,
+) -> Result<Vec<Lib>, String> {
     let base = root.join(DIR);
     let base = fs::canonicalize(&base)
         .or_else(|_| fs::create_dir_all(&base).and_then(|_| fs::canonicalize(&base)))
@@ -239,8 +305,10 @@ fn vendor(root: &Path, found: &[(String, String, PathBuf)]) -> Result<Vec<Lib>, 
     }
     for lib in &libs {
         let manifest = lib.dir.join("Cargo.toml");
-        let Ok(source) = fs::read_to_string(source_manifest(found, lib)) else { continue };
-        let text = standalone(&source, &libs);
+        let original = source_manifest(found, lib);
+        let Ok(source) = fs::read_to_string(&original) else { continue };
+        let from = original.parent().unwrap_or(root);
+        let text = standalone(&source, &libs, from, git);
         if fs::read_to_string(&manifest).ok().as_deref() != Some(text.as_str()) {
             fs::write(&manifest, text).map_err(|e| format!("cannot write {}: {e}", lib.name))?;
         }
@@ -267,8 +335,9 @@ fn source_manifest(found: &[(String, String, PathBuf)], lib: &Lib) -> PathBuf {
 }
 
 /// The manifest of a copy: it joins the workspace of the generated manifest, and the libraries it uses are the other copies
-fn standalone(manifest: &str, libs: &[Lib]) -> String {
+fn standalone(manifest: &str, libs: &[Lib], from: &Path, git: &HashMap<PathBuf, String>) -> String {
     let Ok(mut t) = manifest.parse::<Table>() else { return manifest.to_string() };
+    point_at_git(&mut t, from, git);
     rewrite_table(&mut t, libs);
     t.remove("workspace");
     t.to_string()
@@ -404,7 +473,12 @@ mod tests {
     #[test]
     fn a_copy_has_no_workspace_of_its_own_and_uses_the_other_copies() {
         let libs = [lib("a", "/p/a"), lib("b", "/p/b")];
-        let text = standalone("[package]\nname = \"a\"\n[dependencies]\nb = \"0.3\"\n", &libs);
+        let text = standalone(
+            "[package]\nname = \"a\"\n[dependencies]\nb = \"0.3\"\n",
+            &libs,
+            Path::new("/"),
+            &HashMap::new(),
+        );
         let t: Table = text.parse().unwrap();
         assert!(t.get("workspace").is_none());
         assert_eq!(t["dependencies"]["b"]["path"].as_str(), Some("/p/b"));
@@ -465,9 +539,16 @@ mod tests {
         }
         fs::write(
             lib.join("Cargo.toml"),
-            "[package]\nname = \"gitlib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            "[package]\nname = \"gitlib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nhelper = { path = \"helper\" }\n",
         )
         .unwrap();
+        fs::create_dir_all(lib.join("helper/src")).unwrap();
+        fs::write(
+            lib.join("helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(lib.join("helper/src/lib.rs"), "").unwrap();
         fs::write(lib.join("Yawn.toml"), "").unwrap();
         fs::write(lib.join("src/lib.rs"), "yawn::rsx_modules!();\npub use crate::card::Card;\n")
             .unwrap();
@@ -507,6 +588,9 @@ mod tests {
         assert!(!copy.join(".git").exists());
         let copied = fs::read_to_string(copy.join("Cargo.toml")).unwrap();
         assert!(!copied.contains("[workspace]"), "{copied}");
+        // the sibling crate of the repository is asked from the repository, not from beside the copy
+        let t: Table = copied.parse().unwrap();
+        assert_eq!(t["dependencies"]["helper"]["git"].as_str(), Some(url.as_str()), "{copied}");
         crate::project::compile_project_with(&app, false).unwrap();
         assert!(copy.join(".yawn/rsx/card.rs").is_file());
         let main = fs::read_to_string(app.join(".yawn/client.rs")).unwrap();
@@ -514,6 +598,36 @@ mod tests {
         let manifest = fs::read_to_string(app.join(".yawn/Cargo.toml")).unwrap();
         assert!(manifest.contains(".yawn/libs/gitlib-0.1.0"), "{manifest}");
         assert!(!manifest.contains("git = "), "{manifest}");
+        let resolved =
+            std::process::Command::new(std::env::var_os("CARGO").unwrap_or("cargo".into()))
+                .args(["metadata", "--format-version", "1", "--manifest-path"])
+                .arg(app.join(".yawn/Cargo.toml"))
+                .output()
+                .unwrap();
+        assert!(resolved.status.success(), "{}", String::from_utf8_lossy(&resolved.stderr));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_path_within_a_git_repository_names_the_repository_in_the_copy() {
+        let repo = std::env::temp_dir().join(format!("yawn-vendor-git-{}", std::process::id()));
+        for name in ["web", "image"] {
+            fs::create_dir_all(repo.join(name)).unwrap();
+        }
+        let git = HashMap::from([(
+            repo.join("web"),
+            "git+https://example.com/yawn?branch=a%2Fb#0123".to_string(),
+        )]);
+        let manifest = "[package]\nname = \"image\"\n[dependencies]\nyawn-web = { path = \"../web\", version = \"0.3\" }\n[target.'cfg(unix)'.dependencies]\nweb = { path = \"../web\", package = \"yawn-web\", features = [\"http\"] }\n";
+        let text = standalone(manifest, &[], &repo.join("image"), &git);
+        fs::remove_dir_all(&repo).unwrap();
+        let t: Table = text.parse().unwrap();
+        for dep in
+            [&t["dependencies"]["yawn-web"], &t["target"]["cfg(unix)"]["dependencies"]["web"]]
+        {
+            assert_eq!(dep["git"].as_str(), Some("https://example.com/yawn"), "{text}");
+            assert_eq!(dep["branch"].as_str(), Some("a/b"), "{text}");
+            assert!(dep.get("path").is_none(), "{text}");
+        }
     }
 }
