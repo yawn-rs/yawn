@@ -301,6 +301,27 @@ pub fn untracked<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` once, when what the enclosing component, branch or row builds is in the document, so
+/// elements can be measured, focused or handed to a script. Skipped if that is gone before then.
+/// Does nothing on the server. For what has to be undone, see [`on_cleanup`].
+///
+/// ```ignore
+/// let input = node_ref();
+/// on_mount(move || input.focus());
+/// <view><input ref={input} /></view>
+/// ```
+pub fn on_mount(f: impl FnOnce() + 'static) {
+    let alive = std::rc::Rc::new(std::cell::Cell::new(true));
+    let gone = alive.clone();
+    on_cleanup(move || gone.set(false));
+    // a timer fires once what is being built is in the document
+    super::timer::after(0, move || {
+        if alive.get() {
+            f();
+        }
+    });
+}
+
 /// Runs `f` when the enclosing component, branch or row is disposed or the effect re-runs
 #[track_caller]
 pub fn on_cleanup(f: impl FnOnce() + 'static) {
