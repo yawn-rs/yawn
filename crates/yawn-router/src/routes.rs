@@ -300,15 +300,19 @@ impl Arena {
     }
 
     pub fn resolve(&self, path: &[String]) -> Matched {
-        match self.walk(&self.roots, path) {
+        // a `not_found` page is only for what no route matches, wherever either is declared
+        match self.walk(&self.roots, path, false).or_else(|| self.walk(&self.roots, path, true)) {
             Some((chain, params)) => Matched { chain, params },
             None => Matched::default(),
         }
     }
 
-    fn walk(&self, ids: &[usize], path: &[String]) -> Option<(Vec<usize>, Params)> {
+    fn walk(&self, ids: &[usize], path: &[String], missing: bool) -> Option<(Vec<usize>, Params)> {
         for &id in ids {
             let node = &self.nodes[id];
+            if node.missing && !missing {
+                continue;
+            }
             let Some((used, mut params)) = node.pattern.match_prefix(path) else {
                 continue;
             };
@@ -316,7 +320,7 @@ impl Arena {
                 None if used == path.len() => return Some((vec![id], params)),
                 None => {}
                 Some(kids) => {
-                    if let Some((mut chain, more)) = self.walk(kids, &path[used..]) {
+                    if let Some((mut chain, more)) = self.walk(kids, &path[used..], missing) {
                         chain.insert(0, id);
                         params.extend(more);
                         return Some((chain, params));
@@ -377,6 +381,14 @@ mod tests {
         assert_eq!(resolve(Routes::new().at::<P>("/a"), "/b"), (vec![], vec![]));
         assert_eq!(resolve(Routes::new().at::<P>("/a"), "/a/").0, [0]);
         assert_eq!(resolve(Routes::new().at::<P>("/a"), "/a/b").0, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_layouts_not_found_does_not_hide_the_routes_beside_it() {
+        let r =
+            || Routes::new().layout::<P>("", |r| r.at::<P>("/").not_found::<P>()).at::<P>("/about");
+        assert_eq!(resolve(r(), "/about").0.len(), 1);
+        assert_eq!(resolve(r(), "/nope").0.len(), 2, "still the not found page in its layout");
     }
 
     #[test]
