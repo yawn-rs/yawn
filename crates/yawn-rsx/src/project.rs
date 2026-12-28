@@ -106,7 +106,15 @@ fn server_mod(root: &Path) -> String {
 /// Windows too, so the generated code reads the same everywhere
 pub(crate) fn slashed(p: &Path) -> String {
     let s = p.to_string_lossy();
-    if cfg!(windows) { s.replace('\\', "/") } else { s.into_owned() }
+    if !cfg!(windows) {
+        return s.into_owned();
+    }
+    let s = s.replace('\\', "/");
+    // `canonicalize` answers `\\?\C:\...` there, which Cargo does not read in a manifest
+    match s.strip_prefix("//?/") {
+        Some(rest) if !rest.starts_with("UNC/") => rest.to_string(),
+        _ => s,
+    }
 }
 
 fn path_mod(root: &Path, line: &str) -> String {
