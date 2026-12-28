@@ -113,7 +113,7 @@ fn answer(open: Vec<(String, Pending)>) -> Vec<(String, Option<String>)> {
 const LOADER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn poll_once_all(all: impl Future<Output = ()>) {
-    let mut all = Box::pin(all);
+    let mut all = std::pin::pin!(all);
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let _ = all.as_mut().poll(&mut cx);
 }
