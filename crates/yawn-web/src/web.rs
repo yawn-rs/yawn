@@ -224,17 +224,50 @@ fn tag_name(rest: &str) -> &str {
 fn svg_only(tag: &str) -> bool {
     matches!(
         tag,
-        "g" | "defs" | "linearGradient" | "radialGradient" | "stop" | "path" | "line" | "polyline" | "polygon" | "circle" | "ellipse" | "rect"
-            | "text" | "tspan" | "textPath" | "use" | "symbol" | "clipPath" | "mask" | "pattern" | "filter" | "marker" | "foreignObject" | "desc"
-            | "feBlend" | "feColorMatrix" | "feComposite" | "feDropShadow" | "feFlood" | "feGaussianBlur" | "feMerge" | "feMergeNode" | "feOffset" | "animate"
-            | "animateTransform" | "set"
+        "g" | "defs"
+            | "linearGradient"
+            | "radialGradient"
+            | "stop"
+            | "path"
+            | "line"
+            | "polyline"
+            | "polygon"
+            | "circle"
+            | "ellipse"
+            | "rect"
+            | "text"
+            | "tspan"
+            | "textPath"
+            | "use"
+            | "symbol"
+            | "clipPath"
+            | "mask"
+            | "pattern"
+            | "filter"
+            | "marker"
+            | "foreignObject"
+            | "desc"
+            | "feBlend"
+            | "feColorMatrix"
+            | "feComposite"
+            | "feDropShadow"
+            | "feFlood"
+            | "feGaussianBlur"
+            | "feMerge"
+            | "feMergeNode"
+            | "feOffset"
+            | "animate"
+            | "animateTransform"
+            | "set"
     )
 }
 
 impl Backend for WebBackend {
     fn create_element(&mut self, tag: &str) -> NodeId {
         let el = if tag == "svg" || svg_only(tag) {
-            self.doc.create_element_ns("http://www.w3.org/2000/svg", intern(tag)).expect("create_element_ns")
+            self.doc
+                .create_element_ns("http://www.w3.org/2000/svg", intern(tag))
+                .expect("create_element_ns")
         } else {
             self.doc.create_element(intern(tag)).expect("create_element")
         };

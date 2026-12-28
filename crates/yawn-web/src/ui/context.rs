@@ -539,8 +539,9 @@ pub fn preload_route(url: &str, then: impl FnOnce(Option<String>) + 'static) {
             };
             let redirect = match crate::dom::fetch_bytes(req).await {
                 Ok(res) if (200..300).contains(&res.status) => {
-                    match yawn_bits::from_slice::<(Option<String>, Vec<(String, String)>)>(&res.body)
-                    {
+                    match yawn_bits::from_slice::<(Option<String>, Vec<(String, String)>)>(
+                        &res.body,
+                    ) {
                         Ok((redirect, entries)) => {
                             if INVALIDATION_GEN.with(|g| g.get()) == epoch {
                                 for (name, text) in entries {

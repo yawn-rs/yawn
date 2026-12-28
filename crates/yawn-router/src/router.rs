@@ -124,8 +124,7 @@ impl State {
             .collect();
         let on_ready = Rc::new(RefCell::new(on_ready));
         let commit = {
-            let (st, url, needed, on_ready) =
-                (self.clone(), url.to_string(), needed, on_ready);
+            let (st, url, needed, on_ready) = (self.clone(), url.to_string(), needed, on_ready);
             move |redirect: Option<String>| {
                 if st.nav.get() != ticket {
                     return;

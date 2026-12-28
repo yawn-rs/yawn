@@ -309,10 +309,7 @@ pub fn render_with<C: Component>(request: Request, make: impl Fn() -> C) -> Page
         p.borrow_mut()
             .as_mut()
             .map(|p| {
-                std::mem::take(&mut p.done)
-                    .into_iter()
-                    .filter_map(|(k, v)| Some((k, v?)))
-                    .collect()
+                std::mem::take(&mut p.done).into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
             })
             .unwrap_or_default()
     });
