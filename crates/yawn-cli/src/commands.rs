@@ -1,8 +1,9 @@
-use crate::cli::DevArgs;
-use crate::dev::{DevSource, project::Project};
+use crate::cli::{DevArgs, Target};
+use crate::dev::{DevSource, desktop::DesktopSource, project::Project};
 use crate::env::{Caps, EnvInfo};
 use crate::error::CliError;
 use crate::event::Level;
+use crate::pipeline::EventSource;
 use crate::session::Session;
 
 pub fn info(caps: &Caps, color: bool, json: bool) -> Result<(), CliError> {
@@ -40,11 +41,16 @@ pub fn info(caps: &Caps, color: bool, json: bool) -> Result<(), CliError> {
 pub fn dev_session(args: &DevArgs, level: Level) -> Result<Session, CliError> {
     let cwd = std::env::current_dir()?;
     let project = Project::detect(&cwd)?;
-    Ok(Session {
-        title: format!("dev · {}", project.display_name()),
-        source: Box::new(DevSource { project, port: args.port }),
-        level,
-    })
+    let title = format!("dev · {}", project.display_name());
+    let source: Box<dyn EventSource> = match args.target {
+        Target::Web => Box::new(DevSource { project, port: args.port }),
+        Target::Desktop if args.port.is_some() => {
+            return Err(CliError::new("--port has no meaning with --target desktop")
+                .hint("a desktop window has no server"));
+        }
+        Target::Desktop => Box::new(DesktopSource { project }),
+    };
+    Ok(Session { title, source, level })
 }
 
 /// `yawn rsx`: compiles the project's `.rsx` files and prints rustc-style errors

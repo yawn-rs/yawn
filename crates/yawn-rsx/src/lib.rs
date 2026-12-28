@@ -50,6 +50,8 @@ pub struct Compiled {
     pub css: String,
     /// Whether the file declares server functions, so that its module has `__yawn_server_fns`
     pub server_fns: bool,
+    /// Where the `js { }` constructs are in the source
+    pub js: Vec<std::ops::Range<usize>>,
 }
 
 /// The CSS of a `<style>` block: what is written in it for `css`, what `grass` makes of it for
@@ -117,6 +119,20 @@ pub fn style_warnings(source: &str, path: &str) -> Vec<Diagnostic> {
     out
 }
 
+/// What a desktop window leaves out of a file: there is no JavaScript in it
+pub fn desktop_warnings(source: &str, path: &str) -> Vec<Diagnostic> {
+    let mut js = compile(source, path).map(|c| c.js).unwrap_or_default();
+    js.sort_by_key(|s| s.start);
+    js.dedup();
+    js.into_iter()
+        .map(|at| {
+            Diagnostic::new("this `js` block does nothing on the desktop", at)
+                .label("needs a browser")
+                .help("a desktop window runs Rust only; write it in Rust, or keep it for the browser with `if !yawn::ui::host::is_desktop()`")
+        })
+        .collect()
+}
+
 /// Compiles the text of one `.rsx` file
 pub fn compile(source: &str, path: &str) -> Result<Compiled, Diagnostic> {
     compile_with(source, path, &codegen::Registry::new())
@@ -130,7 +146,7 @@ pub fn compile_with(
     known: &codegen::Registry,
 ) -> Result<Compiled, Diagnostic> {
     let file = parser::parse(source)?;
-    let (rust, map) = codegen::generate(source, &file, path, known)?;
+    let (rust, map, js) = codegen::generate(source, &file, path, known)?;
     let mut css = String::new();
     for item in &file.items {
         if let ast::Item::Component(c) = item
@@ -142,5 +158,5 @@ pub fn compile_with(
         }
     }
     let server_fns = file.items.iter().any(|i| matches!(i, ast::Item::ServerFn(_)));
-    Ok(Compiled { rust, map, css, server_fns })
+    Ok(Compiled { rust, map, css, server_fns, js })
 }

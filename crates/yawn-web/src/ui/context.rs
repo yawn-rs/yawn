@@ -60,7 +60,7 @@ fn spawn_guard() -> (Rc<Cell<bool>>, Option<Scope>) {
     (alive, ambient::capture_owner())
 }
 
-/// Runs `future` in the browser and hands what it returns to `then`, inside the component, effect
+/// Runs `future` in the browser or the desktop window and hands what it returns to `then`, inside the component, effect
 /// or event handler that called this
 pub fn spawn<T: 'static>(
     future: impl Future<Output = T> + 'static,
@@ -75,8 +75,13 @@ pub fn spawn<T: 'static>(
         }
     });
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (future, then, alive, owner);
+    if let Some(host) = super::host::current() {
+        host.spawn(Box::pin(async move {
+            let out = future.await;
+            if alive.get() {
+                ambient::run_in_owner(owner, || then(out));
+            }
+        }));
     }
 }
 
@@ -539,8 +544,9 @@ pub fn preload_route(url: &str, then: impl FnOnce(Option<String>) + 'static) {
             };
             let redirect = match crate::dom::fetch_bytes(req).await {
                 Ok(res) if (200..300).contains(&res.status) => {
-                    match yawn_bits::from_slice::<(Option<String>, Vec<(String, String)>)>(&res.body)
-                    {
+                    match yawn_bits::from_slice::<(Option<String>, Vec<(String, String)>)>(
+                        &res.body,
+                    ) {
                         Ok((redirect, entries)) => {
                             if INVALIDATION_GEN.with(|g| g.get()) == epoch {
                                 for (name, text) in entries {
@@ -573,6 +579,15 @@ where
 {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if super::host::is_desktop() {
+            let out = signal_always(None);
+            spawn(server(), move |text| {
+                if text.is_some() {
+                    out.set(text);
+                }
+            });
+            return out;
+        }
         let text = super::ssr::fetched(name, || Box::pin(server())).flatten();
         if let Some(text) = &text {
             if url.starts_with("fn:") {

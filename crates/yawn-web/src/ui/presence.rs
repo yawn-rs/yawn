@@ -9,8 +9,26 @@ pub fn presence(open: Sig<bool>, ms: i32) -> Sig<bool> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = ms;
-        open
+        use crate::ui::signals::{effect, signal};
+        if !crate::ui::host::is_desktop() {
+            return open;
+        }
+        let shown = signal(open.get());
+        let turn = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        effect(move || {
+            turn.set(turn.get().wrapping_add(1));
+            if open.get() {
+                shown.set(true);
+            } else if shown.peek() {
+                let (turn, mine) = (turn.clone(), turn.get());
+                crate::task::after(ms, move || {
+                    if turn.get() == mine {
+                        shown.set(false);
+                    }
+                });
+            }
+        });
+        shown
     }
 }
 

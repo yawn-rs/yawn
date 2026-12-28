@@ -89,6 +89,10 @@ pub struct BuildArgs {
     /// `src/routes/` without parameters, plus `[build] prerender` in Yawn.toml
     #[arg(long = "static")]
     pub static_site: bool,
+    /// What to build: the web server with its client, or a desktop program for this system (written
+    /// to `dist/desktop`)
+    #[arg(long, value_enum, default_value_t = Target::Web, conflicts_with = "static_site")]
+    pub target: Target,
 }
 
 #[derive(Args, Debug)]
@@ -96,6 +100,15 @@ pub struct DevArgs {
     /// Port to serve on
     #[arg(long, short, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
     pub port: Option<u16>,
+    /// Where the application runs: a browser or a window of its own
+    #[arg(long, value_enum, default_value_t = Target::Web)]
+    pub target: Target,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Web,
+    Desktop,
 }
 
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
@@ -152,6 +165,17 @@ mod tests {
         let c = parse(&["info"]).unwrap();
         assert_eq!(c.global.level, Level::Info);
         assert_eq!(c.global.color, ColorChoice::Auto);
+    }
+
+    #[test]
+    fn dev_runs_in_the_browser_unless_told_otherwise() {
+        let target = |args: &[&str]| match parse(args).unwrap().command {
+            Some(Command::Dev(d)) => d.target,
+            _ => panic!(),
+        };
+        assert_eq!(target(&["dev"]), Target::Web);
+        assert_eq!(target(&["dev", "--target", "desktop"]), Target::Desktop);
+        assert!(parse(&["dev", "--target", "phone"]).is_err());
     }
 
     #[test]

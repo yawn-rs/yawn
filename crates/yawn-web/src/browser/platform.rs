@@ -58,7 +58,9 @@ pub fn spawn(future: impl std::future::Future<Output = ()> + 'static) {
     #[cfg(target_arch = "wasm32")]
     crate::dom::spawn_local(future);
     #[cfg(not(target_arch = "wasm32"))]
-    drop(future);
+    if let Some(host) = crate::ui::host::current() {
+        host.spawn(Box::pin(future));
+    }
 }
 
 /// Seconds since 1970-01-01 UTC, by the clock of the page (or of the server)
