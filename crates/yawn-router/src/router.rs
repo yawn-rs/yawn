@@ -378,8 +378,8 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
         }
         if let Some(node) = chain.last().map(|id| &arena.nodes[*id])
             && !node.missing
-            // a catch-all matches every missing file too
-            && !(node.catch_all() && names_a_file(&state().location.get().path))
+            // a parameter matches every missing file too
+            && !(node.ends_in_a_parameter() && names_a_file(&state().location.get().path))
         {
             yawn::ui::ssr::routed();
         }
@@ -400,7 +400,8 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
     view
 }
 
-/// Whether the last segment of `path` ends like a file a browser or a crawler asks for
+/// Whether the last segment of `path` is a hidden file or ends like a file a browser or a crawler
+/// asks for
 #[cfg(not(target_arch = "wasm32"))]
 fn names_a_file(path: &str) -> bool {
     const EXTENSIONS: [&str; 31] = [
@@ -436,10 +437,11 @@ fn names_a_file(path: &str) -> bool {
         "xml",
         "zip",
     ];
-    path.rsplit('/')
-        .next()
-        .and_then(|last| last.rsplit_once('.'))
-        .is_some_and(|(_, ext)| EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+    let last = path.rsplit('/').next().unwrap_or_default();
+    last.starts_with('.')
+        || last
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

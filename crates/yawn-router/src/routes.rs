@@ -267,8 +267,8 @@ pub(crate) struct Node {
 
 impl Node {
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn catch_all(&self) -> bool {
-        matches!(self.pattern.segs.last(), Some(Seg::Splat(_)))
+    pub fn ends_in_a_parameter(&self) -> bool {
+        matches!(self.pattern.segs.last(), Some(Seg::Param(_) | Seg::Splat(_)))
     }
 }
 

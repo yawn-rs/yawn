@@ -424,4 +424,7 @@ fn an_address_with_a_dot_is_a_page_when_a_route_says_so() {
     assert!(routed("/docs/v1.2"));
     assert!(!routed("/docs/missing.png"), "a catch-all does not stand in for a file");
     assert!(!routed("/missing.png"));
+    for file in ["/users/robots.txt", "/users/favicon.png", "/users/.env"] {
+        assert!(!routed(file), "a parameter does not stand in for a file: {file}");
+    }
 }
