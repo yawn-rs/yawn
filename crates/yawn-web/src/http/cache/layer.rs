@@ -89,14 +89,18 @@ fn shareable(res: &AxumResponse) -> bool {
         let values = res.headers().get_all(name).iter().filter_map(|v| v.to_str().ok());
         values.flat_map(|v| v.split(',')).map(|v| v.trim().to_ascii_lowercase()).collect::<Vec<_>>()
     };
-    let forbidden = listed(header::CACHE_CONTROL).iter().any(|d| {
-        matches!(d.split('=').next(), Some("private" | "no-store" | "no-cache"))
-    });
+    let forbidden = listed(header::CACHE_CONTROL)
+        .iter()
+        .any(|d| matches!(d.split('=').next(), Some("private" | "no-store" | "no-cache")));
     // the key has these, or a request that sends them is not served from the cache
     let varies_by_more = listed(header::VARY).iter().any(|name| {
         !matches!(
             name.as_str(),
-            "" | "accept" | "accept-encoding" | "accept-language" | "host" | "cookie"
+            "" | "accept"
+                | "accept-encoding"
+                | "accept-language"
+                | "host"
+                | "cookie"
                 | "authorization"
         )
     });

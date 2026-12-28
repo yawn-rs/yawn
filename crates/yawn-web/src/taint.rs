@@ -365,10 +365,14 @@ mod lift_rt {
             },
             move |text| {
                 drop(pending);
+                if text.is_some() {
+                    scope.arrived.set(true);
+                }
                 // a failure is kept too, so that building again does not ask again
                 scope.values.borrow_mut().insert(cache_key, text);
-                // the last answer builds the route once, with everything there
-                if scope.pending.get() == 0 {
+                // the last answer builds the route once, with everything there. With nothing
+                // new it is left alone: building it again would only lose what is on screen
+                if scope.pending.get() == 0 && scope.arrived.take() {
                     scope.version.update(|v| *v += 1);
                 }
             },
@@ -407,6 +411,8 @@ pub struct LiftScope {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pending: std::rc::Rc<std::cell::Cell<u32>>,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    arrived: std::rc::Rc<std::cell::Cell<bool>>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     values: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Option<String>>>>,
 }
 
@@ -416,6 +422,7 @@ impl LiftScope {
         LiftScope {
             version: crate::ui::signal(0),
             pending: Default::default(),
+            arrived: Default::default(),
             values: Default::default(),
         }
     }

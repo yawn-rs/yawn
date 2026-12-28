@@ -49,8 +49,16 @@ fn slot(tag: &Tag) -> Option<(&'static str, String)> {
             let single = name.starts_with("twitter:")
                 || matches!(
                     name.as_str(),
-                    "description" | "robots" | "keywords" | "viewport" | "theme-color"
-                        | "og:title" | "og:description" | "og:url" | "og:type" | "og:site_name"
+                    "description"
+                        | "robots"
+                        | "keywords"
+                        | "viewport"
+                        | "theme-color"
+                        | "og:title"
+                        | "og:description"
+                        | "og:url"
+                        | "og:type"
+                        | "og:site_name"
                 );
             single.then_some((key, name))
         }
