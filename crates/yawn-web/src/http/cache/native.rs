@@ -199,8 +199,15 @@ fn cacheable(req: &RequestBuilder, cache: &Cache) -> bool {
             || !req.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("authorization")))
 }
 
+/// Drops what is kept under `key`
+#[cfg(feature = "server")]
+pub(super) fn forget(key: &str) {
+    store().remove(key);
+}
+
 fn storable(res: &Response) -> bool {
-    res.ok() && res.header("set-cookie").is_none()
+    // a part of a body is not the body
+    res.ok() && res.status != 206 && res.header("set-cookie").is_none()
 }
 
 /// A status that says the upstream could not answer now, not that what it answered before is gone

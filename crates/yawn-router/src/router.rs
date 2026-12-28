@@ -44,7 +44,7 @@ impl State {
     fn plan_preload(
         &self,
         url: &str,
-    ) -> (Matched, Location, Vec<(&'static str, Option<PreloadFn>)>) {
+    ) -> (Matched, Location, Vec<(&'static str, Option<PreloadFn>)>, bool) {
         let path_end = url.find(['?', '#']).unwrap_or(url.len());
         let (path, rest) = url.split_at(path_end);
         let stripped = match path.strip_prefix(&self.base) {
@@ -56,14 +56,17 @@ impl State {
         let target = self.arena.resolve(&location.segments());
         let current = self.matched.peek();
         let mut needed = Vec::new();
+        // whether a route about to be built has something only the server can decide
+        let mut ask = false;
         for (depth, id) in target.chain.iter().enumerate() {
             let unchanged = current.chain.get(depth) == Some(id) && current.params == target.params;
             if !unchanged {
                 let node = &self.arena.nodes[*id];
                 needed.push((node.key, node.preload));
+                ask |= node.server;
             }
         }
-        (target, location, needed)
+        (target, location, needed, ask)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -89,7 +92,7 @@ impl State {
 
     #[cfg(target_arch = "wasm32")]
     fn preload_for(&self, url: &str) {
-        let (target, location, needed) = self.plan_preload(url);
+        let (target, location, needed, _) = self.plan_preload(url);
         let aimed = Self::make_target(&target, &location);
         let mut any_cold_chunk = false;
         for (key, preload) in needed {
@@ -117,7 +120,7 @@ impl State {
         ticket: u64,
         on_ready: Option<Box<dyn FnOnce()>>,
     ) {
-        let (target, location, needed) = self.plan_preload(url);
+        let (target, location, needed, ask) = self.plan_preload(url);
         let pending_chunks: Vec<&'static str> = needed
             .iter()
             .filter_map(|&(key, _)| (!yawn::dom::split_ready(key)).then_some(key))
@@ -195,7 +198,7 @@ impl State {
                 }
             }
         };
-        if pending_chunks.is_empty() {
+        if pending_chunks.is_empty() && !ask {
             commit(None);
             return;
         }
@@ -321,19 +324,45 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
                         return;
                     }
                 }
-                let _ = (&raw, &base_check);
                 let now = history.current();
                 // changes come from outside the runtime too (back button)
                 #[cfg(target_arch = "wasm32")]
-                if transitions && !pushing.get() {
-                    let (alive, born) = (alive.clone(), ui::runtime_id());
-                    return yawn::dom::with_view_transition(move || {
-                        if alive.get() && ui::runtime_id() == born {
+                if !pushing.get() {
+                    let url = now.url();
+                    let asked = CURRENT.with(|c| c.borrow().clone()).filter(|st| {
+                        let ask = Cell::new(false);
+                        ui::run(|| ask.set(st.plan_preload(&url).3));
+                        ask.get()
+                    });
+                    let full = asked.map(|st| with_base(&st.base, &url));
+                    let (alive, born, history) = (alive.clone(), ui::runtime_id(), history.clone());
+                    let current = move || {
+                        alive.get() && ui::runtime_id() == born && history.current().url() == url
+                    };
+                    let show = move || {
+                        if transitions {
+                            yawn::dom::with_view_transition(move || {
+                                if current() {
+                                    ui::run(|| location.set(now));
+                                }
+                            });
+                        } else if current() {
                             ui::run(|| location.set(now));
                         }
-                    });
+                    };
+                    match full {
+                        // only the server can say whether this page may show
+                        Some(full) => yawn::data::preload_route(&full.clone(), move |to| match to
+                            .filter(|to| *to != full)
+                        {
+                            Some(to) => yawn::dom::assign_url(&to),
+                            None => show(),
+                        }),
+                        None => show(),
+                    }
+                    return;
                 }
-                let _ = &pushing;
+                let _ = (&raw, &base_check, &pushing, transitions);
                 ui::run(|| location.set(now));
             }
         }));
@@ -378,8 +407,8 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
         }
         if let Some(node) = chain.last().map(|id| &arena.nodes[*id])
             && !node.missing
-            // a catch-all matches every missing file too
-            && !(node.catch_all() && names_a_file(&state().location.get().path))
+            // a parameter matches every missing file too
+            && !(node.ends_in_a_parameter() && names_a_file(&state().location.get().path))
         {
             yawn::ui::ssr::routed();
         }
@@ -400,7 +429,8 @@ pub fn render_with(routes: Routes, history: Rc<dyn History>) -> View {
     view
 }
 
-/// Whether the last segment of `path` ends like a file a browser or a crawler asks for
+/// Whether the last segment of `path` is a hidden file or ends like a file a browser or a crawler
+/// asks for
 #[cfg(not(target_arch = "wasm32"))]
 fn names_a_file(path: &str) -> bool {
     const EXTENSIONS: [&str; 31] = [
@@ -436,10 +466,11 @@ fn names_a_file(path: &str) -> bool {
         "xml",
         "zip",
     ];
-    path.rsplit('/')
-        .next()
-        .and_then(|last| last.rsplit_once('.'))
-        .is_some_and(|(_, ext)| EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+    let last = path.rsplit('/').next().unwrap_or_default();
+    last.starts_with('.')
+        || last
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

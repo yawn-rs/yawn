@@ -34,6 +34,7 @@ struct Reply {
     headers: Vec<(String, String)>,
     base: String,
     routed: bool,
+    lifted: Vec<(String, String)>,
 }
 
 thread_local! {
@@ -116,6 +117,16 @@ fn poll_once_all(all: impl Future<Output = ()>) {
     let mut all = std::pin::pin!(all);
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let _ = all.as_mut().poll(&mut cx);
+}
+
+/// What starts the name of a lifted value among the entries of a preload answer
+#[doc(hidden)]
+pub const LIFTED: &str = "\u{1}lift:";
+
+/// A value lifted out of a component, which a navigation in the browser asks for ahead of time
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn lifted(key: &str, json: &str) {
+    REPLY.with(|r| r.borrow_mut().lifted.push((key.to_string(), json.to_string())));
 }
 
 /// Says that the address being rendered is a page. A router calls it for a route it matched; an
@@ -220,6 +231,8 @@ pub struct Page {
     /// Whether a router matched the address to a page, which decides about one that looks like a
     /// file (see [`routed`])
     pub routed: bool,
+    /// The values lifted out of the components of the page, by their keys
+    pub lifted: Vec<(String, String)>,
 }
 
 struct Scope(Option<Request>, bool);
@@ -270,6 +283,7 @@ fn build<C: Component>(root: C) -> Page {
         headers: reply.headers,
         prefetched: HashMap::new(),
         routed: reply.routed,
+        lifted: reply.lifted,
     }
 }
 

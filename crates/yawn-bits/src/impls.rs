@@ -262,7 +262,7 @@ impl<T: Bits> Bits for Vec<T> {
         T::put_slice(self, w);
     }
     fn get(r: &mut Reader) -> Self {
-        let n = r.len(1);
+        let n = if std::mem::size_of::<T>() == 0 { r.empty_len() } else { r.len(1) };
         if !r.enter() {
             return Vec::new();
         }

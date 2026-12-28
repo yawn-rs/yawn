@@ -1152,6 +1152,22 @@ fn compile_own(
         // the route table lives in the `routes` module, so using it's an explicit import
         let mod_rs = out.join("routes").join("mod.rs");
         if let Some((_, text)) = folder_files.iter_mut().find(|(p, _)| *p == mod_rs) {
+            let mut roots = vec![root.to_path_buf()];
+            roots.extend(libraries(root));
+            let server = crate::server_routes::find(&roots);
+            for route in &mut route_files {
+                let file = root.join("src");
+                route.server = server.iter().any(|(path, name)| {
+                    *name == route.component
+                        && path.strip_prefix(&file).is_ok_and(|p| {
+                            crate::routes::analyze(
+                                crate::project::slashed(p).trim_end_matches(".rsx"),
+                                name,
+                            )
+                            .is_ok_and(|r| r.module == route.module)
+                        })
+                });
+            }
             text.push_str(&crate::routes::table(&route_files));
         }
     }

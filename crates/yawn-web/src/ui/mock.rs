@@ -85,6 +85,11 @@ impl MockDom {
     }
 
     fn write_html(&self, id: NodeId, comments: bool, out: &mut String) {
+        self.write_node(id, comments, None, out)
+    }
+
+    /// `chosen` is the value of the `<select>` the node is in: the option that has it is selected
+    fn write_node(&self, id: NodeId, comments: bool, chosen: Option<&str>, out: &mut String) {
         let n = self.raw(id);
         match &n.kind {
             Kind::Text(t) => {
@@ -98,7 +103,31 @@ impl MockDom {
             Kind::Element { tag, attrs, props } => {
                 out.push('<');
                 out.push_str(tag);
-                for (k, v) in attrs {
+                // what a form control shows is a property: a page without scripts has only the
+                // attribute to show it by
+                let mut shown: Vec<(&str, &str)> = Vec::new();
+                if tag == "input"
+                    && let Some(value) = props.get("value")
+                {
+                    shown.push(("value", value));
+                }
+                for flag in ["checked", "selected", "disabled"] {
+                    if props.get(flag).is_some_and(|v| !v.is_empty()) {
+                        shown.push((flag, ""));
+                    }
+                }
+                if tag == "option"
+                    && !props.contains_key("selected")
+                    && let Some(chosen) = chosen
+                    && attrs.iter().any(|(k, v)| k == "value" && v == chosen)
+                {
+                    shown.push(("selected", ""));
+                }
+                let kept = attrs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .filter(|(k, _)| !shown.iter().any(|(s, _)| s == k));
+                for (k, v) in kept.chain(shown.iter().copied()) {
                     if v.is_empty() {
                         out.push_str(&format!(" {k}"));
                     } else {
@@ -129,6 +158,16 @@ impl MockDom {
                 }
                 if let Some(inner) = props.get("innerHTML") {
                     out.push_str(inner);
+                } else if tag == "textarea"
+                    && let Some(value) = props.get("value")
+                {
+                    // the parser drops a line break that comes first
+                    if value.starts_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(
+                        &value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
+                    );
                 } else if is_raw_text(tag) {
                     // entities and comments mean nothing in here: it is the text as it is
                     let text: String = n
@@ -144,8 +183,13 @@ impl MockDom {
                         .any(|(k, v)| k == "type" && v.to_ascii_lowercase().contains("json"));
                     out.push_str(&raw_text(tag, json, &text));
                 } else {
+                    let chosen = if tag == "select" {
+                        props.get("value").map(String::as_str)
+                    } else {
+                        chosen
+                    };
                     for c in &n.children {
-                        self.write_html(*c, comments, out);
+                        self.write_node(*c, comments, chosen, out);
                     }
                 }
                 out.push_str(&format!("</{tag}>"));
@@ -688,6 +732,44 @@ mod raw_text_tests {
         assert_eq!(
             raw_text("style", false, "a::after{content:'</style>'}"),
             "a::after{content:'<\\/style>'}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_html_shows_what_form_controls_were_given_as_properties() {
+        use crate::ui::{View, rt};
+        struct Form;
+        impl crate::ui::Component for Form {
+            fn render(self) -> View {
+                let form = rt::element("form");
+                let input = rt::element("input");
+                rt::bind_prop(input, "value", || "a \"b\"".to_string());
+                let check = rt::element("input");
+                rt::bind_prop(check, "checked", || true);
+                let text = rt::element("textarea");
+                rt::bind_prop(text, "value", || "<x>".to_string());
+                let select = rt::element("select");
+                rt::bind_prop(select, "value", || "2".to_string());
+                for n in ["1", "2"] {
+                    let option = rt::element("option");
+                    rt::attr(option, "value", n);
+                    rt::add(select, option);
+                }
+                for el in [input, check, text, select] {
+                    rt::add(form, el);
+                }
+                form.into()
+            }
+        }
+        assert_eq!(
+            mount(Form).html(),
+            "<form><input value=\"a &quot;b&quot;\"><input checked><textarea>&lt;x&gt;</textarea>\
+             <select><option value=\"1\"></option><option value=\"2\" selected></option></select></form>"
         );
     }
 }

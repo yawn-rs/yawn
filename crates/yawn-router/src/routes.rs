@@ -115,6 +115,7 @@ enum Entry {
         key: &'static str,
         preload: Option<PreloadFn>,
         missing: bool,
+        server: bool,
     },
     Layout {
         pattern: Pattern,
@@ -122,6 +123,7 @@ enum Entry {
         key: &'static str,
         children: Routes,
         preload: Option<PreloadFn>,
+        server: bool,
     },
 }
 
@@ -173,6 +175,7 @@ impl Routes {
             key,
             preload: None,
             missing: false,
+            server: false,
         });
         self
     }
@@ -191,6 +194,7 @@ impl Routes {
             key,
             children,
             preload: None,
+            server: false,
         });
         self
     }
@@ -230,6 +234,17 @@ impl Routes {
         self
     }
 
+    /// Says that the route added last has something only the server can decide: the router asks it
+    /// before a navigation shows the route
+    #[doc(hidden)]
+    pub fn server(mut self) -> Routes {
+        match self.entries.last_mut() {
+            Some(Entry::Page { server, .. }) | Some(Entry::Layout { server, .. }) => *server = true,
+            None => {}
+        }
+        self
+    }
+
     /// The page for paths nothing else matches (inside the layout it's declared in). The server
     /// answers with status 404 for it, unless the page sets another with `yawn::ui::ssr::status`.
     pub fn not_found<C: Component + Default + 'static>(self) -> Routes {
@@ -262,13 +277,15 @@ pub(crate) struct Node {
     /// The page declared with `not_found`
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub missing: bool,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub server: bool,
     children: Option<Vec<usize>>,
 }
 
 impl Node {
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn catch_all(&self) -> bool {
-        matches!(self.pattern.segs.last(), Some(Seg::Splat(_)))
+    pub fn ends_in_a_parameter(&self) -> bool {
+        matches!(self.pattern.segs.last(), Some(Seg::Param(_) | Seg::Splat(_)))
     }
 }
 
@@ -290,12 +307,20 @@ impl Arena {
         let mut ids = Vec::new();
         for e in routes.entries {
             let node = match e {
-                Entry::Page { pattern, entry, key, preload, missing } => {
-                    Node { pattern, entry, key, preload, missing, children: None }
+                Entry::Page { pattern, entry, key, preload, missing, server } => {
+                    Node { pattern, entry, key, preload, missing, server, children: None }
                 }
-                Entry::Layout { pattern, entry, key, children, preload } => {
+                Entry::Layout { pattern, entry, key, children, preload, server } => {
                     let kids = self.add_all(children);
-                    Node { pattern, entry, key, preload, missing: false, children: Some(kids) }
+                    Node {
+                        pattern,
+                        entry,
+                        key,
+                        preload,
+                        missing: false,
+                        server,
+                        children: Some(kids),
+                    }
                 }
             };
             self.nodes.push(node);

@@ -975,8 +975,10 @@ async fn preload_route(
     });
     match tokio::time::timeout(std::time::Duration::from_secs(4), job).await {
         Ok(Ok(page)) => {
-            let entries: Vec<(String, String)> =
+            let mut entries: Vec<(String, String)> =
                 page.prefetched.into_iter().filter(|(k, _)| !have.contains(k)).collect();
+            entries
+                .extend(page.lifted.into_iter().map(|(k, v)| (format!("{}{k}", ssr::LIFTED), v)));
             let bytes = yawn_bits::to_vec(&(page.location, entries));
             (
                 [
