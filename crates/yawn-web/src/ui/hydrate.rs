@@ -115,7 +115,10 @@ fn fill<R: Real>(
                     }
                 }
                 table[child.0 as usize] = Some(current.clone());
-                let raw = app.props(child).iter().any(|(name, _)| name == "innerHTML");
+                // the content of these comes from a property, not from nodes of the client
+                let raw = app.props(child).iter().any(|(name, _)| {
+                    name == "innerHTML" || (name == "value" && tag == "textarea")
+                });
                 if tag.eq_ignore_ascii_case("noscript") || super::mock::is_raw_text(&tag) {
                     // a browser that runs scripts reads what is inside as one text
                     real.clear(&current);
