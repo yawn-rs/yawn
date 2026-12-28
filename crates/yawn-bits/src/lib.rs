@@ -40,6 +40,13 @@ pub const MAX_DEPTH: u32 = 64;
 /// The most a collection reserves before its elements have actually been read
 const PREALLOC: usize = 1024;
 
+/// The elements of a zero-sized type in one list: they take no bytes, so nothing else bounds them
+const MAX_EMPTY: u64 = 1 << 20;
+
+/// What the lists of one message may hold in memory: this much, or [`GROWTH`] times its size
+const MIN_BUDGET: usize = 64 << 20;
+const GROWTH: usize = 64;
+
 const VERSION: u8 = 1;
 
 /// Why a message could not be read
@@ -99,6 +106,10 @@ pub trait Bits: Sized {
     fn get_vec(r: &mut Reader, n: usize) -> Vec<Self> {
         let mut out = Vec::with_capacity(n.min(PREALLOC));
         for _ in 0..n {
+            // a broken message still declares its length: stop instead of filling it with blanks
+            if r.failed() || !r.charge(std::mem::size_of::<Self>()) {
+                break;
+            }
             out.push(Self::get(r));
         }
         out
@@ -144,12 +155,15 @@ pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
     depth: u32,
+    /// The bytes of memory the lists may still take
+    budget: usize,
     err: Option<&'static str>,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
-        Reader { buf, pos: 0, depth: 0, err: None }
+        let budget = buf.len().saturating_mul(GROWTH).max(MIN_BUDGET);
+        Reader { buf, pos: 0, depth: 0, budget, err: None }
     }
 
     #[cold]
@@ -229,6 +243,30 @@ impl<'a> Reader<'a> {
     }
 
     /// Goes one level deeper; false (and a failed reader) past [`MAX_DEPTH`]
+    /// The length of a list whose elements are zero-sized
+    #[inline(never)]
+    fn empty_len(&mut self) -> usize {
+        let n = self.varint();
+        if n > MAX_EMPTY {
+            self.fail("too many elements");
+            return 0;
+        }
+        n as usize
+    }
+
+    fn charge(&mut self, bytes: usize) -> bool {
+        match self.budget.checked_sub(bytes) {
+            Some(left) => {
+                self.budget = left;
+                true
+            }
+            None => {
+                self.fail("too much to hold in memory");
+                false
+            }
+        }
+    }
+
     pub fn enter(&mut self) -> bool {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -311,4 +349,24 @@ pub fn get_value<T: Bits>(r: &mut Reader) -> T {
 #[doc(hidden)]
 pub fn finish(r: Reader) -> Result<(), Error> {
     r.done()
+}
+
+#[cfg(test)]
+mod limits {
+    use super::*;
+
+    #[test]
+    fn a_list_of_nothing_is_read_back() {
+        for n in [0, 1, 1000] {
+            let list = vec![(); n];
+            assert_eq!(from_slice::<Vec<()>>(&to_vec(&list)), Ok(list));
+        }
+    }
+
+    #[test]
+    fn a_length_the_message_does_not_carry_is_not_filled_in() {
+        let mut r = Reader::new(&[0; 8]);
+        let read = <(u8, u8, u8) as Bits>::get_vec(&mut r, 1_000_000);
+        assert!(read.len() <= 3, "{}", read.len());
+    }
 }
