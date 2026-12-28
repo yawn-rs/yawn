@@ -68,6 +68,8 @@ pub struct Cache {
     stamps: HashMap<PathBuf, (SystemTime, u64)>,
 }
 
+const PARSE_STACK: usize = 32 * 1024 * 1024;
+
 impl Snapshot {
     pub fn read(root: &Path, libs: &[PathBuf], cache: &mut Cache) -> Option<Self> {
         fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> Option<()> {
@@ -120,7 +122,10 @@ impl Snapshot {
             > = std::sync::Mutex::new(Some(Vec::with_capacity(to_parse.len())));
             std::thread::scope(|scope| {
                 for _ in 0..workers {
-                    scope.spawn(|| {
+                    // `syn` recurses once per level of nesting, and generated code nests deeply: a
+                    // long `else if` chain overflows the 2 MiB a thread gets by default
+                    let worker = std::thread::Builder::new().stack_size(PARSE_STACK);
+                    let spawned = worker.spawn_scoped(scope, || {
                         let mut local = Vec::new();
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -140,6 +145,9 @@ impl Snapshot {
                             vec.extend(local);
                         }
                     });
+                    if spawned.is_err() {
+                        *parsed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
                 }
             });
             let results = parsed.into_inner().unwrap_or_else(|e| e.into_inner())?;
@@ -244,6 +252,21 @@ mod tests {
             BTreeMap::from([(PathBuf::from("a.rs"), Arc::new(server_form(source).unwrap()))]),
         )
     }
+    #[test]
+    fn a_long_else_if_chain_does_not_overflow_the_parser() {
+        let root = std::env::temp_dir().join(format!("yawn-deep-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".yawn/rsx")).unwrap();
+        // the shape an `else if` chain of a view takes once compiled: one closure inside another
+        let open = "if x == 0 {} else { run(move || { ".repeat(150);
+        let close = " }) }".repeat(150);
+        let code = format!("fn f(x: u32) {{ __rt::text_lit(\"a\"); {open}{close} }}");
+        std::fs::write(root.join("src/deep.rs"), code).unwrap();
+        let read = Snapshot::read(&root, &[], &mut Cache::default());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.is_some());
+    }
+
     #[test]
     fn a_handler_is_not_a_change_of_what_the_server_renders() {
         let a = snapshot(
