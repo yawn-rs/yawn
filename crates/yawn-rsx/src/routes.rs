@@ -27,6 +27,8 @@ pub struct Route {
     pub component: String,
     /// The file has `pub fn preload(..)`: the data the route asks for before it is built
     pub preload: bool,
+    /// Something in it is decided on the server (see `server_routes`)
+    pub server: bool,
 }
 
 pub(crate) fn map_name(name: &str, is_dir: bool) -> Result<(String, Option<String>), String> {
@@ -112,13 +114,20 @@ pub fn analyze(stem: &str, component: &str) -> Result<Route, String> {
         "not_found" => Kind::NotFound,
         _ => Kind::Page(format!("/{}", seg.unwrap_or_default())),
     };
-    Ok(Route { module, kind, dirs: segs, component: component.to_string(), preload: false })
+    Ok(Route {
+        module,
+        kind,
+        dirs: segs,
+        component: component.to_string(),
+        preload: false,
+        server: false,
+    })
 }
 
 #[derive(Default)]
 struct Dir {
-    layout: Option<(String, Option<String>)>,
-    pages: Vec<(String, String, Option<String>, bool)>,
+    layout: Option<(String, Vec<String>)>,
+    pages: Vec<(String, String, Vec<String>, bool)>,
     dirs: BTreeMap<String, (Option<String>, Dir)>,
 }
 
@@ -192,39 +201,46 @@ pub fn table(routes: &[Route]) -> String {
             let seg = if m.starts_with("group_") { None } else { segs.next().cloned() };
             dir = &mut dir.dirs.entry(m.clone()).or_insert_with(|| (seg, Dir::default())).1;
         }
-        let preload = r.preload.then(|| format!("crate::{}::preload", r.module.join("::")));
+        // what follows the route in the table, one call to a line
+        let mut after: Vec<String> = Vec::new();
+        if r.preload {
+            after.push(format!(".preload(crate::{}::preload)", r.module.join("::")));
+        }
+        if r.server {
+            after.push(".server()".to_string());
+        }
         match &r.kind {
-            Kind::Layout => dir.layout = Some((path_of(&r.module, &r.component), preload)),
+            Kind::Layout => dir.layout = Some((path_of(&r.module, &r.component), after)),
             Kind::Page(p) => {
-                dir.pages.push((p.clone(), path_of(&r.module, &r.component), preload, false))
+                dir.pages.push((p.clone(), path_of(&r.module, &r.component), after, false))
             }
             Kind::NotFound => {
-                dir.pages.push(("/*".into(), path_of(&r.module, &r.component), preload, true))
+                dir.pages.push(("/*".into(), path_of(&r.module, &r.component), after, true))
             }
         }
     }
     fn scope(d: &Dir, prefix: &str, indent: usize, out: &mut String) {
         let pad = "    ".repeat(indent);
-        for (pattern, comp, preload, missing) in &d.pages {
+        for (pattern, comp, after, missing) in &d.pages {
             let method = if *missing { "not_found_at" } else { "at" };
             out.push_str(&format!(
                 "{pad}.{method}::<{comp}>({:?})\n",
                 format!("{prefix}{pattern}")
             ));
-            if let Some(f) = preload {
-                out.push_str(&format!("{pad}.preload({f})\n"));
+            for call in after {
+                out.push_str(&format!("{pad}{call}\n"));
             }
         }
         for (seg, sub) in d.dirs.values() {
             let prefix = format!("{prefix}/{}", seg.clone().unwrap_or_default());
             let prefix = prefix.trim_end_matches('/').to_string();
             match &sub.layout {
-                Some((l, preload)) => {
+                Some((l, after)) => {
                     out.push_str(&format!("{pad}.layout::<{l}>({prefix:?}, |r| r\n"));
                     scope(sub, "", indent + 1, out);
                     out.push_str(&format!("{pad})\n"));
-                    if let Some(f) = preload {
-                        out.push_str(&format!("{pad}.preload({f})\n"));
+                    for call in after {
+                        out.push_str(&format!("{pad}{call}\n"));
                     }
                 }
                 None => scope(sub, &prefix, indent, out),
@@ -233,12 +249,12 @@ pub fn table(routes: &[Route]) -> String {
     }
     let mut body = String::new();
     match &root.layout {
-        Some((l, preload)) => {
+        Some((l, after)) => {
             body.push_str(&format!("        .layout::<{l}>(\"\", |r| r\n"));
             scope(&root, "", 3, &mut body);
             body.push_str("        )\n");
-            if let Some(f) = preload {
-                body.push_str(&format!("        .preload({f})\n"));
+            for call in after {
+                body.push_str(&format!("        {call}\n"));
             }
         }
         None => scope(&root, "", 2, &mut body),

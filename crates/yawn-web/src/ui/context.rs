@@ -484,6 +484,19 @@ fn encode_query_component(s: &str) -> String {
     out
 }
 
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// The lifted values of the last preload answer
+    static LIFTED: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The lifted value under `key` that a navigation was answered with
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn preloaded_lift(key: &str) -> Option<String> {
+    LIFTED.with(|l| l.borrow().get(key).cloned())
+}
+
 /// Asks `/__yawn/preload` on the server for all loader values `url` will read, seeds the client
 /// cache in one round trip, and invokes `then` with any server redirect target. Concurrent calls
 /// for the same `url` share one request.
@@ -544,7 +557,13 @@ pub fn preload_route(url: &str, then: impl FnOnce(Option<String>) + 'static) {
                     ) {
                         Ok((redirect, entries)) => {
                             if INVALIDATION_GEN.with(|g| g.get()) == epoch {
+                                LIFTED.with(|l| l.borrow_mut().clear());
                                 for (name, text) in entries {
+                                    if let Some(key) = name.strip_prefix(super::ssr::LIFTED) {
+                                        LIFTED
+                                            .with(|l| l.borrow_mut().insert(key.to_string(), text));
+                                        continue;
+                                    }
                                     BOOTED.with(|b| b.borrow_mut().insert(name.clone()));
                                     let entry = CacheEntry::Text(text);
                                     remember(&name, entry.clone());

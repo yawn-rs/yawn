@@ -33,6 +33,7 @@ pub mod project;
 pub mod routes;
 pub mod scan;
 pub mod scope;
+mod server_routes;
 pub mod sourcemap;
 pub mod split;
 pub mod split_nodes;

@@ -295,7 +295,9 @@ mod lift_rt {
         let args = serde_json::to_string(args);
         let val = f();
         if let (Ok(args), Ok(json)) = (args, serde_json::to_string(&val)) {
-            crate::ui::head::boot_text(&lift_key(id, &args), &json);
+            let key = lift_key(id, &args);
+            crate::ui::head::boot_text(&key, &json);
+            crate::ui::ssr::lifted(&key, &json);
             ASKED.with(|a| {
                 if let Some(asked) = a.borrow_mut().as_mut()
                     && asked.id == id
@@ -330,7 +332,9 @@ mod lift_rt {
         let body = serde_json::to_string(args).unwrap_or_else(|_| "null".to_string());
         let cache_key = lift_key(id, &body);
         let body = body.into_bytes();
-        if let Some(text) = crate::web::boot(&cache_key)
+        // what came with the answer for this navigation is newer than what the first page carried
+        if let Some(text) =
+            crate::ui::context::preloaded_lift(&cache_key).or_else(|| crate::web::boot(&cache_key))
             && let Ok(val) = serde_json::from_str::<T>(&text)
         {
             return Lifted(Some(val));
