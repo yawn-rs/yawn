@@ -171,6 +171,8 @@ impl Pipeline {
             EventSink { tx: tx.clone(), start, shutdown: shutdown.clone(), reload: reload.clone() };
         let handle = std::thread::Builder::new()
             .name("yawn-source".into())
+            // the dev source walks syntax trees of generated code, which nest deeply
+            .stack_size(32 * 1024 * 1024)
             .spawn(move || source.run(sink))
             .expect("spawn event source thread");
         Pipeline { rx, tx, start, shutdown, reload, handle: Some(handle) }
