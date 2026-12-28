@@ -22,7 +22,8 @@ use tokio::sync::{Notify, broadcast};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{BroadcastStream, IntervalStream};
 use tower_http::CompressionLevel;
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{NotForContentType, Predicate};
+use tower_http::compression::{CompressionLayer, DefaultPredicate};
 use tower_http::services::ServeDir;
 use tower_layer::Layer;
 use tower_service::Service;
@@ -409,7 +410,9 @@ impl App {
         if let Some(dict) = (hub.is_none()).then(|| Dictionary::load(&pkg_dir)).flatten() {
             router = router.layer(middleware::from_fn_with_state(dict, dictionary));
         }
-        router = router.layer(CompressionLayer::new().quality(level));
+        // WOFF and WOFF2 are compressed inside the file already
+        let compress = DefaultPredicate::new().and(NotForContentType::const_new("font/woff"));
+        router = router.layer(CompressionLayer::new().quality(level).compress_when(compress));
         if hub.is_some() {
             router = router
                 .layer(middleware::from_fn(log_requests))
@@ -1164,13 +1167,26 @@ async fn hide_sources(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+fn development_cache_value(path: &str, versioned: bool) -> &'static str {
+    let font = [".woff2", ".woff", ".ttf", ".otf"].iter().any(|end| path.ends_with(end));
+    if versioned {
+        "public, max-age=31536000, immutable"
+    } else if font {
+        "no-cache"
+    } else {
+        "no-store"
+    }
+}
+
 async fn development_cache(req: Request, next: Next) -> Response {
     if req.uri().path().starts_with("/api/") {
         crate::dev::refresh_native();
     }
     let versioned = req.uri().path().starts_with("/pkg/")
         && req.uri().query().is_some_and(|q| q.starts_with("v="));
-    let value = if versioned { "public, max-age=31536000, immutable" } else { "no-store" };
+    // a font is kept and asked about again: downloading it anew on each reload draws the page in
+    // the fallback font first
+    let value = development_cache_value(req.uri().path(), versioned);
     let mut res = next.run(req).await;
     res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
     res
@@ -1193,6 +1209,12 @@ async fn log_requests(req: Request, next: Next) -> Response {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn a_font_is_kept_in_development_and_other_files_are_not() {
+        assert_eq!(development_cache_value("/assets/fonts/a.woff2", false), "no-cache");
+        assert_eq!(development_cache_value("/assets/css/a.css", false), "no-store");
+    }
 
     fn doc() -> Document {
         Document {
@@ -1283,6 +1305,7 @@ mod tests {
         std::fs::write(dir.join("public/robots.txt"), "User-agent: *").unwrap();
         std::fs::write(dir.join("public/sub/index.html"), "<p>x</p>").unwrap();
         std::fs::write(dir.join("assets/big.css"), "a{color:red}\n".repeat(400)).unwrap();
+        std::fs::write(dir.join("assets/font.woff2"), "wOF2".repeat(400)).unwrap();
         std::fs::write(dir.join("dist/pkg/app_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
         let config = ServeConfig {
             addr: "127.0.0.1:0".parse().unwrap(),
@@ -1354,6 +1377,12 @@ mod tests {
         );
         let (_, head, _) = http_get(addr, "/assets/big.css");
         assert!(!head.to_lowercase().contains("content-encoding"), "and not otherwise: {head}");
+        let (st, head, _) = http_get_with(addr, "/assets/font.woff2", "Accept-Encoding: gzip\r\n");
+        assert_eq!(st, 200);
+        assert!(
+            !head.to_lowercase().contains("content-encoding"),
+            "a font is compressed already: {head}"
+        );
         assert_eq!(http_get(addr, "/pkg/missing.js").0, 404);
         assert_eq!(http_get(addr, "/nope.png").0, 404);
         assert_eq!(http_get(addr, "/api/ping").2, "pong", "app routes are served");
