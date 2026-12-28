@@ -9,7 +9,6 @@
 
 <p align="center">
   <img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue">
-  <img alt="Status: early" src="https://img.shields.io/badge/status-early-orange">
 </p>
 
 <p align="center">
@@ -34,8 +33,6 @@ component Counter() {
 
 Components are written in `.rsx`: ordinary Rust next to declarative markup. The build step turns
 them into plain Rust files you can read.
-
-> **Early stage.** The core works, but APIs will change and a few pieces are still missing.
 
 ## Quick start
 
