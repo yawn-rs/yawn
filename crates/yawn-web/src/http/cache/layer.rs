@@ -1,4 +1,4 @@
-use super::native::cached;
+use super::native::{cached, forget};
 use crate::http::{Cache, Error, Response};
 use axum::body::{Body, Bytes};
 use axum::http::{Method, Request, StatusCode, header};
@@ -15,11 +15,13 @@ use tower_service::Service;
 /// The largest response that is kept; a larger one goes through as it is
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 
-const TOO_LARGE: &str = "the response is too large to keep";
+/// Why an answer goes to the request that asked for it and to no other
+const NOT_SHARED: &str = "the response is not one to keep";
 
 /// Keeps the whole response of a route, for `GET` and `HEAD` requests: `router.layer(ResponseCache::new(...))`.
 /// Requests that arrive together wait for one run of the route, and a response that is stale is
-/// returned while a new one is made in the background. Requests with an `Authorization` or `Cookie`
+/// returned while a new one is made in the background. A request for a `Range` goes to the route,
+/// and an answer marked `private`, `no-store` or `no-cache` is not kept. Requests with an `Authorization` or `Cookie`
 /// header are not served from the cache and answers that set a cookie are not kept, unless the
 /// [`Cache`] is [`authorized`](Cache::authorized).
 #[derive(Clone, Debug)]
@@ -57,7 +59,8 @@ pub struct ResponseCacheService<S> {
 
 fn key_of(req: &Request<Body>, authorized: bool) -> String {
     let mut key = format!("{} {}", req.method(), req.uri());
-    let mut names = vec![header::HOST, header::ACCEPT, header::ACCEPT_LANGUAGE];
+    let mut names =
+        vec![header::HOST, header::ACCEPT, header::ACCEPT_ENCODING, header::ACCEPT_LANGUAGE];
     if authorized {
         names.extend([header::AUTHORIZATION, header::COOKIE]);
     }
@@ -74,6 +77,30 @@ fn key_of(req: &Request<Body>, authorized: bool) -> String {
 
 fn private(req: &Request<Body>) -> bool {
     req.headers().contains_key(header::AUTHORIZATION) || req.headers().contains_key(header::COOKIE)
+}
+
+/// Whether an answer is good for another request with the same key
+fn shareable(res: &AxumResponse) -> bool {
+    // parts of a body, and answers to what one browser already has
+    if matches!(res.status().as_u16(), 206 | 304 | 412 | 416) {
+        return false;
+    }
+    let listed = |name: header::HeaderName| {
+        let values = res.headers().get_all(name).iter().filter_map(|v| v.to_str().ok());
+        values.flat_map(|v| v.split(',')).map(|v| v.trim().to_ascii_lowercase()).collect::<Vec<_>>()
+    };
+    let forbidden = listed(header::CACHE_CONTROL).iter().any(|d| {
+        matches!(d.split('=').next(), Some("private" | "no-store" | "no-cache"))
+    });
+    // the key has these, or a request that sends them is not served from the cache
+    let varies_by_more = listed(header::VARY).iter().any(|name| {
+        !matches!(
+            name.as_str(),
+            "" | "accept" | "accept-encoding" | "accept-language" | "host" | "cookie"
+                | "authorization"
+        )
+    });
+    !forbidden && !varies_by_more && !res.headers().contains_key(header::SET_COOKIE)
 }
 
 /// The response as it is kept, or whole and unread when it is over [`BODY_LIMIT`]
@@ -141,7 +168,8 @@ where
         let config = self.config.clone();
         Box::pin(async move {
             let kept = matches!(*req.method(), Method::GET | Method::HEAD)
-                && (config.cache.authorized || !private(&req));
+                && (config.cache.authorized || !private(&req))
+                && !req.headers().contains_key(header::RANGE);
             if !kept {
                 return inner.call(req).await;
             }
@@ -151,6 +179,7 @@ where
             let own = Arc::new(Mutex::new(Some((inner, req))));
             let oversize = Arc::new(Mutex::new(None));
             let (take, keep) = (own.clone(), oversize.clone());
+            let own_key = key.clone();
             let answer = cached(key, config.cache, config.tags, move || async move {
                 let Some((mut inner, req)) = take.lock().unwrap_or_else(|e| e.into_inner()).take()
                 else {
@@ -160,18 +189,26 @@ where
                     Ok(res) => res,
                     Err(never) => match never {},
                 };
-                match stored(res).await? {
-                    Ok(kept) => Ok(kept),
-                    Err(whole) => {
-                        *keep.lock().unwrap_or_else(|e| e.into_inner()) = Some(whole);
-                        Err(Error::Body(TOO_LARGE.into()))
+                let whole = if shareable(&res) {
+                    match stored(res).await? {
+                        Ok(kept) => return Ok(kept),
+                        Err(whole) => whole,
                     }
-                }
+                } else {
+                    // what was kept before is no longer what the route says, unless it only
+                    // failed this time
+                    if !res.status().is_server_error() {
+                        forget(&own_key);
+                    }
+                    res
+                };
+                *keep.lock().unwrap_or_else(|e| e.into_inner()) = Some(whole);
+                Err(Error::Body(NOT_SHARED.into()))
             })
             .await;
             Ok(match answer {
                 Ok(r) => served(r),
-                Err(Error::Body(why)) if why == TOO_LARGE => {
+                Err(Error::Body(why)) if why == NOT_SHARED => {
                     let made = oversize.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let own = own.lock().unwrap_or_else(|e| e.into_inner()).take();
                     match (made, own) {
@@ -291,6 +328,39 @@ mod tests {
         assert_eq!(body(&app, uri, &[("cookie", "a=b")]).await.1, "feed 1");
         assert_eq!(body(&app, uri, &[("cookie", "a=b")]).await.1, "feed 1");
         assert_eq!(body(&app, uri, &[("cookie", "c=d")]).await.1, "feed 2");
+    }
+
+    #[tokio::test]
+    async fn a_part_or_a_private_answer_is_not_given_to_others() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let app = Router::new()
+            .route(
+                "/file",
+                get(move |req: Request<Body>| {
+                    let n = seen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let part = req.headers().contains_key("range");
+                    async move {
+                        let status =
+                            if part { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+                        (status, format!("file {n}"))
+                    }
+                }),
+            )
+            .route(
+                "/me",
+                get(move || {
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    async move { ([("cache-control", "private, no-store")], format!("me {n}")) }
+                }),
+            )
+            .layer(ResponseCache::new(Cache::ttl(Duration::from_secs(5))));
+        assert_eq!(body(&app, "/file?r=1", &[("range", "bytes=0-3")]).await.1, "file 1");
+        assert_eq!(body(&app, "/file?r=1", &[]).await.1, "file 2");
+        assert_eq!(body(&app, "/file?r=1", &[]).await.1, "file 2");
+        assert_eq!(body(&app, "/file?r=1", &[("accept-encoding", "br")]).await.1, "file 3");
+        assert_eq!(body(&app, "/me?r=1", &[]).await.1, "me 4");
+        assert_eq!(body(&app, "/me?r=1", &[]).await.1, "me 5");
     }
 
     #[tokio::test]
